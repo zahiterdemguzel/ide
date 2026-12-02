@@ -24,6 +24,7 @@ require('./project-settings'); // per-project flags (worktree mode) main reads a
 require('./git');
 require('./sessions');
 require('./chat'); // the chat view of a session (transcript, prompts, attachments)
+require('./seen-images'); // history of images the model saw, for the phone
 require('./chat-links'); // which file paths in a session's chat the phone can open
 require('./session-commit');
 require('./worktrees'); // per-session git worktrees (create/seed/list/remove)

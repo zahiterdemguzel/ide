@@ -56,6 +56,11 @@ const REMOTE_CHANNELS = {
     'save-attachment',
     // which path-looking tokens in the chat are real files the phone's viewer can open
     'resolve-chat-paths',
+    // the images the model was shown ("Seen by AI"), and an image file the chat names
+    // outside the open folder (a temp screenshot)
+    'session-seen-images',
+    'session-seen-image',
+    'read-chat-image',
     // git
     'git-is-repo',
     'git-status',

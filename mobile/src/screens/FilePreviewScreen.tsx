@@ -8,11 +8,12 @@
 // another app, save it onto the phone, or share it. Those stay available when the
 // preview itself fails (no internet for pdf.js, a format the WebView can't decode,
 // a file too big to preview), so a file is never a dead end.
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import * as FileSystem from 'expo-file-system';
+import * as Clipboard from 'expo-clipboard';
 import { WebView } from 'react-native-webview';
 import { useConnection } from '../api/context';
 import { downloadRepoFile, openInOtherApp, saveToPhone, shareLocalFile } from '../api/fileActions';
@@ -26,15 +27,32 @@ import {
 } from '../lib/file-ops';
 import { color, inset, radius } from '../theme';
 
-export type FilePreviewParams = { path: string };
+// `path` is a repo-relative file by default. `external` means an absolute path on the
+// desktop outside the open folder (an image a chat message names), and `seen` an image
+// the model was shown — for both, `path` is only the name to display.
+export type FilePreviewParams = {
+  path: string;
+  external?: boolean;
+  seen?: { id: string; index: number };
+  // Set by chat links that already know the session, so an external path can be authorised.
+  sessionId?: string;
+};
 
-type Loaded = { localUri: string; size: number; html: string | null };
+type Loaded = { localUri: string; size: number; html: string | null; base64: string | null };
+
+// Bytes the desktop sends inline (an external image, a seen image) become a cache file,
+// so every action below works on a local copy exactly as for a downloaded repo file.
+async function cacheBase64(name: string, base64: string): Promise<string> {
+  const uri = `${FileSystem.cacheDirectory}preview-${Date.now()}-${name.replace(/[^\w.-]/g, '_')}`;
+  await FileSystem.writeAsStringAsync(uri, base64, { encoding: FileSystem.EncodingType.Base64 });
+  return uri;
+}
 
 export default function FilePreviewScreen({ route, navigation }: any) {
-  const { path } = route.params as FilePreviewParams;
+  const { path, external, seen, sessionId } = route.params as FilePreviewParams;
   const { conn } = useConnection();
   const insets = useSafeAreaInsets();
-  const name = baseName(path);
+  const name = baseName(path.replace(/\\/g, '/'));
   const dir = parentPath(path);
   const kind = previewKindFor(name);
 
@@ -44,6 +62,7 @@ export default function FilePreviewScreen({ route, navigation }: any) {
   const [pages, setPages] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [menu, setMenu] = useState<SheetAction[] | null>(null);
+  const webRef = useRef<WebView>(null);
 
   const load = useCallback(async () => {
     if (!conn) return;
@@ -51,20 +70,35 @@ export default function FilePreviewScreen({ route, navigation }: any) {
     setRenderError(null);
     setLoaded(null);
     try {
-      const localUri = await downloadRepoFile(conn, path, name);
+      let localUri: string;
+      let inlineBase64: string | null = null;
+      if (seen) {
+        const r = await conn.req<{ ok: boolean; base64?: string; error?: string }>('session-seen-image', seen);
+        if (!r?.ok || !r.base64) throw new Error(r?.error || 'The desktop no longer has this image.');
+        inlineBase64 = r.base64;
+        localUri = await cacheBase64(name, r.base64);
+      } else if (external) {
+        const r = await conn.req<{ ok: boolean; base64?: string; error?: string }>('read-chat-image', { id: sessionId, path });
+        if (!r?.ok || !r.base64) throw new Error(r?.error || 'The desktop could not open this image.');
+        inlineBase64 = r.base64;
+        localUri = await cacheBase64(name, r.base64);
+      } else {
+        localUri = await downloadRepoFile(conn, path, name);
+      }
       const info = await FileSystem.getInfoAsync(localUri, { size: true });
       const size = info.exists ? info.size : 0;
       if (!kind || size > MAX_PREVIEW_BYTES) {
-        setLoaded({ localUri, size, html: null });
+        setLoaded({ localUri, size, html: null, base64: null });
         return;
       }
-      const base64 = await FileSystem.readAsStringAsync(localUri, { encoding: FileSystem.EncodingType.Base64 });
+      const base64 = inlineBase64
+        ?? await FileSystem.readAsStringAsync(localUri, { encoding: FileSystem.EncodingType.Base64 });
       const html = kind === 'pdf' ? pdfPreviewHtml({ base64 }) : imagePreviewHtml({ kind, base64, name });
-      setLoaded({ localUri, size, html });
+      setLoaded({ localUri, size, html, base64: kind === 'image' ? base64 : null });
     } catch (err) {
       setLoadError(errorText(err));
     }
-  }, [conn, path, name, kind]);
+  }, [conn, path, name, kind, seen, external, sessionId]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -93,7 +127,20 @@ export default function FilePreviewScreen({ route, navigation }: any) {
     if (result.saved) showToast({ message: `Saved ${name} to ${result.where}`, tone: 'success' });
   });
 
+  // The picture itself goes on the clipboard (not its file path), so it pastes into
+  // any app that takes images.
+  const copyImage = async () => {
+    if (!loaded?.base64) return;
+    try {
+      await Clipboard.setImageAsync(loaded.base64);
+      showToast({ message: 'Image copied', tone: 'success' });
+    } catch (err) {
+      showError('Copy image', errorText(err));
+    }
+  };
+
   const moreActions: SheetAction[] = [
+    ...(loaded?.base64 ? [{ label: 'Copy image', icon: 'copy-outline', onPress: copyImage }] : []),
     ...(Platform.OS === 'android'
       ? [
         { label: 'Open in another app', icon: 'open-outline', onPress: () => openElsewhere(false) },
@@ -151,12 +198,13 @@ export default function FilePreviewScreen({ route, navigation }: any) {
   else {
     body = (
       <WebView
+        ref={webRef}
         style={styles.web}
         source={{ html: loaded.html }}
         originWhitelist={['*']}
         onMessage={onMessage}
         // Pinch-zoom: Android needs the built-in zoom on (without its +/- buttons).
-        setBuiltInZoomControls
+        setBuiltInZoomControls={kind === 'pdf'}
         setDisplayZoomControls={false}
         scalesPageToFit
         // The page reports load/decode errors back; an SVG is an <img>, so its own
@@ -208,7 +256,29 @@ export default function FilePreviewScreen({ route, navigation }: any) {
         </Pressable>
       </View>
       <ConnectionBanner />
-      {body}
+      <View style={styles.fill}>
+        {body}
+        {/* The image page zooms itself; these drive it for anyone who can't pinch. */}
+        {loaded?.html && !renderError && kind !== 'pdf' && (
+          <View style={styles.zoomBar}>
+            {([
+              ['add', 'Zoom in', 'zoomBy(1.6)'],
+              ['remove', 'Zoom out', 'zoomBy(1/1.6)'],
+              ['scan-outline', 'Reset zoom', 'zoomReset()'],
+            ] as const).map(([icon, label, call]) => (
+              <Pressable
+                key={icon}
+                style={({ pressed }) => [styles.zoomBtn, pressed && styles.pressed]}
+                onPress={() => webRef.current?.injectJavaScript(`window.${call}; true;`)}
+                accessibilityRole="button"
+                accessibilityLabel={label}
+              >
+                <Ionicons name={icon} size={20} color={color.text} />
+              </Pressable>
+            ))}
+          </View>
+        )}
+      </View>
       <View style={{ height: insets.bottom, backgroundColor: color.bg }} />
       <ActionSheet title={name} actions={menu} onClose={() => setMenu(null)} />
     </View>
@@ -233,6 +303,11 @@ const styles = StyleSheet.create({
   fileName: { color: color.text, fontSize: 14, fontWeight: '600' },
   filePath: { color: color.faint, fontSize: 11 },
   web: { flex: 1, backgroundColor: color.bg },
+  zoomBar: {
+    position: 'absolute', right: 12, bottom: 16, borderRadius: radius.md, overflow: 'hidden',
+    backgroundColor: color.surface, borderWidth: StyleSheet.hairlineWidth, borderColor: color.border,
+  },
+  zoomBtn: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
   fallback: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24, gap: 10 },
   fallbackTitle: { color: color.text, fontSize: 16, fontWeight: '600', textAlign: 'center' },
   fallbackMessage: { color: color.muted, fontSize: 13, textAlign: 'center', lineHeight: 19 },

@@ -10,6 +10,7 @@ const { deriveStatus, shouldApplyState, hooksSettings: buildHooksSettings, norma
 const { statusLineCommand } = require('./statusline');
 const { sanitizeContextReport } = require('./statusline-lib');
 const { seenImagesFromPayload } = require('./seen-images-lib');
+const { recordSeenImage } = require('./seen-images');
 const { modelFamily } = require('./agent-providers');
 const { hasTranscriptInterrupt } = require('./transcript-lib');
 const { processListCommand, parseProcessList, hasClaudeToolShell } = require('./background-work-lib');
@@ -228,8 +229,10 @@ async function forwardSeenImages(payload) {
       if (size > MAX_SEEN_FILE_BYTES) continue;
       base64 = (await fsp.readFile(image.filePath)).toString('base64');
     }
+    const at = Date.now();
+    recordSeenImage(payload.session_id, { tool: seen.tool, label: seen.label, at, mimeType: image.mimeType, base64 });
     sendToRenderer('session-image', {
-      id: payload.session_id, tool: seen.tool, label: seen.label, at: Date.now(),
+      id: payload.session_id, tool: seen.tool, label: seen.label, at,
       src: `data:${image.mimeType};base64,${base64}`,
     });
   }

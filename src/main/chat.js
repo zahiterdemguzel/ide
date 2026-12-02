@@ -24,6 +24,7 @@ const { sendToRenderer } = require('./window');
 const { getRepoPath } = require('./repo');
 const { createState, feed, parseTranscript, MAX_MESSAGES } = require('./transcript-lib');
 const { fromHook, clearsAsk } = require('./ask-lib');
+const { forgetSeenImages } = require('./seen-images');
 const { BUILTIN, commandName, commandDescription, mergeCommands } = require('./slash-commands-lib');
 
 // Claude writes a turn as one appended line, so a short debounce coalesces the burst
@@ -181,6 +182,7 @@ function forget(id) {
   ptyStopped(id);
   streams.delete(id);
   paths.delete(id);
+  forgetSeenImages(id);
 }
 
 // A hook fired. It is the only thing that can tell us the session has started asking

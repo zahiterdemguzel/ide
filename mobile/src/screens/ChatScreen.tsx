@@ -20,6 +20,7 @@ import Ionicons from '@expo/vector-icons/Ionicons';
 import MessageView from '../components/chat/MessageView';
 import Composer, { Draft } from '../components/chat/Composer';
 import BadgeMenu from '../components/chat/BadgeMenu';
+import SeenImagesSheet, { listSeenImages, seenImageName } from '../components/SeenImagesSheet';
 import {
   ChatLinks, ChatLinksContext, FileTarget, PathResolver, isDesktopLocalUrl, openUrlFallback,
 } from '../components/chat/links';
@@ -116,6 +117,9 @@ export default function ChatScreen({ route, navigation }: any) {
   const [worktreeInfo, setWorktreeInfo] = useState<WorktreeInfo>({ worktree: '', branch: '', worktreeState: '' });
   const [merging, setMerging] = useState(false);
   const [diffOpen, setDiffOpen] = useState(false);
+  // The images the model was shown — a bar button appears once there is one.
+  const [seenOpen, setSeenOpen] = useState(false);
+  const [seenCount, setSeenCount] = useState(0);
   const [sending, setSending] = useState(false);
   const [stat, setStat] = useState<DiffStat | null>(null);
   const [committing, setCommitting] = useState(false);
@@ -138,7 +142,9 @@ export default function ChatScreen({ route, navigation }: any) {
     });
     return {
       resolver,
-      openFile: (target) => navigation.navigate('File', target),
+      openFile: (target) => (target.external
+        ? navigation.navigate('FilePreview', { path: target.path, external: true, sessionId: id })
+        : navigation.navigate('File', target)),
       openUrl: (url) => {
         if (isDesktopLocalUrl(url)) navigation.navigate('Main', { screen: 'Browser', params: { url } });
         else openUrlFallback(url);
@@ -331,6 +337,13 @@ export default function ChatScreen({ route, navigation }: any) {
   };
 
   const working = state === 'working';
+
+  // Recount when the session settles: images arrive through tool calls, so a turn ending
+  // is when the number can have changed.
+  useEffect(() => {
+    if (!conn || working) return;
+    listSeenImages(conn, id).then((images) => setSeenCount(images.length)).catch(() => {});
+  }, [conn, id, working]);
   const stop = () => { haptic.tap(); conn?.send('pty-input', { id, data: '\x1b' }); };
 
   // The badge moves on the tap, not on the round trip: main is what actually applies the
@@ -495,6 +508,18 @@ export default function ChatScreen({ route, navigation }: any) {
               />
             </View>
           </View>
+          {seenCount > 0 && (
+            <Pressable
+              onPress={() => { haptic.tap(); setSeenOpen(true); }}
+              hitSlop={10}
+              style={styles.seenButton}
+              accessibilityRole="button"
+              accessibilityLabel={`Images the AI saw, ${seenCount}`}
+            >
+              <Ionicons name="eye-outline" size={16} color={color.muted} />
+              <Text style={styles.seenCount}>{seenCount}</Text>
+            </Pressable>
+          )}
           <Pressable
             onPress={stop}
             disabled={!working}
@@ -578,6 +603,17 @@ export default function ChatScreen({ route, navigation }: any) {
             )}
           </View>
         )}
+
+        <SeenImagesSheet
+          visible={seenOpen}
+          conn={conn}
+          sessionId={id}
+          onClose={() => setSeenOpen(false)}
+          onOpen={(image) => {
+            setSeenOpen(false);
+            navigation.navigate('FilePreview', { path: seenImageName(image), seen: { id, index: image.index } });
+          }}
+        />
 
         <SessionDiffSheet
           visible={diffOpen}
@@ -1161,6 +1197,11 @@ const styles = StyleSheet.create({
   dotSlot: { width: 11, alignItems: 'center' },
   // The state label gives up its room to the badges rather than pushing them off the bar.
   statusText: { flexShrink: 1, color: color.muted, fontSize: font.size.xs },
+  seenButton: {
+    height: 36, paddingHorizontal: 10, marginRight: space.sm, borderRadius: radius.md, flexDirection: 'row',
+    alignItems: 'center', gap: 4, backgroundColor: color.raised, borderWidth: 1, borderColor: color.border,
+  },
+  seenCount: { color: color.muted, fontSize: font.size.xs, fontWeight: '600' },
   stop: {
     width: 36, height: 36, borderRadius: radius.md,
     alignItems: 'center', justifyContent: 'center',
