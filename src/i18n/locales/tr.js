@@ -522,6 +522,8 @@ export default {
     'settings.model': 'Oturum modeli',
     'settings.commitModel': "Commit mesajı modeli",
     'settings.commitModelDesc': "Otomatik commit mesajlarını yazar. Otomatik seçim önce yüklü yerel modeli, sonra Haiku’yu kullanır.",
+    'settings.gptViaClaudeCode': "GPT’yi Claude Code’da çalıştır",
+    'settings.gptViaClaudeCodeDesc': "Kapalı: GPT modelleri Codex CLI’da çalışır. Açık: Codex girişinle Claude Code içinde çalışır. Yeni oturumlara uygulanır.",
     'settings.commitModelAuto': "Otomatik (yerel model, ardından Haiku)",
     'settings.subagentModel': 'Alt ajan modeli',
     'settings.general': 'Genel',

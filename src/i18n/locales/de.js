@@ -522,6 +522,8 @@ export default {
     'settings.model': 'Sitzungsmodell',
     'settings.commitModel': "Commit-Nachrichtenmodell",
     'settings.commitModelDesc': "Schreibt automatische Commit-Nachrichten. Automatisch bevorzugt ein installiertes lokales Modell, danach Haiku.",
+    'settings.gptViaClaudeCode': "GPT in Claude Code ausführen",
+    'settings.gptViaClaudeCodeDesc': "Aus: GPT-Modelle laufen in der Codex CLI. An: Sie laufen in Claude Code mit deinem Codex-Login. Gilt für neue Sitzungen.",
     'settings.commitModelAuto': "Automatisch (lokales Modell, dann Haiku)",
     'settings.subagentModel': 'Subagent-Modell',
     'settings.general': 'Allgemein',
