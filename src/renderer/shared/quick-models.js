@@ -1,10 +1,10 @@
 import { DEFAULT_EFFORT } from './effort-levels.js';
 
-// GPT on the left, Claude on the right. The model IDs match the lists in settings.js;
-// GPT runs inside Claude Code (chatgpt:), never the Codex CLI.
+// GPT on the left, Claude on the right. The model IDs match the lists in settings.js.
+// GPT ids are moved onto the route Settings picks (gptModelId) when a button is used.
 export const QUICK_GPT_MODELS = [
-  { id: 'chatgpt:sol', label: 'Sol', hint: 'Best value' },
-  { id: 'chatgpt:astra', label: 'Astra', hint: 'Best' },
+  { id: 'codex:sol', label: 'Sol', hint: 'Best value' },
+  { id: 'codex:astra', label: 'Astra', hint: 'Best' },
 ];
 
 export const QUICK_CLAUDE_MODELS = [

@@ -1,6 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { parseBlamePorcelain, parsePorcelain, parseStatusBranch, parseLog, markPushed, markIncoming, filterCommits, pageCommits, parseStashList, sumNumstat, pullNeedsMerge, pushNeedsMerge, mergeHitConflicts, parseBranches, orderBranchesByUsage, firstUrl, ignorePattern, appendIgnoreLine, CONFLICT } = require('../src/main/git-parse');
+const { reconcileSmartCommitPlan, parseBlamePorcelain, parsePorcelain, parseStatusBranch, parseLog, markPushed, markIncoming, filterCommits, pageCommits, parseStashList, sumNumstat, pullNeedsMerge, pushNeedsMerge, mergeHitConflicts, parseBranches, orderBranchesByUsage, firstUrl, ignorePattern, appendIgnoreLine, CONFLICT } = require('../src/main/git-parse');
 
 test('parsePorcelain: splits staged, unstaged, and untracked', () => {
   const out = [
@@ -371,4 +371,28 @@ test('parsePorcelain: skips the --branch header line', () => {
   const r = parsePorcelain('## main...origin/main [ahead 1]\n M a.js\n');
   assert.deepEqual(r.unstaged, [{ status: 'M', file: 'a.js' }]);
   assert.deepEqual(r.staged, []);
+});
+
+const SMART_FILES = ['src/a.js', 'src/b.js', 'docs/c.md'];
+
+test('reconcileSmartCommitPlan: keeps a valid plan unchanged', () => {
+  const plan = [{ message: 'feat: x', files: ['src/a.js', 'src/b.js'] }, { message: 'docs: y', files: ['docs/c.md'] }];
+  assert.deepEqual(reconcileSmartCommitPlan(plan, SMART_FILES), plan);
+});
+
+test('reconcileSmartCommitPlan: repairs quoted, ./-prefixed and basename paths', () => {
+  const plan = [{ message: 'feat: x', files: ['"./src/a.js"', 'b.js', '- docs/c.md'] }];
+  assert.deepEqual(reconcileSmartCommitPlan(plan, SMART_FILES)[0].files, ['src/a.js', 'src/b.js', 'docs/c.md']);
+});
+
+test('reconcileSmartCommitPlan: drops invented/duplicate files and commits the missing ones last', () => {
+  const plan = [{ message: 'feat: x', files: ['src/a.js', 'src/a.js', 'nope.js'] }];
+  assert.deepEqual(reconcileSmartCommitPlan(plan, SMART_FILES), [
+    { message: 'feat: x', files: ['src/a.js'] },
+    { message: 'chore: update remaining files', files: ['src/b.js', 'docs/c.md'] },
+  ]);
+});
+
+test('reconcileSmartCommitPlan: returns null when nothing usable remains', () => {
+  assert.equal(reconcileSmartCommitPlan([{ message: 'x', files: ['ghost.js'] }], SMART_FILES), null);
 });

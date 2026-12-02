@@ -278,4 +278,32 @@ function parseBlamePorcelain(out) {
   };
 }
 
-module.exports = { parseBlamePorcelain, ignorePattern, appendIgnoreLine, CONFLICT, parsePorcelain, parseStatusBranch, parseLog, markPushed, markIncoming, filterCommits, pageCommits, parseStashList, sumNumstat, pullNeedsMerge, pushNeedsMerge, mergeHitConflicts, parseBranches, orderBranchesByUsage, firstUrl };
+// Models often return paths slightly off (quoted, "./"-prefixed, basename only) or skip/repeat
+// a file. Map each path back to a real changed file, drop strays and duplicates, and put any
+// unplaced files in a trailing commit so the plan always covers every file exactly once.
+function reconcileSmartCommitPlan(rawCommits, files) {
+  const known = new Set(files);
+  const resolve = (raw) => {
+    const cleaned = String(raw || '').trim().replace(/^[-*]\s+/, '').replace(/^["'`]+|["'`]+$/g, '').replace(/^\.\//, '');
+    if (known.has(cleaned)) return cleaned;
+    const suffixMatches = files.filter((file) => cleaned && (file.endsWith('/' + cleaned) || cleaned.endsWith('/' + file)));
+    return suffixMatches.length === 1 ? suffixMatches[0] : null;
+  };
+  const placed = new Set();
+  const commits = [];
+  for (const group of Array.isArray(rawCommits) ? rawCommits : []) {
+    const message = String(group?.message || '').trim().split('\n')[0].slice(0, 120);
+    const groupFiles = [];
+    for (const raw of Array.isArray(group?.files) ? group.files : []) {
+      const file = resolve(raw);
+      if (file && !placed.has(file)) { placed.add(file); groupFiles.push(file); }
+    }
+    if (message && groupFiles.length) commits.push({ message, files: groupFiles });
+  }
+  if (!commits.length) return null;
+  const leftover = files.filter((file) => !placed.has(file));
+  if (leftover.length) commits.push({ message: 'chore: update remaining files', files: leftover });
+  return commits;
+}
+
+module.exports = { reconcileSmartCommitPlan, parseBlamePorcelain, ignorePattern, appendIgnoreLine, CONFLICT, parsePorcelain, parseStatusBranch, parseLog, markPushed, markIncoming, filterCommits, pageCommits, parseStashList, sumNumstat, pullNeedsMerge, pushNeedsMerge, mergeHitConflicts, parseBranches, orderBranchesByUsage, firstUrl };

@@ -59,9 +59,8 @@ export const MODELS = [
   { id: 'haiku', name: 'Haiku' },
 ];
 // The OpenAI Codex CLI's models. A `codex:` id spawns the `codex` binary instead
-// of `claude` (see src/main/agent-providers.js). No longer offered for new sessions —
-// GPT runs through Claude Code (CHATGPT_MODELS) — but kept so sessions started on
-// the Codex CLI before still get their label and same-family model switches.
+// of `claude` (see src/main/agent-providers.js), and the session is locked to the
+// codex family for life. Offered while "Run GPT in Claude Code" is off (the default).
 const CODEX_MODELS = [
   { id: 'codex:astra', name: 'Astra (latest, Codex)' },
   { id: 'codex:sol', name: 'Sol (latest, Codex)' },
@@ -89,15 +88,14 @@ export const CHATGPT_MODELS = [
   { id: 'chatgpt:luna', name: 'Luna (ChatGPT via Claude Code)' },
 ];
 const DEFAULT_MODEL = 'default';
-// Where a saved GPT default lands when its family isn't listed, so someone who runs
-// GPT isn't silently moved onto Claude.
-const DEFAULT_CHATGPT_MODEL = 'chatgpt:sol';
 
 const STORE = {
   theme: 'ide.theme', locale: 'ide.locale',
   model: 'ide.sessionModel', subagentModel: 'ide.subagentModel', commitModel: 'ide.commitModel',
   effort: 'ide.sessionEffort',
   statusLine: 'ide.statusLine',
+  // Mirrored to main (settings store), which reads the same key — see GPT_VIA_CLAUDE_CODE_KEY.
+  gptViaClaudeCode: 'ide.gptViaClaudeCode',
   toolHooks: 'ide.toolHooks',
 };
 const DEFAULT_THEME = 'dark';
@@ -172,10 +170,32 @@ export async function refreshOllamaModels() {
   catch { ollamaModels = []; }
   return ollamaModels;
 }
-// The full list the model UIs draw from: static Claude models, Evren, ChatGPT via
-// Claude Code, then installed Ollama models. Ids are namespaced so they never collide.
-// Codex CLI models are left out: GPT is only offered through Claude Code.
-export function getMergedModels() { return [...MODELS, ...EVREN_MODELS, ...DEEPSEEK_MODELS, ...CHATGPT_MODELS, ...ollamaModels]; }
+// Settings → Agent models → "Run GPT in Claude Code". Off (the default): GPT models
+// run on the Codex CLI. On: the same models run inside Claude Code through the proxy.
+// Only new sessions follow a change; live ones keep the CLI they started on.
+export function isGptViaClaudeCode() {
+  return localStorage.getItem(STORE.gptViaClaudeCode) === '1';
+}
+export function setGptViaClaudeCode(on) {
+  localStorage.setItem(STORE.gptViaClaudeCode, on ? '1' : '0');
+}
+// The GPT rows new-session menus offer: one family list, on the chosen route.
+function gptModels() { return isGptViaClaudeCode() ? CHATGPT_MODELS : CODEX_MODELS; }
+
+// Puts a GPT model id on the chosen route, keeping its family (`codex:sol` ⇄
+// `chatgpt:sol`; an older versioned `codex:gpt-5.4-sol` too). Other ids pass through.
+// Mirror of gptModelIdForRoute in src/main/provider-accounts-lib.js.
+export function gptModelId(id) {
+  if (typeof id !== 'string') return id;
+  const family = id.match(/(sol|astra|terra|luna)$/)?.[1] || 'sol';
+  if (isGptViaClaudeCode() && isCodexId(id)) return `chatgpt:${family}`;
+  if (!isGptViaClaudeCode() && isChatgptId(id)) return `codex:${family}`;
+  return id;
+}
+
+// The full list the model UIs draw from: static Claude models, Evren, DeepSeek, GPT
+// (on the chosen route), then installed Ollama models. Ids are namespaced so they never collide.
+export function getMergedModels() { return [...MODELS, ...EVREN_MODELS, ...DEEPSEEK_MODELS, ...gptModels(), ...ollamaModels]; }
 // Human label for any model id (Claude alias, `codex:<model>` or `ollama:<name>`).
 export function modelLabel(id) {
   const known = MODELS.find((m) => m.id === id) || CODEX_MODELS.find((m) => m.id === id) || EVREN_MODELS.find((m) => m.id === id) || DEEPSEEK_MODELS.find((m) => m.id === id) || CHATGPT_MODELS.find((m) => m.id === id);
@@ -192,17 +212,11 @@ export function modelLabel(id) {
 // can't check installs synchronously); the session simply fails to route and the
 // user re-picks — the menu self-heals when it re-renders from the live list.
 function readModel(key) {
-  const v = codexToChatgptId(localStorage.getItem(key));
-  if (MODELS.some((m) => m.id === v) || EVREN_MODELS.some((m) => m.id === v) || DEEPSEEK_MODELS.some((m) => m.id === v) || CHATGPT_MODELS.some((m) => m.id === v) || isOllamaId(v)) return v;
-  return isChatgptId(v) ? DEFAULT_CHATGPT_MODEL : DEFAULT_MODEL;
+  const v = gptModelId(localStorage.getItem(key));
+  return isKnownModel(v) ? v : DEFAULT_MODEL;
 }
-
-// A saved Codex CLI pick (`codex:sol`, or an older versioned `codex:gpt-5.4-sol`)
-// becomes the same family through Claude Code. Anything else passes through.
-export function codexToChatgptId(id) {
-  if (!isCodexId(id)) return id;
-  const family = id.match(/(sol|astra|terra|luna)$/)?.[1];
-  return family ? `chatgpt:${family}` : DEFAULT_CHATGPT_MODEL;
+function isKnownModel(id) {
+  return [...MODELS, ...EVREN_MODELS, ...DEEPSEEK_MODELS, ...gptModels()].some((m) => m.id === id) || isOllamaId(id);
 }
 export function getSessionModel() { return readModel(STORE.model); }
 export function getSubagentModel() { return readModel(STORE.subagentModel); }
@@ -210,9 +224,8 @@ export function getSubagentModel() { return readModel(STORE.subagentModel); }
 // Remember the last model chosen from the per-session picker so it sticks as the
 // default for the next session. Unknown ids fall back to the inherit default.
 export function setSessionModel(id) {
-  const v = codexToChatgptId(id);
-  const ok = MODELS.some((m) => m.id === v) || EVREN_MODELS.some((m) => m.id === v) || DEEPSEEK_MODELS.some((m) => m.id === v) || CHATGPT_MODELS.some((m) => m.id === v) || isOllamaId(v);
-  localStorage.setItem(STORE.model, ok ? v : DEFAULT_MODEL);
+  const v = gptModelId(id);
+  localStorage.setItem(STORE.model, isKnownModel(v) ? v : DEFAULT_MODEL);
 }
 
 // The last effort chosen from the per-session badge, reused as the starting level for
@@ -316,6 +329,7 @@ export function initSettings() {
   const contextBadgeBox = document.getElementById('settings-context-badge');
   const contextBadgeModeSel = document.getElementById('settings-context-badge-mode');
   const toolHooksBox = document.getElementById('settings-tool-hooks');
+  const gptViaClaudeCodeBox = document.getElementById('settings-gpt-via-claude-code');
   const quickEffortBox = document.getElementById('settings-quick-effort');
   const quickModelBox = document.getElementById('settings-quick-model');
   const effortStepBox = document.getElementById('settings-effort-step');
@@ -373,6 +387,12 @@ export function initSettings() {
   };
   contextBadgeModeSel.onchange = () => setContextBadgeMode(contextBadgeModeSel.value);
   toolHooksBox.onchange = () => setToolHooksEnabled(toolHooksBox.checked);
+  gptViaClaudeCodeBox.onchange = () => {
+    setGptViaClaudeCode(gptViaClaudeCodeBox.checked);
+    // The GPT rows switch route, so saved defaults are re-read onto it.
+    setSessionModel(getSessionModel());
+    fillModelSelects();
+  };
   quickEffortBox.onchange = () => setQuickEffortButtons(quickEffortBox.checked);
   quickModelBox.onchange = () => setQuickModelButtons(quickModelBox.checked);
   effortStepBox.onchange = () => setEffortStepButtons(effortStepBox.checked);
@@ -391,8 +411,9 @@ export function initSettings() {
   const fillModelSelects = () => {
     const opts = getMergedModels().map((m) => ({ value: m.id, label: modelLabel(m.id) }));
     fillSelect(modelSel, opts, getSessionModel());
-    fillSelect(subagentSel, opts, getSubagentModel());
-    const selected = codexToChatgptId(localStorage.getItem(STORE.commitModel) || 'auto');
+    // Codex has no subagent-model override, so codex: rows would be a lie there.
+    fillSelect(subagentSel, opts.filter((o) => modelFamily(o.value) !== 'codex'), getSubagentModel());
+    const selected = gptModelId(localStorage.getItem(STORE.commitModel) || 'auto');
     const commitOpts = [{ value: 'auto', label: t('settings.commitModelAuto') }, ...opts.filter((o) => o.value !== 'default')];
     if (!commitOpts.some((o) => o.value === selected)) commitOpts.push({ value: selected, label: modelLabel(selected) });
     fillSelect(commitSel, commitOpts, selected);
@@ -425,6 +446,7 @@ export function initSettings() {
     contextBadgeModeSel.value = getContextBadgeMode();
     contextBadgeModeSel.disabled = !contextBadgeBox.checked;
     toolHooksBox.checked = isToolHooksEnabled();
+    gptViaClaudeCodeBox.checked = isGptViaClaudeCode();
     quickEffortBox.checked = isQuickEffortButtonsEnabled();
     quickModelBox.checked = isQuickModelButtonsEnabled();
     effortStepBox.checked = isEffortStepButtonsEnabled();

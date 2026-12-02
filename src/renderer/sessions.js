@@ -17,7 +17,7 @@ import { canSplitSession, splitAfterClick, splitPartner, splitStillValid } from 
 import { BROADCAST_KINDS, DEFAULT_BROADCAST_KINDS, countByKind, broadcastTargetIds } from './shared/session-broadcast.js';
 import {
   getSessionModel, getSubagentModel, setSessionModel, getSessionEffort, setSessionEffort,
-  getMergedModels, getOllamaModels, modelLabel, modelFamily, switchableModels,
+  getMergedModels, getOllamaModels, gptModelId, modelLabel, modelFamily, switchableModels,
   effortsFor, effortName, DEFAULT_EFFORT,
 } from './settings.js';
 import { QUICK_EFFORTS, stepEffort } from './shared/effort-levels.js';
@@ -1908,9 +1908,9 @@ function addQuickModelButtons(container, models) {
     btn.dataset.model = m.id;
     btn.setAttribute('aria-keyshortcuts', 'Alt+ArrowUp Alt+ArrowDown');
     btn.textContent = m.label;
-    onDraftContextMenu(btn, () => ({ model: m.id }));
+    onDraftContextMenu(btn, () => ({ model: gptModelId(m.id) }));
     btn.onmouseenter = btn.onfocus = () => {
-      const name = m.hint ? `${modelLabel(m.id)} (${m.hint})` : modelLabel(m.id);
+      const name = m.hint ? `${modelLabel(gptModelId(m.id))} (${m.hint})` : modelLabel(gptModelId(m.id));
       btn.title = `${t('sessions.newWithModelName').replace('{model}', name)} — ${t('sessions.quickModelEffortHint')}`;
     };
     container.appendChild(btn);
@@ -1919,7 +1919,7 @@ function addQuickModelButtons(container, models) {
 addQuickModelButtons(document.getElementById('quick-models-gpt'), QUICK_GPT_MODELS);
 addQuickModelButtons(document.getElementById('quick-models-claude'), QUICK_CLAUDE_MODELS);
 initQuickModelGestures(quickModelsEl, {
-  launch: (button, effort) => newSession({ model: button.dataset.model, effort }),
+  launch: (button, effort) => newSession({ model: gptModelId(button.dataset.model), effort }),
   preview: (button, effort) => {
     if (effort) button.dataset.effortPreview = QUICK_EFFORTS.find((level) => level.id === effort).label;
     else delete button.dataset.effortPreview;

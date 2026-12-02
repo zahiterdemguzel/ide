@@ -89,19 +89,29 @@ test('providerUpstreamHeaders swaps credentials per provider', () => {
 
 test('codexSpawnArgs adds the proxy override only when a proxy port is given', () => {
   const base = { model: 'codex:sol', effort: 'medium', port: 1, ideId: 'i', platform: 'darwin' };
-  assert.ok(!codexSpawnArgs(base).some((a) => String(a).includes('chatgpt_base_url')));
-  assert.ok(codexSpawnArgs({ ...base, proxyPort: 4000 }).includes('chatgpt_base_url="http://127.0.0.1:4000/c/backend-api/"'));
+  assert.ok(!codexSpawnArgs(base).some((a) => String(a).includes('base_url')));
+  const withProxy = codexSpawnArgs({ ...base, proxyPort: 4000 });
+  assert.ok(withProxy.includes('openai_base_url="http://127.0.0.1:4000/c/backend-api/codex"'));
+  // codex 0.172+ rejects a plain-HTTP chatgpt_base_url, so it must never be set.
+  assert.ok(!withProxy.some((a) => String(a).includes('chatgpt_base_url')));
 });
 
-test('a new session asked for on a Codex CLI model runs the same GPT family in Claude Code', () => {
-  const { chatgptIdForNewSession } = require('../src/main/provider-accounts-lib');
-  assert.equal(chatgptIdForNewSession('codex:sol'), 'chatgpt:sol');
-  assert.equal(chatgptIdForNewSession('codex:astra'), 'chatgpt:astra');
-  assert.equal(chatgptIdForNewSession('codex:gpt-5.4-luna'), 'chatgpt:luna');
-  assert.equal(chatgptIdForNewSession('codex:gpt-5.4-mini'), 'chatgpt:sol');
-  for (const id of ['opus', 'chatgpt:terra', 'evren:glm-5.3', 'ollama:llama3', '', undefined]) {
-    assert.equal(chatgptIdForNewSession(id), id);
+test('a GPT model id follows the route the setting picks, keeping its family', () => {
+  const { gptModelIdForRoute, isGptViaClaudeCode } = require('../src/main/provider-accounts-lib');
+  // Setting on: Codex CLI ids run in Claude Code.
+  assert.equal(gptModelIdForRoute('codex:sol', true), 'chatgpt:sol');
+  assert.equal(gptModelIdForRoute('codex:gpt-5.4-luna', true), 'chatgpt:luna');
+  assert.equal(gptModelIdForRoute('codex:gpt-5.4-mini', true), 'chatgpt:sol');
+  assert.equal(gptModelIdForRoute('chatgpt:astra', true), 'chatgpt:astra');
+  // Setting off (the default): Claude Code ids go back to the Codex CLI.
+  assert.equal(gptModelIdForRoute('chatgpt:astra', false), 'codex:astra');
+  assert.equal(gptModelIdForRoute('codex:sol', false), 'codex:sol');
+  for (const id of ['opus', 'evren:glm-5.3', 'ollama:llama3', '', undefined]) {
+    assert.equal(gptModelIdForRoute(id, true), id);
+    assert.equal(gptModelIdForRoute(id, false), id);
   }
+  assert.equal(isGptViaClaudeCode({ 'ide.gptViaClaudeCode': '1' }), true);
+  for (const store of [{}, null, { 'ide.gptViaClaudeCode': '0' }]) assert.equal(isGptViaClaudeCode(store), false);
 });
 
 test('parseCodexUsage reads a weekly-only plan and a two-window plan', () => {

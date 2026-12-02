@@ -53,13 +53,22 @@ const CHATGPT_FAST_FAMILY = 'luna';
 const isChatgptId = (id) => typeof id === 'string' && id.startsWith(CHATGPT_MODEL_PREFIX);
 const chatgptFamilyName = (id) => (isChatgptId(id) ? id.slice(CHATGPT_MODEL_PREFIX.length) : '');
 
-// GPT is only offered through Claude Code: a new session asked for on a Codex CLI
-// model (`codex:sol`, or a versioned `codex:gpt-5.4-sol`) gets the same family as a
-// `chatgpt:` model instead. Any other id passes through unchanged.
-function chatgptIdForNewSession(id) {
-  if (typeof id !== 'string' || !id.startsWith('codex:')) return id;
-  const family = CHATGPT_FAMILIES.find((f) => id.endsWith(f));
-  return CHATGPT_MODEL_PREFIX + (family || 'sol');
+// Settings → Agent models → "Run GPT in Claude Code" (off by default: GPT runs on the
+// Codex CLI). Read from the mirrored settings store so main follows the same choice.
+const GPT_VIA_CLAUDE_CODE_KEY = 'ide.gptViaClaudeCode';
+const isGptViaClaudeCode = (store) => (store || {})[GPT_VIA_CLAUDE_CODE_KEY] === '1';
+
+// Puts a GPT model id on the route the setting picks, keeping its family: with the
+// setting on, a Codex CLI id (`codex:sol`, or a versioned `codex:gpt-5.4-sol`) becomes
+// `chatgpt:sol`; with it off, `chatgpt:sol` becomes `codex:sol`. Other ids pass through.
+function gptModelIdForRoute(id, viaClaudeCode) {
+  if (typeof id !== 'string') return id;
+  if (viaClaudeCode && id.startsWith('codex:')) {
+    const family = CHATGPT_FAMILIES.find((f) => id.endsWith(f));
+    return CHATGPT_MODEL_PREFIX + (family || 'sol');
+  }
+  if (!viaClaudeCode && isChatgptId(id)) return 'codex:' + chatgptFamilyName(id);
+  return id;
 }
 
 const isEvrenId = (id) => typeof id === 'string' && id.startsWith(EVREN_MODEL_PREFIX);
@@ -241,9 +250,13 @@ function chatgptModelArgs(model) {
   return isChatgptId(model) ? ['--model', chatgptFamilyName(model)] : [];
 }
 
-// The Codex `-c` override that sends its ChatGPT traffic through the account proxy.
+// The Codex `-c` override that sends its model traffic (responses, models) through the
+// account proxy. It must be `openai_base_url`, not `chatgpt_base_url`: since codex 0.172 a
+// non-HTTPS `chatgpt_base_url` fails workspace routing ("workspace backend must use an
+// HTTPS origin") and every turn dies after its reconnect attempts. The remaining ChatGPT
+// calls (account checks, plugins) go straight out with the session's own login.
 function codexProxyOverride(port) {
-  return ['-c', `chatgpt_base_url="http://127.0.0.1:${port}${ROUTE_PREFIX[PROVIDER_CODEX]}/backend-api/"`];
+  return ['-c', `openai_base_url="http://127.0.0.1:${port}${ROUTE_PREFIX[PROVIDER_CODEX]}/backend-api/codex"`];
 }
 
 // A request path → { provider, path }: which provider route it belongs to ('' for
@@ -349,7 +362,7 @@ module.exports = {
   isDeepseekId, deepseekModelName, upstreamPath, cleanDeepseekKey, maskDeepseekKey, parseDeepseekBalance, formatDeepseekBalance, deepseekSpawnEnv, DEFAULT_ENTRY_ID,
   EVREN_UPSTREAM_HOST, EVREN_KEY_PREFIX, EVREN_MODEL_PREFIX, CODEX_UPSTREAM_HOST,
   EVREN_MAIN_MODEL, EVREN_FAST_MODEL, EVREN_SESSION_MODELS,
-  CHATGPT_MODEL_PREFIX, CHATGPT_FAMILIES, ROUTE_CHATGPT, isChatgptId, chatgptFamilyName, chatgptSpawnEnv, chatgptIdForNewSession, chatgptModelArgs,
+  CHATGPT_MODEL_PREFIX, CHATGPT_FAMILIES, ROUTE_CHATGPT, isChatgptId, chatgptFamilyName, chatgptSpawnEnv, chatgptModelArgs, GPT_VIA_CLAUDE_CODE_KEY, isGptViaClaudeCode, gptModelIdForRoute,
   isEvrenId, evrenModelName, normalizeProviderStore, resolveActiveEntry,
   cleanEvrenKey, maskEvrenKey, evrenSpawnEnv, codexProxyOverride, splitProviderPath,
   codexLoginFromAuth, parseCodexUsage, credentialHeaders, providerUpstreamHeaders, UPSTREAM_HOST,

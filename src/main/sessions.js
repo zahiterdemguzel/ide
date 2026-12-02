@@ -16,7 +16,8 @@ const { planAccountMove, shouldMoveAfterState, isApiKeyAccount } = require('./ac
 const { ensureAccountProxy } = require('./account-proxy');
 const { canRouteThroughProxy, canMeterThroughProxy, proxyRouteEnv } = require('./account-proxy-lib');
 const { isOllamaId, ollamaName } = require('./ollama-models-lib');
-const { evrenSpawnEnv, deepseekSpawnEnv, chatgptSpawnEnv, chatgptModelArgs, chatgptFamilyName, chatgptIdForNewSession } = require('./provider-accounts-lib');
+const { evrenSpawnEnv, deepseekSpawnEnv, chatgptSpawnEnv, chatgptModelArgs, chatgptFamilyName, isGptViaClaudeCode, gptModelIdForRoute } = require('./provider-accounts-lib');
+const { readStore } = require('./settings-store');
 const { modelFamily, canSwitchModel, codexSpawnArgs, resolveContextTokens } = require('./agent-providers');
 const { latestCodexModel } = require('./codex-latest');
 const { resolveCodex, codexAvailable, codexLoggedIn } = require('./codex');
@@ -93,8 +94,14 @@ function ensureSessionsDir() {
 // sees the old complete file or the new complete one, never a half-written one.
 function writeSessionFileAtomic(filePath, data) {
   const tmp = filePath + '.tmp';
-  fs.writeFileSync(tmp, data);
-  fs.renameSync(tmp, filePath);
+  try {
+    fs.writeFileSync(tmp, data);
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    // A failed write (e.g. ENOSPC) can leave a partial temp file that keeps eating disk.
+    try { fs.unlinkSync(tmp); } catch { /* nothing to clean up */ }
+    throw err;
+  }
 }
 
 // Delete one session's file (on kill or eviction). A missing file is fine — the
@@ -1630,8 +1637,9 @@ bridge.on('set-tool-hooks-enabled', (_e, on) => hookServer.setDetailedToolHooks(
 
 bridge.handle('new-session', guard('creating a session', async (_e, { cols, rows, model: requestedModel, subagentModel, effort, skip, forceMainTree }) => {
   const id = crypto.randomUUID();
-  // New sessions never start the Codex CLI; an older client's `codex:` pick runs in Claude Code.
-  const model = chatgptIdForNewSession(requestedModel);
+  // A GPT pick runs on the route Settings chooses (Codex CLI by default, or Claude
+  // Code), whichever form the client sent — the phone may not know the setting.
+  const model = gptModelIdForRoute(requestedModel, isGptViaClaudeCode(readStore()));
   // The PROJECT, never the active tree: a session created while a worktree
   // session is selected still belongs to the project, and `repo` is what the
   // session list filters on and what per-project settings key on. Where the

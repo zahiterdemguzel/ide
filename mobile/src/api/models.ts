@@ -25,9 +25,17 @@ export const CHATGPT_MODELS: Model[] = [
   { id: 'chatgpt:luna', name: 'Luna (ChatGPT via Claude Code)' },
 ];
 
-// The OpenAI Codex CLI's models. No longer offered for new sessions (GPT runs through
-// Claude Code), but kept so a session started on the Codex CLI before still gets its
-// label and same-family switches.
+// The GPT rows of the phone's New-session menu. The desktop puts the pick on the route
+// its Settings choose (Codex CLI by default, or Claude Code — gptModelIdForRoute), so
+// the phone names the model, not the CLI.
+export const GPT_NEW_SESSION_MODELS: Model[] = [
+  { id: 'chatgpt:sol', name: 'Sol (GPT)' },
+  { id: 'chatgpt:astra', name: 'Astra (GPT)' },
+  { id: 'chatgpt:terra', name: 'Terra (GPT)' },
+  { id: 'chatgpt:luna', name: 'Luna (GPT)' },
+];
+
+// The OpenAI Codex CLI's models: a running codex: session's label and same-family switches.
 export const CODEX_MODELS: Model[] = [
   { id: 'codex:astra', name: 'Astra (latest, Codex)' },
   { id: 'codex:sol', name: 'Sol (latest, Codex)' },
@@ -142,7 +150,7 @@ export async function setSessionModel(id: string): Promise<void> {
 // resolves the model itself), and there's no name worth showing for that.
 export function modelSuffix(id: string): string {
   if (id === DEFAULT_MODEL) return '';
-  const m = MODELS.find((x) => x.id === id) ?? CHATGPT_MODELS.find((x) => x.id === id) ?? CODEX_MODELS.find((x) => x.id === id);
+  const m = MODELS.find((x) => x.id === id) ?? GPT_NEW_SESSION_MODELS.find((x) => x.id === id);
   if (m) return ` (${m.name})`;
   if (isOllamaId(id)) return ` (${ollamaLabel(id)})`;
   return '';

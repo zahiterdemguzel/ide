@@ -6,7 +6,7 @@ const bridge = require('./remote-bridge');
 const { execFile } = require('child_process');
 const { getRepoPath } = require('./repo');
 const { runCommitModel } = require('./commit-model');
-const { parseBlamePorcelain, ignorePattern, appendIgnoreLine, parsePorcelain, parseStatusBranch, parseLog, markPushed, markIncoming, filterCommits, pageCommits, parseStashList, pullNeedsMerge, pushNeedsMerge, mergeHitConflicts, parseBranches, orderBranchesByUsage, firstUrl } = require('./git-parse');
+const { reconcileSmartCommitPlan, parseBlamePorcelain, ignorePattern, appendIgnoreLine, parsePorcelain, parseStatusBranch, parseLog, markPushed, markIncoming, filterCommits, pageCommits, parseStashList, pullNeedsMerge, pushNeedsMerge, mergeHitConflicts, parseBranches, orderBranchesByUsage, firstUrl } = require('./git-parse');
 const { commitMessagePrompt, cleanCommitMessage } = require('./commit-msg');
 const { validateRepoName, ghCreateArgs } = require('./repo-create');
 const { createLimiter } = require('./concurrency');
@@ -364,19 +364,8 @@ async function smartCommitPlan() {
     plan = JSON.parse(text);
   } catch { dropSmartCommitSnapshot(token); return { ok: false, stderr: 'Could not create a smart commit plan.' }; }
   if (!Array.isArray(plan?.commits) || !plan.commits.length) { dropSmartCommitSnapshot(token); return { ok: false, stderr: 'Could not create a smart commit plan.' }; }
-  const seen = new Set();
-  const commits = [];
-  for (const group of plan.commits) {
-    const message = String(group?.message || '').trim().split('\n')[0].slice(0, 120);
-    const groupFiles = Array.isArray(group?.files) ? group.files : [];
-    if (!message || !groupFiles.length) { dropSmartCommitSnapshot(token); return { ok: false, stderr: 'The smart commit plan was incomplete.' }; }
-    for (const file of groupFiles) {
-      if (!files.includes(file) || seen.has(file)) { dropSmartCommitSnapshot(token); return { ok: false, stderr: 'The smart commit plan included invalid files.' }; }
-      seen.add(file);
-    }
-    commits.push({ message, files: groupFiles });
-  }
-  if (seen.size !== files.length) { dropSmartCommitSnapshot(token); return { ok: false, stderr: 'The smart commit plan did not include every changed file.' }; }
+  const commits = reconcileSmartCommitPlan(plan.commits, files);
+  if (!commits) { dropSmartCommitSnapshot(token); return { ok: false, stderr: 'Could not create a smart commit plan.' }; }
   return { ok: true, token, commits };
 }
 
