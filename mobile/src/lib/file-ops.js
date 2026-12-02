@@ -222,7 +222,7 @@ const PAGE_HEAD = `<meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=8, user-scalable=yes">`;
 
 /**
- * The page that shows one image or SVG, centred and pinch-zoomable. The picture is
+ * The page that shows one image or SVG, centred, with pinch / double-tap zoom and pan. The picture is
  * an <img> fed a data URL, so an SVG's scripts never run.
  *
  * @param {{ kind: 'image' | 'svg', base64: string, name: string }} file
@@ -234,15 +234,73 @@ export function imagePreviewHtml({ kind, base64, name }) {
   const sizing = kind === 'svg'
     ? 'width: min(82vw, 82vh); height: min(82vw, 82vh); object-fit: contain;'
     : 'max-width: 100%; max-height: 100vh; object-fit: contain;';
-  return `<!doctype html><html><head>${PAGE_HEAD}<style>
-html, body { margin: 0; height: 100%; background: #0d1117; }
+  // Pinch, pan and double-tap are handled here rather than by the WebView's own page
+  // zoom: that zoom is unreliable on Android and gives the host no way to drive it,
+  // and the screen's +/− buttons call window.zoomBy().
+  return `<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<style>
+html, body { margin: 0; height: 100%; overflow: hidden; background: #0d1117; touch-action: none; }
 body { display: flex; align-items: center; justify-content: center; }
-img { ${sizing} display: block;
+img { ${sizing} display: block; transform-origin: 50% 50%; user-select: none; -webkit-user-select: none;
   background: repeating-conic-gradient(#2d333b 0% 25%, #1c2128 0% 50%) 50% / 16px 16px; }
 </style></head><body>
-<img alt="${escapeHtml(name)}" src="data:${mime};base64,${base64}"
+<img id="pic" alt="${escapeHtml(name)}" src="data:${mime};base64,${base64}" draggable="false"
   onload="window.ReactNativeWebView && window.ReactNativeWebView.postMessage(JSON.stringify({type:'ready'}))"
   onerror="window.ReactNativeWebView && window.ReactNativeWebView.postMessage(JSON.stringify({type:'error',message:'This image could not be decoded on the phone.'}))">
+<script>
+(function () {
+  var pic = document.getElementById('pic');
+  var MAX_SCALE = 8, scale = 1, tx = 0, ty = 0;
+  function apply() {
+    // Keep the picture from being panned out of reach: at most half of it past centre.
+    var limitX = (pic.offsetWidth * scale) / 2, limitY = (pic.offsetHeight * scale) / 2;
+    tx = Math.max(-limitX, Math.min(limitX, tx));
+    ty = Math.max(-limitY, Math.min(limitY, ty));
+    if (scale === 1) { tx = 0; ty = 0; }
+    pic.style.transform = 'translate(' + tx + 'px,' + ty + 'px) scale(' + scale + ')';
+  }
+  // Zoom keeping the point (cx, cy) of the screen fixed under the finger.
+  function zoomAt(factor, cx, cy) {
+    var next = Math.max(1, Math.min(MAX_SCALE, scale * factor));
+    var ratio = next / scale;
+    var dx = cx - window.innerWidth / 2, dy = cy - window.innerHeight / 2;
+    tx = dx - ratio * (dx - tx);
+    ty = dy - ratio * (dy - ty);
+    scale = next;
+    apply();
+  }
+  window.zoomBy = function (factor) { zoomAt(factor, window.innerWidth / 2, window.innerHeight / 2); };
+  window.zoomReset = function () { scale = 1; apply(); };
+  var lastDistance = 0, lastX = 0, lastY = 0, lastTap = 0;
+  function distance(t) { return Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY); }
+  document.addEventListener('touchstart', function (e) {
+    if (e.touches.length === 2) lastDistance = distance(e.touches);
+    else { lastX = e.touches[0].clientX; lastY = e.touches[0].clientY; }
+  }, { passive: false });
+  document.addEventListener('touchmove', function (e) {
+    e.preventDefault();
+    if (e.touches.length === 2) {
+      var d = distance(e.touches);
+      zoomAt(d / (lastDistance || d), (e.touches[0].clientX + e.touches[1].clientX) / 2, (e.touches[0].clientY + e.touches[1].clientY) / 2);
+      lastDistance = d;
+    } else if (scale > 1) {
+      tx += e.touches[0].clientX - lastX; ty += e.touches[0].clientY - lastY;
+      lastX = e.touches[0].clientX; lastY = e.touches[0].clientY;
+      apply();
+    }
+  }, { passive: false });
+  document.addEventListener('touchend', function (e) {
+    if (e.touches.length === 1) { lastX = e.touches[0].clientX; lastY = e.touches[0].clientY; }
+    if (e.touches.length > 0 || e.changedTouches.length !== 1) return;
+    var now = Date.now();
+    if (now - lastTap < 280) {
+      if (scale > 1) window.zoomReset(); else zoomAt(2.5, e.changedTouches[0].clientX, e.changedTouches[0].clientY);
+      lastTap = 0;
+    } else lastTap = now;
+  });
+})();
+</script>
 </body></html>`;
 }
 

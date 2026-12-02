@@ -137,7 +137,7 @@ test('imagePreviewHtml embeds the bytes as a typed data URL and escapes the name
   const html = imagePreviewHtml({ kind: 'svg', base64: 'PHN2Zz4=', name: 'a"<b>.svg' });
   assert.match(html, /src="data:image\/svg\+xml;base64,PHN2Zz4="/);
   assert.match(html, /alt="a&quot;&lt;b&gt;.svg"/);
-  assert.match(html, /user-scalable=yes/);
+  assert.match(html, /window\.zoomBy = /);
   assert.match(imagePreviewHtml({ kind: 'image', base64: 'AA==', name: 'x.png' }), /data:image\/png;base64,AA==/);
 });
 

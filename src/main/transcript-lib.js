@@ -31,7 +31,7 @@ const clip = (s, n) => (s.length > n ? s.slice(0, n) + '\n…' : s);
 // system-reminder blocks, a local command's stdout — is machinery, not conversation.
 const COMMAND_NAME = /<command-name>([\s\S]*?)<\/command-name>/;
 const COMMAND_ARGS = /<command-args>([\s\S]*?)<\/command-args>/;
-const STRIP_TAGS = /<(system-reminder|local-command-stdout|local-command-stderr|user-prompt-submit-hook)>[\s\S]*?<\/\1>/g;
+const STRIP_TAGS = /<(system-reminder|local-command-stdout|local-command-stderr|local-command-caveat|user-prompt-submit-hook|task-notification)>[\s\S]*?<\/\1>/g;
 
 function userText(raw) {
   const cmd = COMMAND_NAME.exec(raw);
@@ -294,6 +294,20 @@ function trim(state) {
   }
 }
 
+// A `user` line the person never typed: the CLI writes background-task completions,
+// the compaction summary and "[Request interrupted…]" markers in the same role. The
+// chat would draw them as the user's own bubbles. Newer CLIs tag every line with
+// `origin.kind` ('human' for typed prompts); older ones are caught by the other flags.
+const INTERRUPT_MARKER = /^\[Request interrupted by user[^\]]*\]$/;
+function isMachineTurn(e) {
+  if (e.isCompactSummary || e.isVisibleInTranscriptOnly) return true;
+  if (e.origin && e.origin.kind && e.origin.kind !== 'human') return true;
+  const content = e.message && e.message.content;
+  const text = typeof content === 'string' ? content
+    : Array.isArray(content) && content.length === 1 && content[0] && content[0].type === 'text' ? String(content[0].text || '') : '';
+  return INTERRUPT_MARKER.test(text.trim());
+}
+
 // Fold one transcript entry into the state. Returns the message it created or
 // changed, or null for an entry that isn't part of the conversation.
 function applyEntry(state, e) {
@@ -303,6 +317,7 @@ function applyEntry(state, e) {
   // show inline either; the Task tool call that spawned it is already in the chat.
   if (e.isSidechain || e.isMeta) return null;
   if (e.type !== 'user' && e.type !== 'assistant') return null;
+  if (e.type === 'user' && isMachineTurn(e)) return null;
   const msg = e.message;
   if (!msg || typeof msg !== 'object') return null;
 

@@ -58,3 +58,13 @@ test('normalizeCandidates: unique strings only, capped', () => {
   const many = Array.from({ length: MAX_CANDIDATES + 50 }, (_, i) => `f${i}.js`);
   assert.equal(normalizeCandidates(many).length, MAX_CANDIDATES);
 });
+
+test('isReadableExternalImage allows images under the session tree, home or temp dir only', () => {
+  const { isReadableExternalImage } = require('../src/main/chat-links-lib');
+  const roots = { cwd: '/work/app', home: '/home/me', tmp: '/tmp' };
+  assert.equal(isReadableExternalImage('/tmp/shot.png', roots), true);
+  assert.equal(isReadableExternalImage('/home/me/Pictures/a.JPG', roots), true);
+  assert.equal(isReadableExternalImage('/etc/photo.png', roots), false);
+  assert.equal(isReadableExternalImage('/tmp/notes.txt', roots), false);
+  assert.equal(isReadableExternalImage('/tmp/../etc/x.png', roots), false);
+});

@@ -8,7 +8,8 @@
 import React, { createContext, useContext, useEffect, useReducer } from 'react';
 import { Linking, Text } from 'react-native';
 
-export type FileTarget = { path: string; line: number };
+// `external`: an image outside the open folder — `path` is then absolute on the desktop.
+export type FileTarget = { path: string; line: number; external?: boolean };
 
 const URL_RE = /\bhttps?:\/\/[^\s)<>"'`]+/gi;
 const PATH_RE = /(?:[A-Za-z]:[\\/]|\.{0,2}[\\/]|~[\\/])?[\w.@+-]+(?:[\\/][\w.@+-]+)*(?::\d+(?::\d+)?|#L\d+)?/g;

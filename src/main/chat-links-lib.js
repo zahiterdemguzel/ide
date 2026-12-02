@@ -66,4 +66,19 @@ function normalizeCandidates(list) {
   return [...seen];
 }
 
-module.exports = { MAX_CANDIDATES, splitLocation, trimDecoration, candidatePath, openFolderRelative, normalizeCandidates };
+// Image files the phone may be shown even from outside the open folder — Claude's
+// screenshots and generated pictures usually sit in a temp dir or the home folder,
+// never in the repo. Images only, and only under the session's tree, the home folder
+// or the OS temp dir, so this isn't a way to read arbitrary files off the machine.
+const { imageMimeForPath } = require('./seen-images-lib');
+
+function isReadableExternalImage(abs, { cwd, home, tmp }) {
+  if (!imageMimeForPath(abs)) return false;
+  return [cwd, home, tmp].filter(Boolean).some((root) => {
+    const rel = path.relative(root, abs);
+    return !rel.startsWith('..') && !path.isAbsolute(rel);
+  });
+}
+
+module.exports = {
+  isReadableExternalImage, MAX_CANDIDATES, splitLocation, trimDecoration, candidatePath, openFolderRelative, normalizeCandidates };

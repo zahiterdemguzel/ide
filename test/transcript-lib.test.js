@@ -228,3 +228,16 @@ test('codex rollout lines never leak into the claude parser and vice versa', () 
   assert.equal(out.length, 1);
   assert.equal(out[0].blocks[0].text, 'hi from claude');
 });
+
+test('user lines the person did not type are not drawn as their messages', () => {
+  const st = createState();
+  const typed = { origin: { kind: 'human' } };
+  const machine = [
+    user('<task-notification><task-id>x</task-id></task-notification>', { uuid: 'n1', origin: { kind: 'task-notification' } }),
+    user('This session is being continued…', { uuid: 'c1', isCompactSummary: true }),
+    user([{ type: 'text', text: '[Request interrupted by user for tool use]' }], { uuid: 'i1' }),
+    user('<task-notification>done</task-notification>', { uuid: 'n2' }),
+  ].join('');
+  const changed = feed(st, machine + user('hello', { uuid: 'h1', ...typed }));
+  assert.deepEqual(changed.map((m) => m.uuid), ['h1']);
+});
