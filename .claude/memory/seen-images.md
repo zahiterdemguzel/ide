@@ -1,6 +1,6 @@
 # "Seen by AI" panel
 
-Lets the user see every image the model was shown in a session: a 140px column to the right of the session terminal, in the order the model saw them (oldest at the top, newest at the bottom, auto-scrolled into view), each a thumbnail + `label · time`. Clicking one opens a full-window lightbox (click or Esc closes it). Desktop only; the phone chat does not show it.
+Lets the user see every image the model was shown in a session: a 140px column to the right of the session terminal, in the order the model saw them (oldest at the top, newest at the bottom, auto-scrolled into view), each a thumbnail + `label · time`. Clicking one opens a full-window lightbox (click or Esc closes it). The phone shows the same history (see below).
 
 ## Where the images come from
 
@@ -19,3 +19,7 @@ Main sends one `session-image` event per image, `{ id, tool, label, at, src }`, 
 `src/renderer/seen-images.js` keeps the history per session, in memory only (capped at 60 data URLs per session; dropped on `session-evicted`; not persisted across restarts). `sessions.js` `updateSessionBar()` calls `showSeenImagesFor(activeId | null)`, so the panel follows the active session. The session bar's eye button (`#session-seen`, hidden while the session has no images) shows the count and toggles the panel. The open/closed choice is stored in `localStorage` `ide.seenPanelOpen` (default open). The panel only appears once the session has an image.
 
 Layout: `#seen-panel` sits in `#center-body` right after `#terminal-host`. While it's open, `#center-body.seen-open` pulls the terminal host's right edge in by `--seen-panel-width`, and the host's `ResizeObserver` (`panes.js`) refits the terminal. The center overlays (file/diff/asset/…) come later in the DOM, so they still cover it. Styles: `src/styles/seen-images.css`. Strings: `seen.*`.
+
+## On the phone
+
+The renderer's copy can't serve a phone, so `hook-server.js` also records each image in main (`seen-images-store.js`: pure, newest last, capped at 30 images / 48 MB per session, dropped by `chat.forget`). `seen-images.js` exposes it to remote clients: `session-seen-images {id}` lists metadata (never bytes) and `session-seen-image {id, index}` returns one image's base64 — indexes stay stable as old ones are trimmed. The chat's header shows an eye + count button once a session has an image (`SeenImagesSheet.tsx`, a thumbnail grid); a tap opens the `FilePreview` screen, which has pinch / double-tap / +/− zoom, **Copy image** (`Clipboard.setImageAsync`), save and share. The history is in memory only, like the desktop's.

@@ -131,6 +131,10 @@ variables the spawned CLI reads:
 - `ANTHROPIC_MODEL` — the main session's model.
 - `CLAUDE_CODE_SUBAGENT_MODEL` — the model used for every subagent.
 
+The group also holds the **Run GPT in Claude Code** toggle (`#settings-gpt-via-claude-code`,
+`ide.gptViaClaudeCode`, off by default): it picks whether GPT models run on the Codex CLI
+(`codex:`) or inside Claude Code (`chatgpt:`). See [codex.md](codex.md).
+
 Two dropdowns in the settings dialog (`#settings-model`, `#settings-subagent-model`)
 set the **defaults** for newly created sessions; `settings.js` owns the registry
 (the `MODELS` array — the source of truth for both dropdowns and the per-session

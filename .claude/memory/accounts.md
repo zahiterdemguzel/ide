@@ -262,12 +262,15 @@ own, so a switch needs no restart. Sessions always run in the default config (`~
   whenever the tab opens.
 - **Codex**: an account is a `CODEX_HOME` folder under `~/.codex-accounts/<name>` holding a
   `codex login`; the default entry is `~/.codex`. Codex spawns get
-  `-c chatgpt_base_url="http://127.0.0.1:<port>/c/backend-api/"` (verified with codex 0.171: all
-  backend traffic then carries `Authorization` + `chatgpt-account-id`, which the proxy replaces from the
-  active account's `auth.json`). A token that ran out is renewed by running `codex login status` as that
+  `-c openai_base_url="http://127.0.0.1:<port>/c/backend-api/codex"`: model traffic (`/models`, the
+  `/responses` WebSocket) carries `Authorization` + `chatgpt-account-id`, which the proxy replaces from the
+  active account's `auth.json`. **Never use `chatgpt_base_url` for this**: codex 0.172 rejects a
+  plain-HTTP one (`workspace backend must use an HTTPS origin without credentials`), so every turn failed
+  after its 5 reconnects and the session died. Account checks/plugins now bypass the proxy with the
+  session's own login. A token that ran out is renewed by running `codex login status` as that
   home — never refreshed by the proxy. No usable login → the session's own credentials pass through.
-  A WebSocket upgrade on `/c/` is tunneled. **Not verified**: a full `/codex/responses` turn through the
-  proxy, and logins kept in the OS keyring instead of `auth.json` (those read as signed out).
+  A WebSocket upgrade on `/c/` is tunneled (verified with codex 0.172: a full `codex exec` turn through the
+  real proxy). **Not verified**: logins kept in the OS keyring instead of `auth.json` (those read as signed out).
 - **DeepSeek**: same shape as Evren (keys encrypted in `providers.json`, `API_KEY_PROVIDERS` in the lib share the
   add/set/probe code in `provider-accounts.js`). A model id `deepseek:<name>` (`DEEPSEEK_MODELS` in
   `renderer/settings.js`: `deepseek-v4-pro`, `deepseek-flash`) is family `deepseek` (frozen for life) and spawns the
