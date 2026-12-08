@@ -7,6 +7,7 @@ const { usageView } = require('./usage-parse');
 const { adoptLoginShellPath } = require('./shell-path');
 const { pickOauthToken, pickOauthCreds } = require('./oauth-creds-lib');
 const { withFolderTrusted } = require('./claude-trust-lib');
+const { pickClaudePath } = require('./claude-path-lib');
 const { keychainServiceFor, credentialsPathFor, claudeJsonPathFor, accountEnv } = require('./accounts-lib');
 const { MODEL_ORDER, requestExtrasFor, isModelRejection } = require('./ai-assist-lib');
 
@@ -21,8 +22,7 @@ function resolveClaude() {
   // native installer puts `claude`), so adopt the login shell's PATH first.
   claudeCmd = adoptLoginShellPath().then(() => new Promise((resolve) => {
     execFile(finder, ['claude'], { encoding: 'utf8' }, (err, stdout) => {
-      const found = !err && stdout.split(/\r?\n/).map((s) => s.trim()).find(Boolean);
-      resolve(found || 'claude');
+      resolve(pickClaudePath(err ? '' : stdout, process.platform, fs.existsSync));
     });
   }));
   return claudeCmd;
