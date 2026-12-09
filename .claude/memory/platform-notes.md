@@ -31,7 +31,7 @@ Dependency is **`@homebridge/node-pty-prebuilt-multiarch`**, not upstream `node-
 
 ## PTY needs a full executable path
 
-node-pty on Windows does **not** search `PATH`. Spawning bare `'claude'` throws `Error: File not found`. `resolveClaude()` runs `where claude` once and caches the absolute path. Keep using it.
+node-pty on Windows does **not** search `PATH`. Spawning bare `'claude'` throws `Error: File not found`. `resolveClaude()` runs `where claude` once and caches the absolute path. Keep using it. An npm install lists an extension-less sh shim first, which node-pty can't run (exit 193), so `claude-path-lib.js` picks the `claude.exe` the shim wraps — not the `.cmd`, which mangles the `--settings` JSON.
 
 ## Electron BrowserWindow flags
 
