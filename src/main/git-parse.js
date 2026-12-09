@@ -153,6 +153,33 @@ function pullNeedsMerge(stderr) {
   return /not possible to fast-forward|diverg/i.test(stderr || '');
 }
 
+// A pull/merge git refused to START because uncommitted edits (or untracked files)
+// touch files the incoming commits change. `--autostash` fixes this by stashing
+// the edits, pulling, and re-applying them.
+function pullBlockedByLocalChanges(output) {
+  return /local changes to the following files would be overwritten|untracked working tree files would be overwritten|please commit your changes or stash them/i.test(output || '');
+}
+
+// Another git process (an agent, an editor) held .git/index.lock at that instant.
+// The lock is transient, so the caller retries instead of surfacing the failure.
+function isIndexLockError(output) {
+  return /index\.lock['"]?: file exists|unable to create .*index\.lock/i.test(output || '');
+}
+
+// How a conflicted file can be settled without a human or Claude. 'theirs' takes
+// the incoming version: lockfiles and binary media are regenerated or replaced
+// wholesale, never hand-merged. 'union' keeps both sides' lines: append-style text
+// (notes, ignore lists, logs) where each side only added entries. Anything else
+// (source code, JSON, CSV) needs judgement, so it returns null and stays conflicted.
+const TAKE_THEIRS_NAMES = /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|Cargo\.lock|poetry\.lock|Pipfile\.lock|composer\.lock)$/;
+const TAKE_THEIRS_EXTENSIONS = /\.(png|jpe?g|gif|webp|ico|mp4|mov|webm|mp3|wav|ogg|blend|glb|fbx|zip|pdf|ttf|otf|woff2?)$/i;
+const UNION_EXTENSIONS = /\.(md|txt|jsonl)$|(^|\/)\.gitignore$/i;
+function autoResolveStrategy(filePath) {
+  if (TAKE_THEIRS_NAMES.test(filePath) || TAKE_THEIRS_EXTENSIONS.test(filePath)) return 'theirs';
+  if (UNION_EXTENSIONS.test(filePath)) return 'union';
+  return null;
+}
+
 // The push counterpart: a push the remote REJECTED because it has commits we don't
 // (someone else pushed first). The fix is the same pull/merge/push a Claude session
 // can do. git phrases this as "Updates were rejected … fetch first" / "non-fast-forward"
@@ -306,4 +333,4 @@ function reconcileSmartCommitPlan(rawCommits, files) {
   return commits;
 }
 
-module.exports = { reconcileSmartCommitPlan, parseBlamePorcelain, ignorePattern, appendIgnoreLine, CONFLICT, parsePorcelain, parseStatusBranch, parseLog, markPushed, markIncoming, filterCommits, pageCommits, parseStashList, sumNumstat, pullNeedsMerge, pushNeedsMerge, mergeHitConflicts, parseBranches, orderBranchesByUsage, firstUrl };
+module.exports = { reconcileSmartCommitPlan, parseBlamePorcelain, ignorePattern, appendIgnoreLine, CONFLICT, parsePorcelain, parseStatusBranch, parseLog, markPushed, markIncoming, filterCommits, pageCommits, parseStashList, sumNumstat, pullNeedsMerge, pullBlockedByLocalChanges, isIndexLockError, autoResolveStrategy, pushNeedsMerge, mergeHitConflicts, parseBranches, orderBranchesByUsage, firstUrl };

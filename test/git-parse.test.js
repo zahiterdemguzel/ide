@@ -1,6 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { reconcileSmartCommitPlan, parseBlamePorcelain, parsePorcelain, parseStatusBranch, parseLog, markPushed, markIncoming, filterCommits, pageCommits, parseStashList, sumNumstat, pullNeedsMerge, pushNeedsMerge, mergeHitConflicts, parseBranches, orderBranchesByUsage, firstUrl, ignorePattern, appendIgnoreLine, CONFLICT } = require('../src/main/git-parse');
+const { reconcileSmartCommitPlan, parseBlamePorcelain, parsePorcelain, parseStatusBranch, parseLog, markPushed, markIncoming, filterCommits, pageCommits, parseStashList, sumNumstat, pullNeedsMerge, pullBlockedByLocalChanges, isIndexLockError, autoResolveStrategy, pushNeedsMerge, mergeHitConflicts, parseBranches, orderBranchesByUsage, firstUrl, ignorePattern, appendIgnoreLine, CONFLICT } = require('../src/main/git-parse');
 
 test('parsePorcelain: splits staged, unstaged, and untracked', () => {
   const out = [
@@ -395,4 +395,25 @@ test('reconcileSmartCommitPlan: drops invented/duplicate files and commits the m
 
 test('reconcileSmartCommitPlan: returns null when nothing usable remains', () => {
   assert.equal(reconcileSmartCommitPlan([{ message: 'x', files: ['ghost.js'] }], SMART_FILES), null);
+});
+
+test('pullBlockedByLocalChanges: matches git refusing because of uncommitted edits', () => {
+  assert.equal(pullBlockedByLocalChanges('error: Your local changes to the following files would be overwritten by merge:\n\ta.py\nPlease commit your changes or stash them before you merge.'), true);
+  assert.equal(pullBlockedByLocalChanges('error: The following untracked working tree files would be overwritten by merge:'), true);
+  assert.equal(pullBlockedByLocalChanges('fatal: Not possible to fast-forward, aborting.'), false);
+});
+
+test('isIndexLockError: matches a held .git/index.lock only', () => {
+  assert.equal(isIndexLockError("fatal: Unable to create '/r/.git/index.lock': File exists."), true);
+  assert.equal(isIndexLockError('fatal: could not read from remote repository'), false);
+});
+
+test('autoResolveStrategy: lockfiles and media take theirs, notes union, code stays manual', () => {
+  assert.equal(autoResolveStrategy('package-lock.json'), 'theirs');
+  assert.equal(autoResolveStrategy('web/yarn.lock'), 'theirs');
+  assert.equal(autoResolveStrategy('addons/x/publish/output/gallery_01.png'), 'theirs');
+  assert.equal(autoResolveStrategy('.claude/memory/MEMORY.md'), 'union');
+  assert.equal(autoResolveStrategy('.gitignore'), 'union');
+  assert.equal(autoResolveStrategy('src/main/git.js'), null);
+  assert.equal(autoResolveStrategy('config.json'), null);
 });

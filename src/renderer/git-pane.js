@@ -14,8 +14,9 @@ import { t } from '../i18n/index.js';
 // operation the user was running (`operation`, a translated phrase) and the exact
 // git error, so the agent knows both what was being attempted and what went wrong
 // without re-deriving either.
-async function offerClaudeMerge(title, message, errorText, operation) {
-  if (!(await confirmDialog({ title, message, ok: t('git.letClaude') }))) return;
+// `autoStart` skips the confirm dialog: a conflicted merge is always handed to Claude.
+async function offerClaudeMerge(title, message, errorText, operation, autoStart = false) {
+  if (!autoStart && !(await confirmDialog({ title, message, ok: t('git.letClaude') }))) return;
   const err = (errorText || '').trim();
   const parts = [t('git.mergePrompt')];
   if (operation) parts.push(`${t('git.mergePromptOp')} ${operation}`);
@@ -957,7 +958,7 @@ syncBtn.onclick = async () => {
   const r = await window.api.gitPull();
   syncBtn.classList.remove('loading');
   syncBtn.disabled = false;
-  showGitMsg(r.ok ? (r.merged ? 'Synced (merged remote changes)' : 'Synced') : (r.stderr || 'Sync failed'), r.ok);
+  showGitMsg(r.ok ? (r.autoResolved ? 'Synced (conflicts auto-resolved)' : r.merged ? 'Synced (merged remote changes)' : 'Synced') : (r.stderr || 'Sync failed'), r.ok);
   refreshGit();
   // The pull moved incoming commits into local history; keep the History preview in sync.
   if (!historyView.hidden) refreshHistory();
@@ -968,7 +969,7 @@ syncBtn.onclick = async () => {
 // conflicts (left in the tree, listed in the Conflicts section) or git refused to
 // start the merge. Both are offered to a Claude session, worded for the case.
 function offerMergeHelp(r, title, message, operation) {
-  if (r.conflicted) offerClaudeMerge(t('git.conflictsTitle'), t('git.conflictsMsg'), r.stderr, t('git.opResolve'));
+  if (r.conflicted) offerClaudeMerge(t('git.conflictsTitle'), t('git.conflictsMsg'), r.stderr, t('git.opResolve'), true);
   else offerClaudeMerge(title, message, r.stderr, operation);
 }
 const commitBtn = document.getElementById('git-commit');

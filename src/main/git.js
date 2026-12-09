@@ -6,7 +6,7 @@ const bridge = require('./remote-bridge');
 const { execFile } = require('child_process');
 const { getRepoPath } = require('./repo');
 const { runCommitModel } = require('./commit-model');
-const { reconcileSmartCommitPlan, parseBlamePorcelain, ignorePattern, appendIgnoreLine, parsePorcelain, parseStatusBranch, parseLog, markPushed, markIncoming, filterCommits, pageCommits, parseStashList, pullNeedsMerge, pushNeedsMerge, mergeHitConflicts, parseBranches, orderBranchesByUsage, firstUrl } = require('./git-parse');
+const { reconcileSmartCommitPlan, parseBlamePorcelain, ignorePattern, appendIgnoreLine, parsePorcelain, parseStatusBranch, parseLog, markPushed, markIncoming, filterCommits, pageCommits, parseStashList, pullNeedsMerge, pullBlockedByLocalChanges, isIndexLockError, autoResolveStrategy, pushNeedsMerge, mergeHitConflicts, parseBranches, orderBranchesByUsage, firstUrl } = require('./git-parse');
 const { commitMessagePrompt, cleanCommitMessage } = require('./commit-msg');
 const { validateRepoName, ghCreateArgs } = require('./repo-create');
 const { createLimiter } = require('./concurrency');
@@ -723,15 +723,94 @@ bridge.handle('git-fetch', () => git(['fetch']));
 // (there is no tty). A conflicting merge is left in place, exactly like VS Code:
 // the Conflicts section lists the files and the renderer offers a Claude session.
 // Holds repoWrite: the merge moves HEAD, so it must not race a commit/undo.
+// Self-healing: a transient .git/index.lock is retried, and a pull blocked by
+// uncommitted edits is redone with --autostash (stash, pull, re-apply), so the
+// user never has to stash by hand. A conflict on re-apply keeps the stash.
+const INDEX_LOCK_RETRIES = 5;
+const INDEX_LOCK_WAIT_MS = 600;
+
+const STALE_LOCK_AGE_MS = 30000;
+
+// A crashed git leaves index.lock behind forever. Only a lock that has sat
+// untouched for 30s is treated as stale; a live holder rewrites it far sooner.
+function removeStaleIndexLock() {
+  const lockPath = path.join(getRepoPath() || '', '.git', 'index.lock');
+  try {
+    if (Date.now() - fs.statSync(lockPath).mtimeMs < STALE_LOCK_AGE_MS) return false;
+    fs.unlinkSync(lockPath);
+    return true;
+  } catch { return false; }
+}
+
+async function gitRetryingIndexLock(args, opts) {
+  let result = await git(args, opts);
+  for (let attempt = 0; attempt < INDEX_LOCK_RETRIES && !result.ok && isIndexLockError(result.stderr); attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, INDEX_LOCK_WAIT_MS));
+    result = await git(args, opts);
+  }
+  if (!result.ok && isIndexLockError(result.stderr) && removeStaleIndexLock()) result = await git(args, opts);
+  return result;
+}
+
 function pullFromUpstream() {
   return repoWrite(async () => {
-    const pull = await git(['pull', '--ff-only']);
+    const mergeEnv = { env: { ...process.env, GIT_MERGE_AUTOEDIT: 'no' } };
+    let pull = await gitRetryingIndexLock(['pull', '--ff-only'], mergeEnv);
+    if (!pull.ok && pullBlockedByLocalChanges(pull.stdout + '\n' + pull.stderr)) {
+      pull = await gitRetryingIndexLock(['pull', '--ff-only', '--autostash'], mergeEnv);
+    }
     if (pull.ok || !pullNeedsMerge(pull.stderr)) return { ...pull, needsMerge: false };
-    const merge = await git(['merge', '--no-edit', '@{u}'], { env: { ...process.env, GIT_MERGE_AUTOEDIT: 'no' } });
+    let merge = await gitRetryingIndexLock(['merge', '--no-edit', '--autostash', '@{u}'], mergeEnv);
     if (merge.ok) return { ...merge, merged: true, needsMerge: false };
     const conflicted = mergeHitConflicts(merge.stdout + '\n' + merge.stderr);
+    if (conflicted && await autoResolveConflicts()) return { ok: true, stdout: merge.stdout, stderr: '', merged: true, autoResolved: true, needsMerge: false };
     return { ...merge, stderr: merge.stdout.trim() || merge.stderr, conflicted, needsMerge: true };
   });
+}
+
+// Settle every conflicted file that has a mechanical answer (see
+// autoResolveStrategy), then finish the merge commit if nothing is left. Returns
+// true only when the merge is fully done; otherwise the remaining files stay
+// conflicted for the Claude hand-off and the already-settled ones stay staged.
+async function autoResolveConflicts() {
+  const listed = await git(['diff', '--name-only', '--diff-filter=U']);
+  const conflictedFiles = listed.stdout.split('\n').map((f) => f.trim()).filter(Boolean);
+  if (!listed.ok || !conflictedFiles.length) return false;
+  let unresolved = 0;
+  for (const file of conflictedFiles) {
+    const strategy = autoResolveStrategy(file);
+    const settled = strategy === 'theirs' ? await takeIncomingVersion(file)
+      : strategy === 'union' ? await unionMergeFile(file) : false;
+    if (!settled) unresolved++;
+  }
+  if (unresolved) return false;
+  const commit = await git(['commit', '--no-edit'], { env: { ...process.env, GIT_EDITOR: 'true' } });
+  return commit.ok;
+}
+
+async function takeIncomingVersion(file) {
+  const checkout = await git(['checkout', '--theirs', '--', file]);
+  return checkout.ok && (await git(['add', '--', file])).ok;
+}
+
+// Three-way merge that keeps both sides' added lines instead of writing conflict
+// markers. A missing base (file added on both sides) merges against empty.
+async function unionMergeFile(file) {
+  const stage = async (n) => { const r = await git(['show', `:${n}:${file}`]); return r.ok ? r.stdout : ''; };
+  const [base, ours, theirs] = [await stage(1), await stage(2), await stage(3)];
+  const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'ide-union-'));
+  try {
+    const paths = { base: path.join(dir, 'base'), ours: path.join(dir, 'ours'), theirs: path.join(dir, 'theirs') };
+    fs.writeFileSync(paths.base, base);
+    fs.writeFileSync(paths.ours, ours);
+    fs.writeFileSync(paths.theirs, theirs);
+    const merged = await git(['merge-file', '--union', '-p', paths.ours, paths.base, paths.theirs]);
+    if (!merged.ok) return false;
+    fs.writeFileSync(path.join(getRepoPath(), file), merged.stdout);
+    return (await git(['add', '--', file])).ok;
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 // On a divergence failure, `needsMerge` lets the renderer offer to hand the rest
