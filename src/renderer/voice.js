@@ -6,6 +6,7 @@ import { HOLD_TARGET, HOLD_TO_TALK_MS, MAX_HOLD_MS, appendPhrase, holdOutcome } 
 
 const STORE = { enabled: 'ide.voiceEnabled', model: 'ide.voiceModel', language: 'ide.voiceLanguage' };
 const DEFAULT_MODEL = 'turbo';
+const onWindows = navigator.platform.toLowerCase().startsWith('win');
 // Matches DEFAULT_LANGUAGE in src/main/stt-lib.js (Turkish + English), which is the
 // authority — main re-resolves whatever it's sent, so a drift here can't break it.
 const DEFAULT_LANGUAGE = 'en-tr';
@@ -280,7 +281,8 @@ function syncToFocus(immediate = false) {
   const focused = document.hasFocus() ? focusedTerminalSession() : null;
   if (gestureSession !== focused) gestureSession = null;
   if (pausedSession !== focused) pausedSession = null;
-  const id = gestureSession || (active() && focused !== pausedSession ? focused : null);
+  // On Windows, focus alone does not arm dictation — an explicit right-click gesture is required.
+  const id = gestureSession || (!onWindows && active() && focused !== pausedSession ? focused : null);
   if ((wanted?.id || null) !== id) {
     disarm();
     if (id) wanted = { id };

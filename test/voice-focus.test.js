@@ -51,3 +51,9 @@ test('automatic dictation follows keyboard focus', () => {
     'moving the pointer across a pane must not start dictation',
   );
 });
+
+test('Windows requires right-click gesture rather than focus alone', () => {
+  assert.match(voiceSrc, /onWindows\s*=\s*navigator\.platform\.toLowerCase\(\)\.startsWith\(['"]win['"]\)/);
+  assert.match(voiceSrc, /gestureSession\s*\|\|\s*\(!onWindows\s*&&\s*active\(\)/);
+  assert.match(sessionsSrc, /addEventListener\(['"]contextmenu['"]/);
+});

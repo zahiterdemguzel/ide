@@ -10,7 +10,6 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { spawnSync } from 'node:child_process';
@@ -79,6 +78,19 @@ function extract(archive, into) {
   if (r.status !== 0) throw new Error(`tar failed: ${String(r.stderr || '').trim() || `exit ${r.status}`}`);
 }
 
+function moveFile(src, dest) {
+  try {
+    fs.renameSync(src, dest);
+  } catch (err) {
+    if (err && err.code === 'EXDEV') {
+      fs.copyFileSync(src, dest);
+      fs.rmSync(src, { force: true });
+    } else {
+      throw err;
+    }
+  }
+}
+
 // The archives name their weights after the model (`turbo-encoder.int8.onnx`,
 // `base.en-encoder.int8.onnx`, …). Normalizing to fixed names here means the
 // engine needs no per-model filename knowledge, and dropping the fp32 weights the
@@ -99,9 +111,9 @@ function collect(fromDir, files) {
   if (missing.length) throw new Error(`archive has no ${missing.join(', ')}`);
 
   fs.mkdirSync(files.dir, { recursive: true });
-  fs.renameSync(found.encoder, files.encoder);
-  fs.renameSync(found.decoder, files.decoder);
-  fs.renameSync(found.tokens, files.tokens);
+  moveFile(found.encoder, files.encoder);
+  moveFile(found.decoder, files.decoder);
+  moveFile(found.tokens, files.tokens);
 }
 
 async function fetchModel(model) {
@@ -115,7 +127,7 @@ async function fetchModel(model) {
   const archive = path.join(cacheDir, model.archive);
   if (statSize(archive) !== model.bytes) await download(assetUrl(model.archive), archive, model.bytes);
 
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `stt-${model.id}-`));
+  const tmp = fs.mkdtempSync(path.join(cacheDir, `extract-${model.id}-`));
   try {
     extract(archive, tmp);
     collect(tmp, files);
