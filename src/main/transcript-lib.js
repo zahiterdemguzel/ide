@@ -432,4 +432,22 @@ function parseTranscript(text) {
   return state.msgs;
 }
 
-module.exports = { createState, feed, applyEntry, parseTranscript, toolTitle, userText, hasTranscriptInterrupt, MAX_MESSAGES };
+// Extract the first user prompt from an Antigravity (`agy`) transcript JSONL.
+// Antigravity has no UserPromptSubmit hook, so this is the only place the user's
+// opening prompt is recorded.
+function extractAgyFirstPrompt(text) {
+  if (!text) return '';
+  for (const line of String(text).split('\n')) {
+    if (!line.trim()) continue;
+    let e;
+    try { e = JSON.parse(line); } catch { continue; }
+    if (e && e.type === 'USER_INPUT') {
+      const m = AGY_USER_REQUEST.exec(String(e.content || ''));
+      const prompt = m ? m[1].trim() : '';
+      if (prompt) return prompt;
+    }
+  }
+  return '';
+}
+
+module.exports = { createState, feed, applyEntry, parseTranscript, toolTitle, userText, hasTranscriptInterrupt, extractAgyFirstPrompt, MAX_MESSAGES };

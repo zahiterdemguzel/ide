@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const lib = require('../src/main/agy-lib');
 const { modelFamily, canSwitchModel } = require('../src/main/agent-providers');
 const { eventToState, deriveStatus } = require('../src/main/hook-events');
-const { parseTranscript } = require('../src/main/transcript-lib');
+const { parseTranscript, extractAgyFirstPrompt } = require('../src/main/transcript-lib');
 
 test('agy ids form their own family and switch within it only', () => {
   assert.equal(modelFamily('agy:gemini-4-neon-high'), 'agy');
@@ -115,4 +115,33 @@ test('a failing command settles as an error, but non-command output mentioning a
 test('normalizeAgyPayload tolerates non-object toolCall.args without spreading strings', () => {
   const pre = lib.normalizeAgyPayload({ ...base, hookEventName: 'PreToolUse', toolCall: { name: 'run_command', args: 'bad' } });
   assert.deepEqual(pre.tool_input, { command: '' });
+});
+
+test('read_file normalizes to Read with file_path and forwards result as tool_response', () => {
+  const post = lib.normalizeAgyPayload({
+    ...base,
+    hookEventName: 'PostToolUse',
+    toolCall: { name: 'read_file', args: { Path: '/repo/shot.png' } },
+    result: 'Showing binary file of type image/png',
+  });
+  assert.equal(post.tool_name, 'Read');
+  assert.equal(post.tool_input.file_path, '/repo/shot.png');
+  assert.equal(post.tool_response, 'Showing binary file of type image/png');
+});
+
+test('agySlashCommand stashes any draft with Ctrl+E/Ctrl+U, runs the command, and yanks it back with Ctrl+Y', () => {
+  assert.equal(lib.agySlashCommand('/effort high'), '\x05\x15/effort high\r\x19');
+  assert.equal(lib.agySlashCommand('/model gemini-4-hydrogen-high'), '\x05\x15/model gemini-4-hydrogen-high\r\x19');
+});
+
+test('extractAgyFirstPrompt reads the first USER_INPUT prompt and ignores noise/empty lines', () => {
+  const lines = [
+    '{not json',
+    JSON.stringify({ step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', content: 'boot' }),
+    JSON.stringify({ step_index: 1, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>\n  explain this repo  \n</USER_REQUEST>\n<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>' }),
+    JSON.stringify({ step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>\nsecond prompt\n</USER_REQUEST>' }),
+  ].join('\n');
+  assert.equal(extractAgyFirstPrompt(lines), 'explain this repo');
+  assert.equal(extractAgyFirstPrompt(''), '');
+  assert.equal(extractAgyFirstPrompt(JSON.stringify({ step_index: 0, type: 'PLANNER_RESPONSE', content: 'hi' })), '');
 });

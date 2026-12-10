@@ -4,8 +4,8 @@ const { MAX_PERSIST_BYTES, persistedState, serializeSession, deserializeSession,
 const { DEFAULT_EFFORT } = require('../src/main/agent-effort');
 
 // A live in-memory session entry the way sessions.js holds it.
-function liveSession({ repo = '', firstPrompt = '', name = '', archived = false, state = 'completed', model = '', subagentModel = '', effort = '', transcript = '', startedAt = 0, lastActiveAt = 0, tool = null, edits = [], fileOps = [] } = {}) {
-  return { pty: {}, preStatus: { junk: 1 }, suspended: archived, archived, repo, firstPrompt, name, state, model, subagentModel, effort, transcript, startedAt, lastActiveAt, tool, edits: new Map(edits), fileOps: new Map(fileOps) };
+function liveSession({ repo = '', firstPrompt = '', name = '', archived = false, state = 'completed', model = '', subagentModel = '', effort = '', agentSessionId = '', transcript = '', startedAt = 0, lastActiveAt = 0, tool = null, edits = [], fileOps = [] } = {}) {
+  return { pty: {}, preStatus: { junk: 1 }, suspended: archived, archived, repo, firstPrompt, name, state, model, subagentModel, effort, agentSessionId, transcript, startedAt, lastActiveAt, tool, edits: new Map(edits), fileOps: new Map(fileOps) };
 }
 
 test('serializeSession: drops runtime-only fields and flattens the Maps', () => {
@@ -261,4 +261,12 @@ test('deserializeSession: an ordinary session has no worktree fields set', () =>
 test('isSessionPersistable: a worktree session survives with no prompt or edits', () => {
   assert.equal(isSessionPersistable({ firstPrompt: '', worktree: '/w' }), true);
   assert.equal(isSessionPersistable({ firstPrompt: '', worktree: '' }), false);
+});
+
+test('isSessionPersistable: an active/completed session with an agent id or transcript survives without firstPrompt, while an idle husk does not', () => {
+  assert.equal(isSessionPersistable(liveSession({ agentSessionId: 'c1', state: 'idle' })), false);
+  assert.equal(isSessionPersistable(liveSession({ transcript: '/t.jsonl', state: 'idle' })), false);
+  assert.equal(isSessionPersistable(liveSession({ agentSessionId: 'c1', state: 'working' })), true);
+  assert.equal(isSessionPersistable(liveSession({ agentSessionId: 'c1', state: 'completed' })), true);
+  assert.equal(isSessionPersistable(liveSession({ transcript: '/t.jsonl', state: 'interrupted' })), true);
 });

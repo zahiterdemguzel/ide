@@ -105,13 +105,22 @@ function agySpawnEnv(baseEnv, ideId, port) {
   return { ...baseEnv, [ENV_SESSION_ID]: ideId, [ENV_HOOK_PORT]: String(port) };
 }
 
-// agy's shell tool, named the way the Claude-shaped pipeline expects so the `git push`
-// sniff and the bulk-VCS exemption work unchanged.
+// Antigravity (`agy`) has no Ctrl+S draft-stash, so move to end-of-line (Ctrl+E),
+// kill the current draft to its kill ring (Ctrl+U), run the slash command, and
+// yank the draft back (Ctrl+Y).
+function agySlashCommand(command) {
+  return `\x05\x15${command}\r\x19`;
+}
+
+// agy's shell and file-read tools, named the way the Claude-shaped pipeline expects so
+// the `git push` sniff, bulk-VCS/readonly rules, and "Seen by AI" image tracking work unchanged.
 const SHELL_TOOL = 'run_command';
+const READ_TOOL = 'read_file';
 function claudeShapedTool(toolCall) {
   const name = String(toolCall?.name || '');
   const args = toolCall?.args && typeof toolCall.args === 'object' ? toolCall.args : {};
   if (name === SHELL_TOOL) return { tool_name: 'Bash', tool_input: { ...args, command: String(args.CommandLine || '') } };
+  if (name === READ_TOOL) return { tool_name: 'Read', tool_input: { ...args, file_path: String(args.Path || args.file_path || '') } };
   return { tool_name: name, tool_input: args };
 }
 
@@ -128,8 +137,16 @@ function normalizeAgyPayload(p) {
   switch (p.hookEventName) {
     case 'SessionStart': return { ...out, hook_event_name: 'SessionStart' };
     case 'PreInvocation': return { ...out, hook_event_name: 'PreInvocation' };
-    case 'PreToolUse':
-    case 'PostToolUse': return { ...out, hook_event_name: p.hookEventName, ...claudeShapedTool(p.toolCall) };
+    case 'PreToolUse': return { ...out, hook_event_name: 'PreToolUse', ...claudeShapedTool(p.toolCall) };
+    case 'PostToolUse': {
+      const response = p.toolResponse !== undefined ? p.toolResponse : p.result;
+      return {
+        ...out,
+        hook_event_name: 'PostToolUse',
+        ...claudeShapedTool(p.toolCall),
+        ...(response !== undefined ? { tool_response: response } : {}),
+      };
+    }
     case 'Stop': return p.fullyIdle === false ? null : { ...out, hook_event_name: 'Stop' };
     default: return null;
   }
@@ -137,6 +154,6 @@ function normalizeAgyPayload(p) {
 
 module.exports = {
   AGY_PREFIX, isAgyId, agyModelName, agyHookCommand, mergeAgyHooks, withExcludeLine,
-  agySpawnArgs, agySpawnEnv, agyModelWithEffort, normalizeAgyPayload,
+  agySpawnArgs, agySpawnEnv, agyModelWithEffort, agySlashCommand, normalizeAgyPayload,
   HOOKS_DIR, HOOKS_FILE, ENV_SESSION_ID, ENV_HOOK_PORT,
 };

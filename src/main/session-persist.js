@@ -143,9 +143,18 @@ function sizeOf(x) {
 }
 // A worktree session counts as persistable even with no prompt and no tracked
 // edits: it owns a real directory and a real branch on disk. Dropping the record
-// would orphan both, with nothing left to point at them.
+// would orphan both, with nothing left to point at them. Likewise, a session that
+// has already started a conversation (`state !== 'idle'` with a recorded
+// `agentSessionId` or `transcript`) must survive even if `firstPrompt` hasn't
+// been extracted yet (e.g. an Antigravity session closed mid-turn).
 function isSessionPersistable(s) {
-  return !!(s && (s.firstPrompt || s.worktree || sizeOf(s.edits) || sizeOf(s.fileOps)));
+  return !!(s && (
+    s.firstPrompt
+    || s.worktree
+    || sizeOf(s.edits)
+    || sizeOf(s.fileOps)
+    || ((s.agentSessionId || s.transcript) && s.state && s.state !== 'idle')
+  ));
 }
 
 // Approximate on-disk footprint of one serialized session, in bytes.

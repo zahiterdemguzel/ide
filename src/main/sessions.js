@@ -19,7 +19,7 @@ const { isOllamaId, ollamaName } = require('./ollama-models-lib');
 const { evrenSpawnEnv, deepseekSpawnEnv, chatgptSpawnEnv, chatgptModelArgs, chatgptFamilyName, isGptViaClaudeCode, gptModelIdForRoute } = require('./provider-accounts-lib');
 const { readStore } = require('./settings-store');
 const { modelFamily, canSwitchModel, codexSpawnArgs, resolveContextTokens } = require('./agent-providers');
-const { agySpawnArgs, agySpawnEnv } = require('./agy-lib');
+const { agySpawnArgs, agySpawnEnv, agyModelWithEffort, agySlashCommand } = require('./agy-lib');
 const { resolveAgy, agyAvailable, ensureAgyHooks } = require('./agy');
 const { latestCodexModel } = require('./codex-latest');
 const { resolveCodex, codexAvailable, codexLoggedIn } = require('./codex');
@@ -35,6 +35,7 @@ const { settleTarget, sameTree } = require('./fs-watch-lib');
 const { git } = require('./git');
 const { sharedDataDir } = require('./instance');
 const { serializeSession, deserializeSession, isSessionPersistable, sessionBytes, enforceLimit, persistedState } = require('./session-persist');
+const { extractAgyFirstPrompt } = require('./transcript-lib');
 const { DiskBackedMap, isUnloaded } = require('./disk-backed-map');
 const { isUsageLimitStop } = require('./hook-events');
 const push = require('./push');
@@ -326,12 +327,51 @@ function evictOverBudget() {
   broadcastSessions();
 }
 
+const AGY_PROMPT_READ_BYTES = 256 * 1024;
+function readHeadSync(file, maxBytes) {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(maxBytes);
+    const n = fs.readSync(fd, buf, 0, maxBytes, 0);
+    return buf.toString('utf8', 0, n);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+async function readHead(file, maxBytes) {
+  const handle = await fs.promises.open(file, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(maxBytes);
+    const { bytesRead } = await handle.read(buf, 0, maxBytes, 0);
+    return buf.toString('utf8', 0, bytesRead);
+  } finally {
+    await handle.close();
+  }
+}
+function readAgyFirstPromptSync(file) {
+  if (!file) return '';
+  try { return extractAgyFirstPrompt(readHeadSync(file, AGY_PROMPT_READ_BYTES)); }
+  catch { return ''; }
+}
+async function readAgyFirstPrompt(file) {
+  if (!file) return '';
+  try { return extractAgyFirstPrompt(await readHead(file, AGY_PROMPT_READ_BYTES)); }
+  catch { return ''; }
+}
+function fillAgyFirstPromptSync(s) {
+  if (s && modelFamily(s.model) === 'agy' && !s.firstPrompt && s.transcript) {
+    const prompt = readAgyFirstPromptSync(s.transcript);
+    if (prompt) s.firstPrompt = prompt;
+  }
+}
+
 // Write one session to its own file (the common case: a single session changed). The
 // `_seq` rides along so load can restore creation order. Evicts over-budget sessions
 // after the write. A throw here must never crash the app — it's surfaced instead.
 function persistSession(id) {
   const s = sessions.get(id);
   if (!s) return;
+  fillAgyFirstPromptSync(s);
   // A session with no conversation and no tracked work isn't worth saving — and
   // resuming it later fails with "No conversation found" (see isSessionPersistable).
   // `new-session` persists on create, so this is the no-op that keeps a never-used
@@ -363,6 +403,7 @@ function persistSessions() {
       clearTimeout(persistTimers.get(id));
       persistTimers.delete(id);
       const s = sessions.get(id);
+      fillAgyFirstPromptSync(s);
       if (!isSessionPersistable(s)) { removeSessionFile(id); continue; }
       writeSessionFile(id, s);
     }
@@ -1286,6 +1327,17 @@ async function recordSessionActivity(payload) {
     chat.noteTranscript(payload.session_id, payload.transcript_path);
     if (isNew) schedulePersist(payload.session_id); // not `changed`: no client's view of the session moved
   }
+  // Antigravity has no UserPromptSubmit hook, so read the opening prompt from its
+  // transcript once it appears (needed for the row title, auto-naming, and
+  // persistence when the session makes no file edits).
+  if (modelFamily(s.model) === 'agy' && !s.firstPrompt && s.transcript) {
+    const prompt = await readAgyFirstPrompt(s.transcript);
+    if (!s.firstPrompt && prompt) {
+      s.firstPrompt = prompt;
+      generateSessionName(payload.session_id, s.firstPrompt);
+      changed = true;
+    }
+  }
   // A phone sees the session as a chat, never as a terminal, so a question the TUI is
   // drawing would be invisible to it. The payload that announces the question is the
   // one place it can be read from whole (see ask-lib.js) — this is that seam. The
@@ -1951,7 +2003,11 @@ bridge.on('set-session-model', guardOn('changing session model', (_e, { id, mode
   if (!canSwitchModel(s.model, chosen)) return;
   s.model = chosen;
   persistSession(id);
-  if (s.pty && runsOwnArgv(modelFamily(chosen))) {
+  if (s.pty && modelFamily(chosen) === 'agy') {
+    // Antigravity supports `/model <id>` at runtime, so switch in place without
+    // killing the PTY or losing the user's draft / terminal scrollback.
+    s.pty.write(agySlashCommand(`/model ${agyModelWithEffort(chosen, s.effort)}`));
+  } else if (s.pty && runsOwnArgv(modelFamily(chosen))) {
     // Codex takes its model as a spawn flag and its TUI picker isn't scriptable —
     // so a live switch is a respawn: `codex resume <agent id> --model <new>`
     // continues the same conversation under the new model.
@@ -1976,11 +2032,12 @@ bridge.on('set-session-effort', guardOn('changing session effort', (_e, { id, ef
   if (!s) return;
   const chosen = typeof effort === 'string' ? effort.trim().toLowerCase() : '';
   if (modelFamily(s.model) === 'agy') {
-    // agy takes the effort inside its model id on the argv, so a change is a respawn.
+    // Antigravity supports `/effort <level>` at runtime, so switch in place without
+    // killing the PTY or losing the user's draft / terminal scrollback.
     if (!codexEffortValue(chosen) || chosen === s.effort) return;
     s.effort = chosen;
     persistSession(id);
-    if (s.pty) respawnSession(id, s, 'respawning for effort switch');
+    if (s.pty) s.pty.write(agySlashCommand(`/effort ${chosen}`));
     sendToRenderer('session-effort', { id, effort: chosen });
     return;
   }

@@ -43,6 +43,12 @@ test('Codex view_image result uses the returned bytes and the file extension for
   assert.equal(seenImagesFromPayload(post('view_image', { path: '/tmp/missing.png' }, [{ type: 'text', text: 'failed' }])), null);
 });
 
+test('seenImagesFromPayload: Antigravity view_file of an image falls back to the file path', () => {
+  const seen = seenImagesFromPayload(post('view_file', { AbsolutePath: 'C:\\shots\\ui.png' }, 'Showing binary file'));
+  assert.deepEqual(seen, { tool: 'view_file', label: 'ui.png', images: [{ mimeType: 'image/png', filePath: 'C:\\shots\\ui.png' }] });
+  assert.equal(seenImagesFromPayload(post('view_file', { AbsolutePath: 'C:\\shots\\ui.ts' }, 'text')), null);
+});
+
 test('seenImagesFromPayload: ignores other events and image-free results', () => {
   assert.equal(seenImagesFromPayload({ hook_event_name: 'PreToolUse', tool_name: 'Read', tool_input: { file_path: 'a.png' } }), null);
   assert.equal(seenImagesFromPayload(post('Bash', { command: 'ls' }, { stdout: 'a.png' })), null);
