@@ -285,6 +285,59 @@ function applyCodexEntry(state, e) {
   return null;
 }
 
+// ---- Antigravity (agy) transcript format ---------------------------------------
+// `transcript_full.jsonl` is one step per line: `{ step_index, source, type, content,
+// tool_calls, thinking, created_at }`. A tool call names no id, and its result is the next
+// `MODEL`/`GENERIC` step, so open calls queue in `state.agyOpen` and each GENERIC step
+// settles the oldest one. Calls that aren't worth a chat row (plan-mode switches) hold a
+// null slot so that pairing stays aligned.
+
+const isAgyEntry = (e) => typeof e.step_index === 'number' && typeof e.source === 'string' && typeof e.type === 'string';
+const AGY_HIDDEN_TOOLS = new Set(['exit_plan_mode', 'enter_plan_mode']);
+const AGY_USER_REQUEST = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/;
+
+function agyToolTitle(name, args) {
+  if (name === 'run_command' && args.CommandLine) return String(args.CommandLine).split('\n')[0];
+  return String(args.toolSummary || name || 'tool');
+}
+
+// A result step reads "Created At: …\nCompleted At: …\nCommand exited with code N.\n\nCommand output:\n…".
+function agyResult(content) {
+  const text = String(content || '').replace(/^Created At:.*\n?Completed At:.*\n?/, '').trim();
+  const exit = /^Command exited with code (\d+)\./.exec(text);
+  return { status: exit && exit[1] !== '0' ? 'error' : 'ok', output: text.replace(/^Command exited with code \d+\.\s*(Command output:\s*)?/, '') };
+}
+
+function applyAgyEntry(state, e) {
+  const uuid = `agy-${e.step_index}`;
+  if (e.type === 'USER_INPUT') {
+    const text = (AGY_USER_REQUEST.exec(String(e.content || '')) || [])[1];
+    return text ? pushCodexMessage(state, 'user', e.created_at, [{ t: 'text', text: clip(text, MAX_TEXT) }], uuid) : null;
+  }
+  if (e.type === 'PLANNER_RESPONSE') {
+    const blocks = [];
+    if (e.thinking && String(e.thinking).trim()) blocks.push({ t: 'thinking', text: clip(String(e.thinking).trim(), MAX_TEXT) });
+    if (e.content && String(e.content).trim()) blocks.push({ t: 'text', text: clip(String(e.content).trim(), MAX_TEXT) });
+    state.agyOpen = state.agyOpen || [];
+    (Array.isArray(e.tool_calls) ? e.tool_calls : []).forEach((call, i) => {
+      if (!call || AGY_HIDDEN_TOOLS.has(call.name)) { state.agyOpen.push(null); return; }
+      const block = { t: 'tool', id: `${uuid}-${i}`, name: String(call.name || 'tool'), title: clip(agyToolTitle(call.name, call.args || {}), 200), status: 'running', output: '' };
+      blocks.push(block);
+      state.agyOpen.push(block);
+    });
+    return blocks.length ? pushCodexMessage(state, 'assistant', e.created_at, blocks, uuid) : null;
+  }
+  if (e.type === 'GENERIC' && state.agyOpen && state.agyOpen.length) {
+    const block = state.agyOpen.shift();
+    if (!block) return null;
+    const result = agyResult(e.content);
+    block.status = result.status;
+    block.output = clip(result.output, MAX_OUTPUT);
+    return state.tools.get(block.id)?.msg || null;
+  }
+  return null;
+}
+
 // Drop the oldest messages once the window is full, un-indexing their tool calls so
 // a late result can't patch a message no client is holding any more.
 function trim(state) {
@@ -313,6 +366,7 @@ function isMachineTurn(e) {
 function applyEntry(state, e) {
   if (!e || typeof e !== 'object') return null;
   if (isCodexEntry(e)) return applyCodexEntry(state, e);
+  if (isAgyEntry(e)) return applyAgyEntry(state, e);
   // A subagent's own conversation (isSidechain) is a separate thread the TUI doesn't
   // show inline either; the Task tool call that spawned it is already in the chat.
   if (e.isSidechain || e.isMeta) return null;

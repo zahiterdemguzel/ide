@@ -11,6 +11,8 @@ const { isOllamaId } = require('./ollama-models-lib');
 const { codexEffortValue } = require('./agent-effort');
 const { isEvrenId, isDeepseekId, isChatgptId, codexProxyOverride } = require('./provider-accounts-lib');
 
+const { isAgyId } = require('./agy-lib');
+
 const CODEX_PREFIX = 'codex:';
 const isCodexId = (id) => typeof id === 'string' && id.startsWith(CODEX_PREFIX);
 const codexModelName = (id) => (isCodexId(id) ? id.slice(CODEX_PREFIX.length) : String(id || ''));
@@ -87,6 +89,7 @@ function resolveContextTokens(id) {
 // Claude session inheriting the CLI's own default model.
 function modelFamily(id) {
   if (isCodexId(id)) return 'codex';
+  if (isAgyId(id)) return 'agy';
   if (isOllamaId(id)) return 'ollama';
   if (isEvrenId(id)) return 'evren';
   if (isDeepseekId(id)) return 'deepseek';

@@ -213,7 +213,8 @@ function launchPrerequisite(launch, ctx) {
   if (launch.requires !== 'tsserver') return {};
   // typescript-language-server drives tsserver.js: the project's own TypeScript
   // first (matches what the project builds with), then a bundled one if present.
-  const local = ctx.root ? path.join(ctx.root, 'node_modules', 'typescript', 'lib', 'tsserver.js') : null;
+  const join = ctx.platform === 'win32' ? path.win32.join : path.posix.join;
+  const local = ctx.root ? join(ctx.root, 'node_modules', 'typescript', 'lib', 'tsserver.js') : null;
   const tsserver = (local && ctx.exists(local) && local) || ctx.bundled('typescript/lib/tsserver.js');
   if (!tsserver) return null;
   return { initializationOptions: { tsserver: { path: tsserver }, hostInfo: 'claude-session-editor' } };
@@ -221,7 +222,8 @@ function launchPrerequisite(launch, ctx) {
 
 function substituteArg(arg, server, ctx) {
   if (arg !== '${workspaceCache}') return arg;
-  return path.join(ctx.cacheDir || '', server.id, hashString(ctx.root || 'no-root'));
+  const join = ctx.platform === 'win32' ? path.win32.join : path.posix.join;
+  return join(ctx.cacheDir || '', server.id, hashString(ctx.root || 'no-root'));
 }
 
 // Short stable hash so each project gets its own cache dir without putting the

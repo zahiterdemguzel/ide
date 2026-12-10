@@ -80,8 +80,7 @@
               <div id="new-session-quick" class="quick-effort" hidden></div>
             </div>
             <div id="new-session-quick-models" class="quick-models" hidden>
-              <div id="quick-models-gpt" class="quick-models-group"></div>
-              <div id="quick-models-claude" class="quick-models-group"></div>
+              <div id="quick-models-list" class="quick-models-group"></div>
             </div>
             <div id="session-model-menu" class="model-menu" hidden></div>
           </div>
@@ -879,6 +878,14 @@
                 <input type="checkbox" id="settings-quick-model" class="switch-input" />
                 <span class="switch-ui"></span>
               </label>
+              <div class="settings-row quick-model-editor" data-search-item>
+                <span class="settings-label">
+                  <span data-i18n="settings.quickModelList">Quick model buttons order</span>
+                  <small class="settings-desc" data-i18n="settings.quickModelListDesc">Up to 6 models from any platform, in the order they appear.</small>
+                </span>
+                <ol id="settings-quick-model-list" class="quick-model-list"></ol>
+                <select id="settings-quick-model-add" data-i18n-aria-label="settings.quickModelAdd" aria-label="Add a model"></select>
+              </div>
               <label class="panel-toggle">
                 <span class="settings-label">
                   <span class="panel-toggle-label" data-i18n="settings.effortStepButtons">Effort step buttons</span>

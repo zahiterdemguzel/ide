@@ -22,7 +22,9 @@ import {
 } from './settings.js';
 import { QUICK_EFFORTS, stepEffort } from './shared/effort-levels.js';
 import { contextBadge, cleanContextBadgeMode } from './shared/context-gauge.js';
-import { QUICK_GPT_MODELS, QUICK_CLAUDE_MODELS, initQuickModelGestures } from './shared/quick-models.js';
+import {
+  DEFAULT_QUICK_MODELS, normalizeQuickModels, parseQuickModels, quickModelButtonLabel, initQuickModelGestures,
+} from './shared/quick-models.js';
 import { t } from '../i18n/index.js';
 import { isWorktreeMode, prepareWorktree } from './worktrees.js';
 import { initHoldToTalk, startRowDictation, toggleSessionDictation, stopSessionDictation } from './voice.js';
@@ -583,6 +585,7 @@ function buildModelMenuItems(container, current, onPick, itemClass, models = get
   container.replaceChildren();
   let ollamaHeaderDone = false;
   let codexHeaderDone = false;
+  let agyHeaderDone = false;
   let evrenHeaderDone = false;
   let deepseekHeaderDone = false;
   let chatgptHeaderDone = false;
@@ -598,6 +601,13 @@ function buildModelMenuItems(container, current, onPick, itemClass, models = get
     }
     // A "Codex" divider before the first codex row — but only when the menu mixes
     // families; a codex session's own badge menu is codex-only and needs no label.
+    if (m.id.startsWith('agy:') && !agyHeaderDone && models.some((x) => !x.id.startsWith('agy:'))) {
+      agyHeaderDone = true;
+      const div = document.createElement('div');
+      div.className = 'model-menu-divider';
+      div.textContent = t('models.agyDivider');
+      container.appendChild(div);
+    }
     if (m.id.startsWith('codex:') && !codexHeaderDone && models.some((x) => !x.id.startsWith('codex:'))) {
       codexHeaderDone = true;
       const div = document.createElement('div');
@@ -1216,6 +1226,10 @@ export async function newSession(opts = {}) {
   // wizard means "not now", and the session simply isn't created (the user picks
   // another model instead).
   if ((modelFamily(model) === 'codex' || modelFamily(model) === 'chatgpt') && !(await ensureCodex())) return;
+  if (modelFamily(model) === 'agy' && !(await window.api.checkAgy()).installed) {
+    openDialog({ title: 'Antigravity', body: t('agy.notInstalled'), buttons: [{ label: t('warn.ok'), value: true, variant: 'primary' }] });
+    return;
+  }
   // An evren: model needs an Evren API key; the add-key dialog opens when there is none.
   if (modelFamily(model) === 'evren' && !(await ensureEvrenKey())) return;
   if (modelFamily(model) === 'deepseek' && !(await ensureDeepseekKey())) return;
@@ -1901,23 +1915,40 @@ for (const level of QUICK_EFFORTS) {
 }
 
 const quickModelsEl = document.getElementById('new-session-quick-models');
-function addQuickModelButtons(container, models) {
-  for (const m of models) {
+const QUICK_MODEL_STORE = 'ide.quickModelButtons';
+const QUICK_MODEL_LIST_STORE = 'ide.quickModels';
+export function isQuickModelButtonsEnabled() {
+  return localStorage.getItem(QUICK_MODEL_STORE) === 'true';
+}
+export function getQuickModels() {
+  const stored = localStorage.getItem(QUICK_MODEL_LIST_STORE);
+  return stored === null ? [...DEFAULT_QUICK_MODELS] : parseQuickModels(stored);
+}
+export function setQuickModels(ids) {
+  localStorage.setItem(QUICK_MODEL_LIST_STORE, JSON.stringify(normalizeQuickModels(ids)));
+  renderQuickModelButtons();
+}
+function renderQuickModelButtons() {
+  const buttons = getQuickModels().map((id) => {
     const btn = document.createElement('button');
     btn.className = 'quick-model-btn';
-    btn.dataset.model = m.id;
+    btn.dataset.model = id;
     btn.setAttribute('aria-keyshortcuts', 'Alt+ArrowUp Alt+ArrowDown');
-    btn.textContent = m.label;
-    onDraftContextMenu(btn, () => ({ model: gptModelId(m.id) }));
+    btn.textContent = quickModelButtonLabel(modelLabel(gptModelId(id)));
+    onDraftContextMenu(btn, () => ({ model: gptModelId(id) }));
     btn.onmouseenter = btn.onfocus = () => {
-      const name = m.hint ? `${modelLabel(gptModelId(m.id))} (${m.hint})` : modelLabel(gptModelId(m.id));
+      const name = modelLabel(gptModelId(id));
       btn.title = `${t('sessions.newWithModelName').replace('{model}', name)} — ${t('sessions.quickModelEffortHint')}`;
     };
-    container.appendChild(btn);
-  }
+    return btn;
+  });
+  quickModelsListEl.replaceChildren(...buttons);
+  quickModelsEl.hidden = !isQuickModelButtonsEnabled() || !buttons.length;
 }
-addQuickModelButtons(document.getElementById('quick-models-gpt'), QUICK_GPT_MODELS);
-addQuickModelButtons(document.getElementById('quick-models-claude'), QUICK_CLAUDE_MODELS);
+const quickModelsListEl = document.getElementById('quick-models-list');
+renderQuickModelButtons();
+// Installed local models and the GPT route change what a label resolves to.
+window.addEventListener('ollama-models-updated', renderQuickModelButtons);
 initQuickModelGestures(quickModelsEl, {
   launch: (button, effort) => newSession({ model: gptModelId(button.dataset.model), effort }),
   preview: (button, effort) => {
@@ -1928,13 +1959,9 @@ initQuickModelGestures(quickModelsEl, {
     }
   },
 });
-const QUICK_MODEL_STORE = 'ide.quickModelButtons';
-export function isQuickModelButtonsEnabled() {
-  return localStorage.getItem(QUICK_MODEL_STORE) === 'true';
-}
 export function setQuickModelButtons(on) {
   localStorage.setItem(QUICK_MODEL_STORE, on ? 'true' : 'false');
-  quickModelsEl.hidden = !on;
+  quickModelsEl.hidden = !on || !getQuickModels().length;
 }
 setQuickModelButtons(isQuickModelButtonsEnabled());
 export function isQuickEffortButtonsEnabled() {

@@ -509,3 +509,25 @@
   font-size: 10px; color: var(--fg-dim); text-transform: uppercase; letter-spacing: .08em;
   padding: 6px 10px 2px;
 }
+
+/* Settings → Sessions → Quick model buttons order: label on top, the ordered list below,
+   then the add picker, all stacked full width inside the card. */
+.settings-row.quick-model-editor { display: flex; flex-direction: column; align-items: stretch; gap: 10px; }
+.quick-model-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.quick-model-list li {
+  display: flex; align-items: center; gap: 2px; height: 30px; padding: 0 4px 0 10px;
+  background: var(--bg-2); border: 1px solid var(--border); border-radius: 6px;
+}
+.quick-model-list .qm-index { width: 16px; font-size: 11px; color: var(--fg-dim); font-variant-numeric: tabular-nums; }
+.quick-model-list .qm-name {
+  flex: 1; min-width: 0; font-size: 12.5px; color: var(--fg);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.quick-model-list button {
+  flex: none; display: grid; place-items: center; width: 24px; height: 24px; padding: 0;
+  background: none; border: none; border-radius: 4px; cursor: pointer; color: var(--fg-dim);
+}
+.quick-model-list button svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.quick-model-list button:hover:not(:disabled) { color: var(--fg); background: color-mix(in srgb, var(--fg) 10%, transparent); }
+.quick-model-list button:disabled { opacity: .3; cursor: default; }
+.quick-model-list button:focus-visible { outline: none; box-shadow: var(--set-ring); }

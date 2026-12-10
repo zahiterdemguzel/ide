@@ -33,7 +33,7 @@ const CODEX_EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh'];
 const DEFAULT_EFFORT = 'medium';
 
 function effortLevelsFor(family) {
-  return family === 'codex' ? CODEX_EFFORT_LEVELS : EFFORT_LEVELS;
+  return family === 'codex' || family === 'agy' ? CODEX_EFFORT_LEVELS : EFFORT_LEVELS;
 }
 
 // The level to actually apply, or '' for "leave it to the CLI". Unknown values are

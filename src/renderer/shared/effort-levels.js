@@ -37,7 +37,7 @@ export const CODEX_EFFORTS = [
 export const DEFAULT_EFFORT = 'medium';
 
 export function effortsForFamily(family) {
-  return family === 'codex' ? CODEX_EFFORTS : EFFORTS;
+  return family === 'codex' || family === 'agy' ? CODEX_EFFORTS : EFFORTS;
 }
 
 // A session's effort as its badge says it. A level this build doesn't know about still

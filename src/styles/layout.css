@@ -74,8 +74,8 @@
   flex: 1 1 0; min-width: 0; padding: 7px; border-radius: 0; font-size: 11px;
   position: relative; touch-action: none; user-select: none;
 }
-.quick-models-group:first-child .quick-model-btn:first-child { border-bottom-left-radius: 5px; }
-.quick-models-group:last-child .quick-model-btn:last-child { border-bottom-right-radius: 5px; }
+.quick-models-group .quick-model-btn:first-child { border-bottom-left-radius: 5px; }
+.quick-models-group .quick-model-btn:last-child { border-bottom-right-radius: 5px; }
 .sidebar-actions :is(.quick-model-btn[data-effort-preview], .quick-effort-btn.effort-preview) {
   background: var(--accent-hi); box-shadow: inset 0 0 0 1px currentColor;
 }

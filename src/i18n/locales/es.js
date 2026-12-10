@@ -551,6 +551,13 @@ export default {
     'settings.toolHooks': 'Registrar cada llamada a herramienta',
     'settings.toolHooksHint': 'Desactivado: solo las llamadas de subagentes, preguntas, ediciones y Bash disparan hooks; mucho más ligero en sesiones con muchos subagentes. Se aplica a las sesiones iniciadas o reanudadas después.',
     'settings.quickEffortButtons': 'Botones rápidos de esfuerzo',
+    'settings.quickModelList': "Orden de los botones rápidos de modelo",
+    'settings.quickModelListDesc': "Hasta 6 modelos de cualquier plataforma, en el orden en que aparecen.",
+    'settings.quickModelAdd': "Añadir un modelo…",
+    'settings.quickModelFull': "Máximo de {max} modelos alcanzado",
+    'settings.quickModelUp': "Subir",
+    'settings.quickModelDown': "Bajar",
+    'settings.quickModelRemove': "Quitar",
     'settings.quickModelButtons': 'Botones rápidos de modelo',
     'settings.quickModelButtonsDesc': 'Añade botones de modelos GPT y Claude bajo Nueva sesión.',
     'settings.osNotifications': 'Notificaciones de escritorio',
@@ -608,6 +615,8 @@ export default {
 
 
     'models.codexDivider': 'Codex',
+    'models.agyDivider': 'Antigravity',
+    'agy.notInstalled': 'No se encontró la CLI de Antigravity (agy). Instálala desde antigravity.google/cli, inicia sesión con agy e inténtalo de nuevo.',
     "models.evrenDivider": "Evren",
     "models.deepseekDivider": "DeepSeek",
     "models.chatgptDivider": "ChatGPT con Claude Code",

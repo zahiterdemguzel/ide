@@ -50,7 +50,9 @@ function eventToState(payload) {
     // idle (gray) until the user submits the first prompt. Yellow ("working") is
     // reserved for an agent actively responding.
     case 'SessionStart': return 'idle';
-    case 'UserPromptSubmit': return 'working';
+    // Antigravity has no UserPromptSubmit; its PreInvocation (every planner step) is
+    // the "agent is thinking" signal, tool-less turns included.
+    case 'UserPromptSubmit': case 'PreInvocation': return 'working';
     // Claude asking the user a multiple-choice question is a *tool call* — so the
     // only hook it fires is an ordinary PreToolUse, and Claude Code sends no
     // Notification for it. Left as `working` the session would sit yellow with a
@@ -200,7 +202,7 @@ function deriveStatus(payload, tracking = {}, opts = {}) {
     }
     if (origin === MAIN_ORIGIN || (!active.length && !agents.length && !subagents)) interrupted = false;
     touchOrigin();
-  } else if (ev === 'PreToolUse' || ev === 'PostToolUse') {
+  } else if (ev === 'PreToolUse' || ev === 'PostToolUse' || ev === 'PreInvocation') {
     // Tool activity means this conversation is running (again) — e.g. a main
     // agent re-invoked to process a finished background task — so a stop
     // arriving mid-work must not settle the session out from under it.
@@ -363,7 +365,7 @@ function normalizeHookPayload(payload, ideId) {
 // Codex's session UUID belongs to the main conversation even though it differs
 // from the IDE's UUID; Claude's differing IDs can identify forked conversations.
 function hookOriginId(family, agentSessionId) {
-  return family === 'codex' ? '' : agentSessionId;
+  return family === 'codex' || family === 'agy' ? '' : agentSessionId;
 }
 
 module.exports = {

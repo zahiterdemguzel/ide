@@ -551,6 +551,13 @@ export default {
     'settings.toolHooks': 'Her araç çağrısını izle',
     'settings.toolHooksHint': 'Kapalı: yalnızca alt ajan, soru, düzenleme ve Bash çağrıları hook tetikler — çok sayıda alt ajan çalıştıran oturumlar için çok daha hafif. Sonradan başlatılan veya sürdürülen oturumlara uygulanır.',
     'settings.quickEffortButtons': 'Hızlı efor düğmeleri',
+    'settings.quickModelList': "Hızlı model düğmeleri sırası",
+    'settings.quickModelListDesc': "Herhangi bir platformdan en fazla 6 model, görünme sırasıyla.",
+    'settings.quickModelAdd': "Model ekle…",
+    'settings.quickModelFull': "En fazla {max} modele ulaşıldı",
+    'settings.quickModelUp': "Yukarı taşı",
+    'settings.quickModelDown': "Aşağı taşı",
+    'settings.quickModelRemove': "Kaldır",
     'settings.quickModelButtons': 'Hızlı model düğmeleri',
     'settings.quickModelButtonsDesc': 'Yeni oturumun altına GPT ve Claude model düğmeleri ekler.',
     'settings.osNotifications': 'Masaüstü bildirimleri',
@@ -608,6 +615,8 @@ export default {
 
 
     'models.codexDivider': 'Codex',
+    'models.agyDivider': 'Antigravity',
+    'agy.notInstalled': 'Antigravity CLI (agy) bulunamadı. antigravity.google/cli adresinden kurun, agy ile oturum açın ve tekrar deneyin.',
     "models.evrenDivider": "Evren",
     "models.deepseekDivider": "DeepSeek",
     "models.chatgptDivider": "Claude Code ile ChatGPT",

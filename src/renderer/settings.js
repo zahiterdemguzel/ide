@@ -15,7 +15,9 @@ import {
 import {
   isSessionDiffBadgeEnabled, setSessionDiffBadge, isContextBadgeEnabled, setContextBadgeEnabled, getContextBadgeMode, setContextBadgeMode, isQuickEffortButtonsEnabled, setQuickEffortButtons, isQuickModelButtonsEnabled, setQuickModelButtons, isEffortStepButtonsEnabled, setEffortStepButtons,
   isOsNotificationsEnabled, setOsNotificationsEnabled, isDoubleSessionEnabled, setDoubleSessionEnabled,
+  getQuickModels, setQuickModels,
 } from './sessions.js';
+import { MAX_QUICK_MODELS, moveItem, quickModelButtonLabel } from './shared/quick-models.js';
 import { initCustomModels, refreshCustomModels } from './custom-models.js';
 import { initVoice, refreshVoiceSection } from './voice.js';
 import { initEditorSettingsSection, refreshEditorSettingsSection } from './editor/settings-section.js';
@@ -66,6 +68,15 @@ const CODEX_MODELS = [
   { id: 'codex:sol', name: 'Sol (latest, Codex)' },
   { id: 'codex:terra', name: 'Terra (latest, Codex)' },
   { id: 'codex:luna', name: 'Luna (latest, Codex)' },
+];
+// Google's Antigravity CLI (`agy`). An `agy:` id spawns the `agy` binary. Each row is a base
+// model; its effort level rides separately (the effort badge) and main joins the two into
+// the id `agy models` lists (see agyModelWithEffort in src/main/agy-lib.js).
+export const AGY_MODELS = [
+  { id: 'agy:gemini-4-neon', name: 'Gemini 4 Neon (Antigravity)' },
+  { id: 'agy:gemini-4-hydrogen', name: 'Gemini 4 Hydrogen (Antigravity)' },
+  // Orchestrator mode: Neon plans, Hydrogen executes. Its stops are baked into the one id.
+  { id: 'agy:gemini-pro-orchestrator-neon', name: 'Orchestrator: Neon + Hydrogen (Antigravity)' },
 ];
 // SSB's Evren LLM platform, run through the `claude` CLI (see provider-accounts-lib.js).
 // Frozen for life like a local model: the endpoint and model names are baked into the spawn env.
@@ -126,6 +137,7 @@ export function setToolHooksEnabled(on) {
 // check so the renderer doesn't reach into the main-process ollama-models-lib.
 const isOllamaId = (v) => typeof v === 'string' && v.startsWith('ollama:');
 const isCodexId = (v) => typeof v === 'string' && v.startsWith('codex:');
+const isAgyId = (v) => typeof v === 'string' && v.startsWith('agy:');
 const isEvrenId = (v) => typeof v === 'string' && v.startsWith('evren:');
 const isDeepseekId = (v) => typeof v === 'string' && v.startsWith('deepseek:');
 const isChatgptId = (v) => typeof v === 'string' && v.startsWith('chatgpt:');
@@ -136,6 +148,7 @@ const isChatgptId = (v) => typeof v === 'string' && v.startsWith('chatgpt:');
 // its rows through switchableModels().
 export function modelFamily(id) {
   if (isCodexId(id)) return 'codex';
+  if (isAgyId(id)) return 'agy';
   if (isOllamaId(id)) return 'ollama';
   if (isEvrenId(id)) return 'evren';
   if (isDeepseekId(id)) return 'deepseek';
@@ -145,6 +158,7 @@ export function modelFamily(id) {
 export function switchableModels(currentId) {
   const family = modelFamily(currentId);
   if (family === 'ollama' || family === 'evren' || family === 'deepseek' || family === 'chatgpt') return []; // a local or Evren model is fixed for life
+  if (family === 'agy') return AGY_MODELS;
   if (family === 'codex') return CODEX_MODELS; // an older Codex CLI session, hidden from new-session menus
   return getMergedModels().filter((m) => modelFamily(m.id) === family);
 }
@@ -195,12 +209,13 @@ export function gptModelId(id) {
 
 // The full list the model UIs draw from: static Claude models, Evren, DeepSeek, GPT
 // (on the chosen route), then installed Ollama models. Ids are namespaced so they never collide.
-export function getMergedModels() { return [...MODELS, ...EVREN_MODELS, ...DEEPSEEK_MODELS, ...gptModels(), ...ollamaModels]; }
+export function getMergedModels() { return [...MODELS, ...EVREN_MODELS, ...DEEPSEEK_MODELS, ...gptModels(), ...AGY_MODELS, ...ollamaModels]; }
 // Human label for any model id (Claude alias, `codex:<model>` or `ollama:<name>`).
 export function modelLabel(id) {
-  const known = MODELS.find((m) => m.id === id) || CODEX_MODELS.find((m) => m.id === id) || EVREN_MODELS.find((m) => m.id === id) || DEEPSEEK_MODELS.find((m) => m.id === id) || CHATGPT_MODELS.find((m) => m.id === id);
+  const known = MODELS.find((m) => m.id === id) || CODEX_MODELS.find((m) => m.id === id) || AGY_MODELS.find((m) => m.id === id) || EVREN_MODELS.find((m) => m.id === id) || DEEPSEEK_MODELS.find((m) => m.id === id) || CHATGPT_MODELS.find((m) => m.id === id);
   if (known) return known.name;
   if (isCodexId(id)) return id.slice('codex:'.length);
+  if (isAgyId(id)) return id.slice('agy:'.length);
   if (isOllamaId(id)) return id.slice('ollama:'.length);
   return id;
 }
@@ -342,6 +357,7 @@ export function initSettings() {
     localStorage.setItem(STORE.locale, langSel.value);
     setLocale(langSel.value);
     applyTranslations();
+    renderQuickModelEditor();
   };
   const pickTheme = (id) => {
     localStorage.setItem(STORE.theme, id);
@@ -392,6 +408,7 @@ export function initSettings() {
     // The GPT rows switch route, so saved defaults are re-read onto it.
     setSessionModel(getSessionModel());
     fillModelSelects();
+    window.dispatchEvent(new CustomEvent('ollama-models-updated'));
   };
   quickEffortBox.onchange = () => setQuickEffortButtons(quickEffortBox.checked);
   quickModelBox.onchange = () => setQuickModelButtons(quickModelBox.checked);
@@ -412,11 +429,66 @@ export function initSettings() {
     const opts = getMergedModels().map((m) => ({ value: m.id, label: modelLabel(m.id) }));
     fillSelect(modelSel, opts, getSessionModel());
     // Codex has no subagent-model override, so codex: rows would be a lie there.
-    fillSelect(subagentSel, opts.filter((o) => modelFamily(o.value) !== 'codex'), getSubagentModel());
+    fillSelect(subagentSel, opts.filter((o) => !['codex', 'agy'].includes(modelFamily(o.value))), getSubagentModel());
     const selected = gptModelId(localStorage.getItem(STORE.commitModel) || 'auto');
-    const commitOpts = [{ value: 'auto', label: t('settings.commitModelAuto') }, ...opts.filter((o) => o.value !== 'default')];
+    const commitOpts = [
+      { value: 'auto', label: t('settings.commitModelAuto') },
+      ...opts.filter((o) => o.value !== 'default' && modelFamily(o.value) !== 'agy'),
+    ];
     if (!commitOpts.some((o) => o.value === selected)) commitOpts.push({ value: selected, label: modelLabel(selected) });
     fillSelect(commitSel, commitOpts, selected);
+    renderQuickModelEditor();
+  };
+
+  // The quick-model editor: an ordered list (move up/down, remove) plus an "add" picker
+  // offering every model from every platform that isn't already on a button.
+  const quickModelList = document.getElementById('settings-quick-model-list');
+  const quickModelAdd = document.getElementById('settings-quick-model-add');
+  const renderQuickModelEditor = () => {
+    const ids = getQuickModels();
+    const commit = (next) => { setQuickModels(next); renderQuickModelEditor(); };
+    const ICONS = {
+      up: '<path d="m6 15 6-6 6 6"/>', down: '<path d="m6 9 6 6 6-6"/>', remove: '<path d="M6 6l12 12M18 6 6 18"/>',
+    };
+    const iconButton = (icon, label, disabled, onClick) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[icon]}</svg>`;
+      b.title = b.ariaLabel = label;
+      b.disabled = disabled;
+      b.onclick = onClick;
+      return b;
+    };
+    quickModelList.replaceChildren(...ids.map((id, i) => {
+      const li = document.createElement('li');
+      const index = document.createElement('span');
+      index.className = 'qm-index';
+      index.textContent = i + 1;
+      const name = document.createElement('span');
+      name.className = 'qm-name';
+      name.textContent = quickModelButtonLabel(modelLabel(gptModelId(id)));
+      name.title = modelLabel(gptModelId(id));
+      li.append(
+        index,
+        name,
+        iconButton('up', t('settings.quickModelUp'), i === 0, () => commit(moveItem(ids, i, i - 1))),
+        iconButton('down', t('settings.quickModelDown'), i === ids.length - 1, () => commit(moveItem(ids, i, i + 1))),
+        iconButton('remove', t('settings.quickModelRemove'), false, () => commit(ids.filter((_, j) => j !== i))),
+      );
+      return li;
+    }));
+    const full = ids.length >= MAX_QUICK_MODELS;
+    const taken = new Set(ids.map(gptModelId));
+    const candidates = getMergedModels().filter((m) => m.id !== 'default' && !taken.has(gptModelId(m.id)));
+    fillSelect(quickModelAdd, [
+      { value: '', label: full ? t('settings.quickModelFull').replace('{max}', MAX_QUICK_MODELS) : t('settings.quickModelAdd') },
+      ...candidates.map((m) => ({ value: m.id, label: modelLabel(m.id) })),
+    ], '');
+    quickModelAdd.disabled = full;
+  };
+  quickModelAdd.onchange = () => {
+    if (quickModelAdd.value) setQuickModels([...getQuickModels(), quickModelAdd.value]);
+    renderQuickModelEditor();
   };
 
   const open = async () => {

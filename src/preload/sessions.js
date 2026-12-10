@@ -4,6 +4,7 @@ const { ipcRenderer } = require('electron');
 module.exports = {
   checkClaude: () => ipcRenderer.invoke('check-claude'),
   checkCodex: () => ipcRenderer.invoke('check-codex'),
+  checkAgy: () => ipcRenderer.invoke('check-agy'),
   getUsage: () => ipcRenderer.invoke('get-usage'),
   setStatusLineEnabled: (on) => ipcRenderer.send('set-statusline-enabled', on),
   setToolHooksEnabled: (on) => ipcRenderer.send('set-tool-hooks-enabled', on),

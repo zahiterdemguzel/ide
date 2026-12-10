@@ -12,6 +12,7 @@ const { sanitizeContextReport } = require('./statusline-lib');
 const { seenImagesFromPayload } = require('./seen-images-lib');
 const { recordSeenImage } = require('./seen-images');
 const { modelFamily } = require('./agent-providers');
+const { normalizeAgyPayload } = require('./agy-lib');
 const { hasTranscriptInterrupt } = require('./transcript-lib');
 const { processListCommand, parseProcessList, hasClaudeToolShell } = require('./background-work-lib');
 // Runtime-only seam: the request handler calls into sessions, and sessions calls
@@ -111,7 +112,7 @@ function applyHookState(id, state) {
   const session = sessions.sessions.get(id);
   if (!session || !shouldApplyState(state, session.state)) return;
   const pty = session?.pty;
-  if (state === 'completed' && Number.isInteger(pty?.pid) && modelFamily(session.model) !== 'codex') {
+  if (state === 'completed' && Number.isInteger(pty?.pid) && !['codex', 'agy'].includes(modelFamily(session.model))) {
     const pending = pendingCompletions.get(id);
     if (pending?.pty !== pty || pending.lastState !== session.state) {
       pendingCompletions.set(id, { pty, running: false, lastState: session.state });
@@ -275,6 +276,8 @@ function startHookServer() {
         // — Codex invents one (the handle `codex resume` needs), and Claude mints a
         // new one whenever the conversation forks (see normalizeHookPayload).
         const ideId = new URL(req.url, 'http://localhost').searchParams.get('ide');
+        payload = normalizeAgyPayload(payload);
+        if (!payload) { res.end('{}'); return; }
         const normalized = normalizeHookPayload(payload, ideId);
         payload = normalized.payload;
         if (normalized.agentSessionId) sessions.noteAgentSessionId(ideId, normalized.agentSessionId);

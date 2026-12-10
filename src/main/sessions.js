@@ -19,6 +19,8 @@ const { isOllamaId, ollamaName } = require('./ollama-models-lib');
 const { evrenSpawnEnv, deepseekSpawnEnv, chatgptSpawnEnv, chatgptModelArgs, chatgptFamilyName, isGptViaClaudeCode, gptModelIdForRoute } = require('./provider-accounts-lib');
 const { readStore } = require('./settings-store');
 const { modelFamily, canSwitchModel, codexSpawnArgs, resolveContextTokens } = require('./agent-providers');
+const { agySpawnArgs, agySpawnEnv } = require('./agy-lib');
+const { resolveAgy, agyAvailable, ensureAgyHooks } = require('./agy');
 const { latestCodexModel } = require('./codex-latest');
 const { resolveCodex, codexAvailable, codexLoggedIn } = require('./codex');
 const { installGuide: codexInstallGuide } = require('./codex-install');
@@ -1052,6 +1054,10 @@ function withoutKeyForEvren(family, env) {
   return rest;
 }
 
+// CLIs that take model/hooks on their own argv and invent their own session id, so
+// they are respawned (not slash-commanded) to switch model and tracked serially.
+const runsOwnArgv = (family) => family === 'codex' || family === 'agy';
+
 // Remember the session UUID a Codex CLI invented for one of our sessions (the
 // hook server learns it from the `?ide=` rewrite — see normalizeHookPayload).
 // Persisted immediately: it's the one handle `codex resume` accepts, so losing
@@ -1111,8 +1117,8 @@ async function trackFsChanges(s, payload, repo) {
   // Instead we ref-count the fs tools in flight (`fsInFlight`): snapshot when the
   // count goes 0â†’1, diff once it returns to 0, against that one consistent
   // baseline — so every concurrent tool's changes are captured exactly once.
-  if (modelFamily(s.model) === 'codex') {
-    // Codex runs tools serially but skips PostToolUse when a tool errors, so the
+  if (runsOwnArgv(modelFamily(s.model))) {
+    // Codex and agy run tools serially but skips PostToolUse when a tool errors, so the
     // balanced ref-count below would jam and drop the turn's changes — use the
     // orphan-tolerant serial plan instead (see fs-track.serialFsPlan).
     const plan = serialFsPlan(payload, !!s.preStatus);
@@ -1408,6 +1414,13 @@ async function spawnPty(id, cols, rows, resume) {
       effort: s && s.effort, port: hookServer.getHookPort(), ideId: id,
       platform: process.platform, proxyPort: await ensureAccountProxy(),
     });
+  } else if (family === 'agy') {
+    // agy takes no session id (its conversation id is mapped back through `?ide=`, like
+    // Codex), reads hooks from the project's `.agents/hooks.json`, and finds the hook
+    // port and IDE session id in its environment (see agy-lib.js).
+    exe = await resolveAgy();
+    ensureAgyHooks(sessionCwd(s));
+    args = agySpawnArgs({ resume, agentSessionId: s && s.agentSessionId, model: s && s.model, effort: s && s.effort });
   } else {
     // The session's reasoning effort is a *launch flag*, not an env var like the model —
     // so it's re-applied here on every spawn, and a session resumed after a restart keeps
@@ -1425,7 +1438,7 @@ async function spawnPty(id, cols, rows, resume) {
   // An Ollama model routes the CLI through the local proxy; a Claude model through
   // the account proxy; a Codex model adds nothing. Computed before the spawn
   // because either may start a server (async).
-  const route = family === 'codex' ? {} : {
+  const route = runsOwnArgv(family) ? {} : {
     ...(await accountProxyRoute(s, { ...sessionEnv(s), ...accountEnvFor(s) }, s && accounts.accountById(s.accountId)?.configDir)),
     ...(await ollamaRoute(s)),
     ...(await evrenRoute(s)),
@@ -1441,7 +1454,7 @@ async function spawnPty(id, cols, rows, resume) {
     // (bare name) and adds the base-url/auth for an Ollama session. A Codex spawn
     // needs neither — its model rides on the argv above — so it gets the plain
     // cleaned env.
-    env: terminalEnv(family === 'codex' ? cleanEnv(process.env) : withoutKeyForEvren(family, { ...sessionEnv(s), ...accountEnvFor(s), ...route })),
+    env: terminalEnv(family === 'agy' ? agySpawnEnv(cleanEnv(process.env), id, hookServer.getHookPort()) : family === 'codex' ? cleanEnv(process.env) : withoutKeyForEvren(family, { ...sessionEnv(s), ...accountEnvFor(s), ...route })),
   });
   // A fresh PTY draws its own screen from scratch, so anything retained from a
   // previous run of this session is stale — start the tail empty on every spawn.
@@ -1612,6 +1625,8 @@ bridge.handle('check-claude', async () => ({ ...await claudeAvailable(), guide: 
 // Same probe for the Codex CLI, plus its login state — but this one gates only
 // the optional Codex setup dialog shown when the user picks a codex: model
 // (see src/renderer/codex-setup.js); it never blocks the app.
+bridge.handle('check-agy', async () => agyAvailable());
+
 bridge.handle('check-codex', async () => {
   const avail = await codexAvailable();
   const loggedIn = avail.installed ? await codexLoggedIn() : false;
@@ -1936,7 +1951,7 @@ bridge.on('set-session-model', guardOn('changing session model', (_e, { id, mode
   if (!canSwitchModel(s.model, chosen)) return;
   s.model = chosen;
   persistSession(id);
-  if (s.pty && modelFamily(chosen) === 'codex') {
+  if (s.pty && runsOwnArgv(modelFamily(chosen))) {
     // Codex takes its model as a spawn flag and its TUI picker isn't scriptable —
     // so a live switch is a respawn: `codex resume <agent id> --model <new>`
     // continues the same conversation under the new model.
@@ -1960,6 +1975,15 @@ bridge.on('set-session-effort', guardOn('changing session effort', (_e, { id, ef
   const s = sessions.get(id);
   if (!s) return;
   const chosen = typeof effort === 'string' ? effort.trim().toLowerCase() : '';
+  if (modelFamily(s.model) === 'agy') {
+    // agy takes the effort inside its model id on the argv, so a change is a respawn.
+    if (!codexEffortValue(chosen) || chosen === s.effort) return;
+    s.effort = chosen;
+    persistSession(id);
+    if (s.pty) respawnSession(id, s, 'respawning for effort switch');
+    sendToRenderer('session-effort', { id, effort: chosen });
+    return;
+  }
   if (modelFamily(s.model) === 'codex') {
     if (!codexEffortValue(chosen) || chosen === s.effort) return;
     // Native reasoning shortcuts leave the composer's draft, cursor and attachments in place.
@@ -1987,7 +2011,7 @@ bridge.on('pty-input', guardOn('writing to a session', (_e, { id, data }) => {
   // there's no echo to double-count). Codex sessions are skipped: their `/model`
   // opens a TUI picker whose outcome we can't read, so a typed command there would
   // desync the badge from what the CLI actually switched to.
-  const cmd = modelFamily(s.model) === 'codex' ? { buf: '' } : feedSessionCommand(s.cmdInputBuf || '', data);
+  const cmd = runsOwnArgv(modelFamily(s.model)) ? { buf: '' } : feedSessionCommand(s.cmdInputBuf || '', data);
   s.cmdInputBuf = cmd.buf;
   if (cmd.model && cmd.model !== s.model) {
     s.model = cmd.model;

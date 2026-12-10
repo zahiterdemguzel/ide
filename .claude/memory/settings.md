@@ -181,8 +181,11 @@ the default model (`getSessionModel()`, i.e. the last caret/badge/Settings pick)
 
 **Quick model buttons.** Own toggle (Settings → General → *Quick model buttons*,
 `#settings-quick-model`, `ide.quickModelButtons`, off by default): a row under
-the split button (`#new-session-quick-models`) with Sol / Astra on the left and
-Haiku / Sonnet / Opus / Fable on the right. The two rows meet at a one-pixel seam. Click a model
+the split button (`#new-session-quick-models`), one button per model. The list is
+user-editable (Settings → General, under the toggle: move up/down, remove, and an "add" picker over
+`getMergedModels()`), at most 6 (`MAX_QUICK_MODELS`), stored as JSON ids in `ide.quickModels`
+(`getQuickModels`/`setQuickModels` in `sessions.js`); default Sol, Astra, Haiku, Sonnet, Opus, Fable.
+Labels are the model name minus any parenthetical. Click a model
 to start at Mid effort. Press and drag up or down at least 12 px, then release to start
 at High or Low. The matching effort button lights up during the gesture, or an effort
 label appears if the quick-effort buttons are hidden. While a model button is focused,

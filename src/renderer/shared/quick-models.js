@@ -1,18 +1,35 @@
 import { DEFAULT_EFFORT } from './effort-levels.js';
 
-// GPT on the left, Claude on the right. The model IDs match the lists in settings.js.
-// GPT ids are moved onto the route Settings picks (gptModelId) when a button is used.
-export const QUICK_GPT_MODELS = [
-  { id: 'codex:sol', label: 'Sol', hint: 'Best value' },
-  { id: 'codex:astra', label: 'Astra', hint: 'Best' },
-];
+export const MAX_QUICK_MODELS = 6;
 
-export const QUICK_CLAUDE_MODELS = [
-  { id: 'haiku', label: 'Haiku' },
-  { id: 'sonnet', label: 'Sonnet' },
-  { id: 'opus', label: 'Opus' },
-  { id: 'fable', label: 'Fable' },
-];
+// Out of the box: GPT on the left, Claude on the right. GPT ids are moved onto the route
+// Settings picks (gptModelId) when a button is used.
+export const DEFAULT_QUICK_MODELS = ['codex:sol', 'codex:astra', 'haiku', 'sonnet', 'opus', 'fable'];
+
+// Keeps the first MAX_QUICK_MODELS distinct non-empty string ids, in order.
+export function normalizeQuickModels(raw) {
+  if (!Array.isArray(raw)) return [...DEFAULT_QUICK_MODELS];
+  const ids = raw.filter((id) => typeof id === 'string' && id);
+  return [...new Set(ids)].slice(0, MAX_QUICK_MODELS);
+}
+
+export function parseQuickModels(json) {
+  try { return normalizeQuickModels(JSON.parse(json)); }
+  catch { return [...DEFAULT_QUICK_MODELS]; }
+}
+
+// Moves the item at `from` to `to` without mutating; out-of-range moves return the list as is.
+export function moveItem(list, from, to) {
+  if (from < 0 || from >= list.length || to < 0 || to >= list.length) return list;
+  const next = [...list];
+  next.splice(to, 0, next.splice(from, 1)[0]);
+  return next;
+}
+
+// "Sol (latest, Codex)" -> "Sol": the button is narrow, the qualifier lives in its tooltip.
+export function quickModelButtonLabel(fullName) {
+  return fullName.replace(/\s*\(.*\)\s*$/, '') || fullName;
+}
 
 // Allow small pointer movements during a click without changing gears.
 const EFFORT_DRAG_DISTANCE = 12;

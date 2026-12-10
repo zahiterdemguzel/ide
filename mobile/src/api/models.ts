@@ -60,9 +60,10 @@ function codexToChatgptId(id: string | null | undefined): string | null | undefi
 }
 
 // Which CLI family a model id runs on — mirror of agent-providers.modelFamily.
-export type ModelFamily = 'claude' | 'codex' | 'ollama' | 'chatgpt';
+export type ModelFamily = 'claude' | 'codex' | 'agy' | 'ollama' | 'chatgpt';
 export function modelFamily(id: string | null | undefined): ModelFamily {
   if (isCodexId(id)) return 'codex';
+  if (typeof id === 'string' && id.startsWith('agy:')) return 'agy';
   if (isOllamaId(id)) return 'ollama';
   if (isChatgptId(id)) return 'chatgpt';
   return 'claude';
@@ -72,7 +73,8 @@ export function modelFamily(id: string | null | undefined): ModelFamily {
 // local (ollama:) or ChatGPT model is fixed for life. Main enforces the same rule.
 export function switchableModels(currentId: string | null | undefined, all: Model[]): Model[] {
   const family = modelFamily(currentId);
-  if (family === 'ollama' || family === 'chatgpt') return [];
+  // The phone doesn't list Antigravity models, so an agy session offers no switch here.
+  if (family === 'ollama' || family === 'chatgpt' || family === 'agy') return [];
   return all.filter((m) => modelFamily(m.id) === family);
 }
 
@@ -87,7 +89,7 @@ export const CODEX_EFFORTS: Effort[] = [
 ];
 
 export function effortsFor(modelId: string | null | undefined): Effort[] {
-  return modelFamily(modelId) === 'codex' ? CODEX_EFFORTS : EFFORTS;
+  return ['codex', 'agy'].includes(modelFamily(modelId)) ? CODEX_EFFORTS : EFFORTS;
 }
 
 // An installed Ollama custom model, its id namespaced `ollama:<name>` (the desktop
