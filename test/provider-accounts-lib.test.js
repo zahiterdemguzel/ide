@@ -198,3 +198,67 @@ test('a GPT session keeps its claude.ai login (so /voice works) and only falls b
   assert.equal(withLogin.ANTHROPIC_BASE_URL, 'http://127.0.0.1:7/g');
   assert.equal(chatgptSpawnEnv({ port: 7, model: 'chatgpt:sol' }).ANTHROPIC_AUTH_TOKEN, 'chatgpt-via-account-proxy');
 });
+
+test('Antigravity accounts normalize, default to built-in, and fall back when removed', () => {
+  const store = lib.normalizeProviderStore({
+    agy: { activeId: 'a1', defaultName: 'Personal', entries: [{ id: 'a1', name: 'Work', homeDir: '/h/agy-work' }, { id: 'default', homeDir: '/x' }] },
+  });
+  assert.equal(store.agy.activeId, 'a1');
+  assert.equal(store.agy.defaultName, 'Personal');
+  assert.deepEqual(store.agy.entries, [{ id: 'a1', name: 'Work', homeDir: '/h/agy-work' }]);
+  assert.equal(lib.normalizeProviderStore(null).agy.activeId, 'default');
+  const fallback = { id: 'default', name: 'Personal', homeDir: '' };
+  assert.equal(lib.resolveActiveEntry(store, 'agy', 'a1', fallback).id, 'a1');
+  assert.equal(lib.resolveActiveEntry(store, 'agy', 'gone', fallback), fallback);
+});
+
+test('agyAccountEnv leaves the default account untouched and isolates extra accounts with file token storage', () => {
+  assert.deepEqual(lib.agyAccountEnv({ id: 'default', homeDir: '' }, 'win32'), {});
+  assert.deepEqual(lib.agyAccountEnv(null, 'darwin'), {});
+  const winEnv = lib.agyAccountEnv({ id: 'a1', homeDir: 'C:\\agy\\work' }, 'win32');
+  assert.equal(winEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, '1');
+  assert.equal(winEnv.USERPROFILE, 'C:\\agy\\work');
+  assert.equal(winEnv.HOME, 'C:\\agy\\work');
+  assert.equal(winEnv.APPDATA, 'C:\\agy\\work\\AppData\\Roaming');
+  const linuxEnv = lib.agyAccountEnv({ id: 'a1', homeDir: '/home/u/.agy-accounts/work' }, 'linux');
+  assert.equal(linuxEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, '1');
+  assert.equal(linuxEnv.HOME, '/home/u/.agy-accounts/work');
+  assert.equal(linuxEnv.XDG_CONFIG_HOME, '/home/u/.agy-accounts/work/.config');
+});
+
+test('parseAgyLoginStatus extracts the signed-in email or returns null when signed out', () => {
+  assert.deepEqual(lib.parseAgyLoginStatus('Signed in as user@example.com (Google OAuth).\n', 0), { email: 'user@example.com' });
+  assert.deepEqual(lib.parseAgyLoginStatus('Signed in.\n', 0), { email: '' });
+  assert.equal(lib.parseAgyLoginStatus('Error: not signed in', 1), null);
+});
+
+test('parseAgyUsage converts remaining_fraction from the Gemini Models group to 5h/7d windows', () => {
+  const now = Date.UTC(2026, 11, 11, 0, 0, 0);
+  const body = {
+    command: {
+      data: {
+        groups: [
+          {
+            name: 'Gemini Models',
+            buckets: [
+              { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.7, reset_time: '2026-12-17T00:00:00Z' },
+              { id: 'gemini-5h', window: '5h', remaining_fraction: 0.85, reset_time: '2026-12-11T03:00:00Z' },
+            ],
+          },
+          {
+            name: 'Claude and GPT models',
+            buckets: [{ id: '3p-weekly', window: 'weekly', remaining_fraction: 0.5 }],
+          },
+        ],
+      },
+    },
+  };
+  const parsed = lib.parseAgyUsage(body, now);
+  assert.equal(parsed.windows.length, 2);
+  assert.equal(parsed.windows[0].key, '7d');
+  assert.ok(Math.abs(parsed.windows[0].utilization - 0.3) < 1e-6);
+  assert.equal(parsed.windows[0].resetAt, Date.UTC(2026, 11, 17, 0, 0, 0));
+  assert.equal(parsed.windows[1].key, '5h');
+  assert.ok(Math.abs(parsed.windows[1].utilization - 0.15) < 1e-6);
+  assert.equal(lib.parseAgyUsage(null, now), null);
+});

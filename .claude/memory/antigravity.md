@@ -11,7 +11,7 @@
 - **Model/effort**: the IDE keeps the base model (`agy:gemini-4-neon`) and a Codex-shaped effort ladder (low–xhigh) like any session; `agyModelWithEffort` joins them into the id `agy models` lists (`gemini-4-neon-high`), clamped to the stops that model has (Carbon has no xhigh, Claude models no xhigh; orchestrators and legacy full ids pass through). Model or effort changes respawn (argv).
 - **Transcript** (`transcriptPath` = `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl`): one step per line (`USER_INPUT`, `PLANNER_RESPONSE` with `thinking`/`content`/`tool_calls`, `GENERIC` = the tool result). Tool calls carry no id, so `applyAgyEntry` in `transcript-lib.js` pairs each `GENERIC` step with the oldest open call (plan-mode switches hold a null slot to keep the pairing aligned).
 - **Model list**: `AGY_MODELS` in `src/renderer/settings.js` — deliberately short: Neon, Hydrogen, and one Orchestrator row (`gemini-pro-orchestrator-neon`, Neon plans + Hydrogen executes; it has no effort variants so its id passes through). Carbon and the Claude models exist in `AGY_MODEL_EFFORTS` (so old sessions keep working) but aren't offered. The phone has no agy list and offers no switch for an agy session.
-- **Setup**: New session checks `check-agy` (`agy --version`); missing → a notice, no session. Login is whatever `agy` itself holds.
+- **Setup**: New session checks `check-agy` (`agy --version`); missing → a notice, no session. Accounts are managed in the toolbar's Antigravity tab (`provider-accounts.js`, `agySpawnAccountEnv` merged into `agySpawnEnv` — see [accounts.md](accounts.md)).
 
 ## Not done / unverified
 

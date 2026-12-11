@@ -21,7 +21,7 @@ module.exports = {
   removeProviderAccount: (provider, id) => ipcRenderer.invoke('providers-remove', { provider, id }),
   renameProviderAccount: (provider, id, name) => ipcRenderer.invoke('providers-rename', { provider, id, name }),
   setActiveProviderAccount: (provider, id) => ipcRenderer.invoke('providers-set-active', { provider, id }),
-  providerLoginCommand: (id) => ipcRenderer.invoke('providers-login-command', id),
+  providerLoginCommand: (id, provider = 'codex') => ipcRenderer.invoke('providers-login-command', { provider, id }),
   onProviderAccountChanged: (cb) => ipcRenderer.on('provider-account-changed', (_e, msg) => cb(msg)),
   onAccountChanged: (cb) => ipcRenderer.on('account-changed', (_e, msg) => cb(msg)),
 };

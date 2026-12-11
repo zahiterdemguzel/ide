@@ -17,6 +17,7 @@ const { ensureAccountProxy } = require('./account-proxy');
 const { canRouteThroughProxy, canMeterThroughProxy, proxyRouteEnv } = require('./account-proxy-lib');
 const { isOllamaId, ollamaName } = require('./ollama-models-lib');
 const { evrenSpawnEnv, deepseekSpawnEnv, chatgptSpawnEnv, chatgptModelArgs, chatgptFamilyName, isGptViaClaudeCode, gptModelIdForRoute } = require('./provider-accounts-lib');
+const { agySpawnAccountEnv } = require('./provider-accounts');
 const { readStore } = require('./settings-store');
 const { modelFamily, canSwitchModel, codexSpawnArgs, resolveContextTokens } = require('./agent-providers');
 const { agySpawnArgs, agySpawnEnv, agyModelWithEffort, agySlashCommand } = require('./agy-lib');
@@ -1506,7 +1507,7 @@ async function spawnPty(id, cols, rows, resume) {
     // (bare name) and adds the base-url/auth for an Ollama session. A Codex spawn
     // needs neither — its model rides on the argv above — so it gets the plain
     // cleaned env.
-    env: terminalEnv(family === 'agy' ? agySpawnEnv(cleanEnv(process.env), id, hookServer.getHookPort()) : family === 'codex' ? cleanEnv(process.env) : withoutKeyForEvren(family, { ...sessionEnv(s), ...accountEnvFor(s), ...route })),
+    env: terminalEnv(family === 'agy' ? agySpawnEnv({ ...cleanEnv(process.env), ...agySpawnAccountEnv() }, id, hookServer.getHookPort()) : family === 'codex' ? cleanEnv(process.env) : withoutKeyForEvren(family, { ...sessionEnv(s), ...accountEnvFor(s), ...route })),
   });
   // A fresh PTY draws its own screen from scratch, so anything retained from a
   // previous run of this session is stale — start the tail empty on every spawn.

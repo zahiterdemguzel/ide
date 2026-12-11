@@ -10,14 +10,17 @@
 // themselves always run in the default config (`~/.claude` for Evren, `~/.codex`
 // for Codex) — only the credentials differ between entries.
 
+const path = require('path');
 const { formatResetShort } = require('./usage-parse');
 
 const PROVIDER_EVREN = 'evren';
 const PROVIDER_CODEX = 'codex';
 const PROVIDER_DEEPSEEK = 'deepseek';
-const PROVIDERS = [PROVIDER_EVREN, PROVIDER_CODEX, PROVIDER_DEEPSEEK];
-// Providers whose entries are plain API keys (stored encrypted), as opposed to Codex login folders.
+const PROVIDER_AGY = 'agy';
+const PROVIDERS = [PROVIDER_EVREN, PROVIDER_CODEX, PROVIDER_DEEPSEEK, PROVIDER_AGY];
+// Providers whose entries are plain API keys (stored encrypted), as opposed to CLI login folders.
 const API_KEY_PROVIDERS = [PROVIDER_EVREN, PROVIDER_DEEPSEEK];
+const HOME_PROVIDERS = [PROVIDER_CODEX, PROVIDER_AGY];
 const DEFAULT_ENTRY_ID = 'default';
 
 // SSB's Evren LLM platform speaks the Anthropic Messages protocol, so Claude Code
@@ -106,7 +109,7 @@ function normalizeProviderStore(raw) {
       const name = typeof e.name === 'string' && e.name.trim() ? e.name.trim() : e.id;
       if (API_KEY_PROVIDERS.includes(provider) && typeof e.secret === 'string' && e.secret) {
         store[provider].entries.push({ id: e.id, name, secret: e.secret });
-      } else if (provider === PROVIDER_CODEX && typeof e.homeDir === 'string' && e.homeDir) {
+      } else if (HOME_PROVIDERS.includes(provider) && typeof e.homeDir === 'string' && e.homeDir) {
         store[provider].entries.push({ id: e.id, name, homeDir: e.homeDir });
       } else continue;
       seen.add(e.id);
@@ -114,16 +117,16 @@ function normalizeProviderStore(raw) {
     const isKnownId = source && (source.activeId === DEFAULT_ENTRY_ID || store[provider].entries.some((e) => e.id === source.activeId));
     // The key providers have no built-in entry: without any key, nothing is active.
     store[provider].activeId = isKnownId ? source.activeId : defaultActiveId(provider, store[provider].entries);
-    if (provider === PROVIDER_CODEX && source && typeof source.defaultName === 'string' && source.defaultName.trim()) {
+    if (HOME_PROVIDERS.includes(provider) && source && typeof source.defaultName === 'string' && source.defaultName.trim()) {
       store[provider].defaultName = source.defaultName.trim();
     }
   }
   return store;
 }
 
-// Codex always has its built-in default account; the key providers start on their first key.
+// Codex and Antigravity always have their built-in default account; the key providers start on their first key.
 function defaultActiveId(provider, entries) {
-  if (provider === PROVIDER_CODEX) return DEFAULT_ENTRY_ID;
+  if (HOME_PROVIDERS.includes(provider)) return DEFAULT_ENTRY_ID;
   return entries.length ? entries[0].id : '';
 }
 
@@ -131,7 +134,7 @@ function defaultActiveId(provider, entries) {
 // is gone (another instance removed it). null when there is none (Evren, no keys).
 function resolveActiveEntry(store, provider, activeId, defaultEntry = null) {
   const entries = store[provider].entries;
-  if (provider === PROVIDER_CODEX && (activeId === DEFAULT_ENTRY_ID || !entries.some((e) => e.id === activeId))) return defaultEntry;
+  if (HOME_PROVIDERS.includes(provider) && (activeId === DEFAULT_ENTRY_ID || !entries.some((e) => e.id === activeId))) return defaultEntry;
   return entries.find((e) => e.id === activeId) || entries[0] || null;
 }
 
@@ -356,8 +359,59 @@ function providerUpstreamHeaders(incoming, provider, credentials, bodyLength, ho
   return { ...headers, ...credentialHeaders(provider, credentials) };
 }
 
+// Antigravity (`agy`) has no AGY_HOME env var and defaults to the OS keyring, so extra
+// accounts force file-based token storage and redirect the home/config dirs to their folder.
+// The built-in default account keeps the user's normal environment untouched.
+function agyAccountEnv(entry, platform = process.platform) {
+  if (!entry || entry.id === DEFAULT_ENTRY_ID || !entry.homeDir) return {};
+  const env = { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1', HOME: entry.homeDir };
+  if (platform === 'win32') {
+    env.USERPROFILE = entry.homeDir;
+    env.APPDATA = path.win32.join(entry.homeDir, 'AppData', 'Roaming');
+    env.LOCALAPPDATA = path.win32.join(entry.homeDir, 'AppData', 'Local');
+  } else if (platform === 'linux') {
+    env.XDG_CONFIG_HOME = path.posix.join(entry.homeDir, '.config');
+  }
+  return env;
+}
+
+function agyAuthArgs(platform = process.platform) {
+  return platform === 'win32'
+    ? ['-NoLogo', '-Command', 'agy login']
+    : ['-ilc', 'agy login'];
+}
+
+function parseAgyLoginStatus(stdout, exitCode) {
+  if (exitCode !== 0) return null;
+  const match = /Signed in as\s+([^\s(]+)/i.exec(String(stdout || ''));
+  return { email: match ? match[1] : '' };
+}
+
+const AGY_WINDOW_KEYS = { '5h': '5h', weekly: '7d' };
+
+// `agy usage --json` → the usage-meter view model ({ windows: [{ key, utilization, resetAt, resetIn }] }).
+function parseAgyUsage(body, nowMs = Date.now()) {
+  const groups = body && body.command && body.command.data && body.command.data.groups;
+  if (!Array.isArray(groups) || !groups.length) return null;
+  const group = groups.find((g) => /gemini/i.test(String((g && g.name) || ''))) || groups[0];
+  const windows = [];
+  for (const bucket of (group && Array.isArray(group.buckets) ? group.buckets : [])) {
+    const key = AGY_WINDOW_KEYS[bucket && bucket.window];
+    if (!key || typeof bucket.remaining_fraction !== 'number' || windows.some((w) => w.key === key)) continue;
+    const parsedReset = bucket.reset_time ? Date.parse(bucket.reset_time) : NaN;
+    const resetAt = Number.isFinite(parsedReset) ? parsedReset : null;
+    windows.push({
+      key,
+      utilization: Math.max(0, Math.min(1, 1 - bucket.remaining_fraction)),
+      resetAt,
+      resetIn: formatResetShort(resetAt, nowMs),
+    });
+  }
+  return windows.length ? { windows } : null;
+}
+
 module.exports = {
-  PROVIDER_EVREN, PROVIDER_CODEX, PROVIDER_DEEPSEEK, PROVIDERS, API_KEY_PROVIDERS,
+  PROVIDER_EVREN, PROVIDER_CODEX, PROVIDER_DEEPSEEK, PROVIDER_AGY, PROVIDERS, API_KEY_PROVIDERS, HOME_PROVIDERS,
   DEEPSEEK_UPSTREAM_HOST, DEEPSEEK_KEY_PREFIX, DEEPSEEK_MODEL_PREFIX, DEEPSEEK_MAIN_MODEL, DEEPSEEK_FAST_MODEL, DEEPSEEK_SESSION_MODELS,
   isDeepseekId, deepseekModelName, upstreamPath, cleanDeepseekKey, maskDeepseekKey, parseDeepseekBalance, formatDeepseekBalance, deepseekSpawnEnv, DEFAULT_ENTRY_ID,
   EVREN_UPSTREAM_HOST, EVREN_KEY_PREFIX, EVREN_MODEL_PREFIX, CODEX_UPSTREAM_HOST,
@@ -366,4 +420,5 @@ module.exports = {
   isEvrenId, evrenModelName, normalizeProviderStore, resolveActiveEntry,
   cleanEvrenKey, maskEvrenKey, evrenSpawnEnv, codexProxyOverride, splitProviderPath,
   codexLoginFromAuth, parseCodexUsage, credentialHeaders, providerUpstreamHeaders, UPSTREAM_HOST,
+  agyAccountEnv, agyAuthArgs, parseAgyLoginStatus, parseAgyUsage,
 };

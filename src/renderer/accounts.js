@@ -176,11 +176,15 @@ const ICON_KEY = '<circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><
 // The menu's three tabs, each with its own independently chosen entry: the Codex
 // account, the Claude account (the toolbar pill and usage meter follow this one) and
 // the Evren and DeepSeek API keys. Claude is the default.
-const TABS = ['codex', 'claude', 'evren', 'deepseek'];
+const TABS = ['codex', 'claude', 'agy', 'evren', 'deepseek'];
 let activeTab = 'claude';
-const providerState = { codex: null, evren: null, deepseek: null };
+const providerState = { codex: null, agy: null, evren: null, deepseek: null };
 
-// What differs between the API-key tabs: the key's placeholder and the strings to show.
+// What differs between the CLI-login tabs and the API-key tabs.
+const CLI_TABS = {
+  codex: { addTitle: 'accounts.addCodex', switchBody: 'accounts.switchBodyCodex', termName: 'Codex login' },
+  agy: { addTitle: 'accounts.addAgy', switchBody: 'accounts.switchBodyAgy', termName: 'Antigravity login' },
+};
 const KEY_TABS = {
   evren: { placeholder: 'evren_llm_…', addTitle: 'accounts.addEvrenKey', namePlaceholder: 'accounts.evrenNamePlaceholder', body: 'accounts.evrenKeyBody', invalid: 'accounts.evrenKeyInvalid' },
   deepseek: { placeholder: 'sk-…', addTitle: 'accounts.addDeepseekKey', namePlaceholder: 'accounts.deepseekNamePlaceholder', body: 'accounts.deepseekKeyBody', invalid: 'accounts.deepseekKeyInvalid' },
@@ -279,7 +283,7 @@ function providerRow(provider, entry, active) {
   row.setAttribute('aria-checked', String(active));
   row.tabIndex = 0;
   const actions = el('span', 'acct-actions');
-  const reauth = () => (isKeyTab(provider) ? changeProviderKey(provider, entry) : signInCodex(entry));
+  const reauth = () => (isKeyTab(provider) ? changeProviderKey(provider, entry) : signInCliProvider(provider, entry));
   actions.append(iconButton(isKeyTab(provider) ? ICON_KEY : ICON_SIGN_IN, t(isKeyTab(provider) ? 'accounts.changeApiKey' : 'accounts.signIn'), reauth));
   actions.append(iconButton(ICON_RENAME, t('accounts.rename'), () => renameProviderEntry(provider, entry)));
   if (entry.id !== 'default') actions.append(iconButton(ICON_REMOVE, t('accounts.remove'), () => removeProviderEntry(provider, entry)));
@@ -298,8 +302,8 @@ function renderProviderMenu(provider) {
   const add = el('button', 'acct-add');
   add.type = 'button';
   add.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>';
-  add.append(el('span', '', t(isKeyTab(provider) ? KEY_TABS[provider].addTitle : 'accounts.addCodex')));
-  add.addEventListener('click', () => { closeMenu(); (isKeyTab(provider) ? addProviderKey(provider) : addCodexAccount()); });
+  add.append(el('span', '', t(isKeyTab(provider) ? KEY_TABS[provider].addTitle : CLI_TABS[provider].addTitle)));
+  add.addEventListener('click', () => { closeMenu(); (isKeyTab(provider) ? addProviderKey(provider) : addCliProviderAccount(provider)); });
   menu.append(el('div', 'acct-menu-sep'), add);
 }
 
@@ -360,31 +364,35 @@ async function changeProviderKey(provider, entry) {
   });
 }
 
-async function signInCodex(entry) {
+async function signInCliProvider(provider, entry) {
   closeMenu();
-  const command = await window.api.providerLoginCommand(entry.id);
+  const text = CLI_TABS[provider];
+  const command = await window.api.providerLoginCommand(entry.id, provider);
   if (!command) return;
-  await runLoginTerminal({ title: t('accounts.signInTitle').replace('{name}', entry.name), command, termName: 'Codex login' });
-  await refreshProvider('codex');
-  const signedIn = providerState.codex && providerState.codex.entries.find((e) => e.id === entry.id);
-  if (signedIn && signedIn.loggedIn && signedIn.id !== providerState.codex.activeId) {
+  await runLoginTerminal({ title: t('accounts.signInTitle').replace('{name}', entry.name), command, termName: text.termName });
+  await refreshProvider(provider);
+  const state = providerState[provider];
+  const signedIn = state && state.entries.find((e) => e.id === entry.id);
+  if (signedIn && signedIn.loggedIn && signedIn.id !== state.activeId) {
     const go = await confirmDialog({
-      title: t('accounts.switchNowTitle').replace('{name}', signedIn.name), message: t('accounts.switchBodyCodex'), ok: t('accounts.switch'),
+      title: t('accounts.switchNowTitle').replace('{name}', signedIn.name), message: t(text.switchBody), ok: t('accounts.switch'),
     });
-    if (go) await window.api.setActiveProviderAccount('codex', signedIn.id);
+    if (go) await window.api.setActiveProviderAccount(provider, signedIn.id);
   }
 }
 
-async function addCodexAccount() {
+async function addCliProviderAccount(provider) {
+  const text = CLI_TABS[provider];
   const name = await promptText({
-    title: t('accounts.addCodex'), label: t('accounts.nameLabel'),
+    title: t(text.addTitle), label: t('accounts.nameLabel'),
     placeholder: t('accounts.namePlaceholder'), ok: t('accounts.addOk'),
   });
   if (!name) return;
-  const { entry } = await window.api.addProviderAccount('codex', name);
-  await refreshProvider('codex');
-  const added = providerState.codex && providerState.codex.entries.find((e) => e.id === entry.id);
-  if (added) await signInCodex(added);
+  const { entry } = await window.api.addProviderAccount(provider, name);
+  await refreshProvider(provider);
+  const state = providerState[provider];
+  const added = state && state.entries.find((e) => e.id === entry.id);
+  if (added) await signInCliProvider(provider, added);
 }
 
 async function renameProviderEntry(provider, entry) {

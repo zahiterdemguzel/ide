@@ -19,6 +19,7 @@ const { sendToRenderer } = require('./window');
 const { cleanEnv } = require('./proc-env');
 const { resolveCodex } = require('./codex');
 const { authArgs: codexAuthArgs } = require('./codex-install');
+const { resolveAgy } = require('./agy');
 const { decodeStoredApiKey, encodeStoredApiKey, accountFolderName } = require('./accounts-lib');
 const lib = require('./provider-accounts-lib');
 
@@ -26,6 +27,10 @@ const STORE_ROOT = path.join(os.homedir(), '.claude-accounts');
 const STORE_PATH = path.join(STORE_ROOT, 'providers.json');
 const CODEX_ACCOUNTS_ROOT = path.join(os.homedir(), '.codex-accounts');
 const DEFAULT_CODEX_HOME = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+const AGY_ACCOUNTS_ROOT = path.join(os.homedir(), '.agy-accounts');
+const DEFAULT_AGY_DIR = path.join(os.homedir(), '.gemini', 'antigravity-cli');
+const SHARED_AGY_ENTRIES = ['conversations', 'brain', 'settings.json', 'mcp', 'builtin', 'annotations'];
+const SHARED_HOME_ENTRIES = ['.gitconfig', '.ssh'];
 
 // Read on every call: several app instances share the file, and an entry one of
 // them adds or removes must reach the others.
@@ -46,13 +51,14 @@ const instanceActiveId = Object.fromEntries(
   Object.entries(loadStore()).map(([provider, state]) => [provider, state.activeId]),
 );
 
-function defaultCodexEntry(store) {
-  return { id: lib.DEFAULT_ENTRY_ID, name: store[lib.PROVIDER_CODEX].defaultName || 'Default', homeDir: DEFAULT_CODEX_HOME };
+function defaultHomeEntry(provider, store) {
+  const homeDir = provider === lib.PROVIDER_CODEX ? DEFAULT_CODEX_HOME : '';
+  return { id: lib.DEFAULT_ENTRY_ID, name: (store[provider] && store[provider].defaultName) || 'Default', homeDir };
 }
 
 function activeEntry(provider) {
   const store = loadStore();
-  return lib.resolveActiveEntry(store, provider, instanceActiveId[provider], defaultCodexEntry(store));
+  return lib.resolveActiveEntry(store, provider, instanceActiveId[provider], defaultHomeEntry(provider, store));
 }
 
 // --- API-key providers (Evren, DeepSeek) ---
@@ -220,10 +226,92 @@ function addCodexAccount(name) {
 
 // The shell argv + env that signs a Codex account in, for an embedded terminal.
 function codexLoginCommand(id) {
-  const entry = id === lib.DEFAULT_ENTRY_ID ? defaultCodexEntry(loadStore())
+  const entry = id === lib.DEFAULT_ENTRY_ID ? defaultHomeEntry(lib.PROVIDER_CODEX, loadStore())
     : loadStore()[lib.PROVIDER_CODEX].entries.find((e) => e.id === id);
   if (!entry) return null;
   return { args: codexAuthArgs(), env: { CODEX_HOME: entry.homeDir } };
+}
+
+// --- Antigravity ---
+
+function linkEntries(srcDir, dstDir, names) {
+  try { fs.mkdirSync(dstDir, { recursive: true }); } catch { return; }
+  for (const name of names) {
+    const source = path.join(srcDir, name);
+    const target = path.join(dstDir, name);
+    try { fs.lstatSync(target); continue; } catch {}
+    if (!fs.existsSync(source)) continue;
+    try {
+      const isDir = fs.statSync(source).isDirectory();
+      fs.symlinkSync(source, target, isDir ? 'junction' : 'file');
+    } catch (err) {
+      console.warn(`[agy-accounts] could not share ${name}:`, err.message);
+    }
+  }
+}
+
+// Share conversations/brain/settings with the default ~/.gemini/antigravity-cli so
+// resuming works across account switches, and keep ~/.gitconfig + ~/.ssh reachable.
+function linkAgySharedConfig(homeDir) {
+  if (!homeDir) return;
+  linkEntries(DEFAULT_AGY_DIR, path.join(homeDir, '.gemini', 'antigravity-cli'), SHARED_AGY_ENTRIES);
+  linkEntries(os.homedir(), homeDir, SHARED_HOME_ENTRIES);
+}
+
+function runAgy(args, envOverrides) {
+  return resolveAgy().then((exe) => new Promise((resolve) => {
+    const win32 = process.platform === 'win32';
+    execFile(win32 ? `"${exe}"` : exe, args, {
+      env: { ...cleanEnv(process.env), ...envOverrides },
+      timeout: 15000,
+      shell: win32,
+      encoding: 'utf8',
+    }, (err, stdout) => {
+      resolve({ code: err ? (typeof err.code === 'number' ? err.code : 1) : 0, stdout: stdout || '' });
+    });
+  }));
+}
+
+async function readAgyLogin(entry) {
+  const { code, stdout } = await runAgy(['login', '--status'], lib.agyAccountEnv(entry));
+  return lib.parseAgyLoginStatus(stdout, code);
+}
+
+async function fetchAgyUsage(entry) {
+  const { code, stdout } = await runAgy(['usage', '--json'], lib.agyAccountEnv(entry));
+  if (code !== 0) return null;
+  try { return lib.parseAgyUsage(JSON.parse(stdout)); }
+  catch { return null; }
+}
+
+function addAgyAccount(name) {
+  const store = loadStore();
+  const agy = store[lib.PROVIDER_AGY];
+  const displayName = String(name || '').trim() || `Antigravity ${agy.entries.length + 2}`;
+  let taken = [];
+  try { taken = fs.readdirSync(AGY_ACCOUNTS_ROOT); } catch {}
+  const homeDir = path.join(AGY_ACCOUNTS_ROOT, accountFolderName(displayName, taken));
+  fs.mkdirSync(homeDir, { recursive: true });
+  linkAgySharedConfig(homeDir);
+  const entry = { id: crypto.randomUUID(), name: displayName, homeDir };
+  agy.entries.push(entry);
+  saveStore(store);
+  return { entry: { id: entry.id } };
+}
+
+function agyLoginCommand(id) {
+  const store = loadStore();
+  const entry = id === lib.DEFAULT_ENTRY_ID ? defaultHomeEntry(lib.PROVIDER_AGY, store)
+    : store[lib.PROVIDER_AGY].entries.find((e) => e.id === id);
+  if (!entry) return null;
+  if (entry.homeDir) linkAgySharedConfig(entry.homeDir);
+  return { args: lib.agyAuthArgs(), env: lib.agyAccountEnv(entry) };
+}
+
+function agySpawnAccountEnv() {
+  const entry = activeEntry(lib.PROVIDER_AGY);
+  if (entry && entry.homeDir) linkAgySharedConfig(entry.homeDir);
+  return lib.agyAccountEnv(entry);
 }
 
 // --- shared ---
@@ -231,7 +319,7 @@ function codexLoginCommand(id) {
 async function describeProvider(provider) {
   const store = loadStore();
   const state = store[provider];
-  const active = lib.resolveActiveEntry(store, provider, instanceActiveId[provider], defaultCodexEntry(store));
+  const active = lib.resolveActiveEntry(store, provider, instanceActiveId[provider], defaultHomeEntry(provider, store));
   const activeId = active ? active.id : '';
   if (lib.API_KEY_PROVIDERS.includes(provider)) {
     const entries = await Promise.all(state.entries.map(async (e) => {
@@ -243,7 +331,18 @@ async function describeProvider(provider) {
     }));
     return { provider, activeId, entries };
   }
-  const entries = await Promise.all([defaultCodexEntry(store), ...state.entries].map(async (e) => {
+  if (provider === lib.PROVIDER_AGY) {
+    const entries = await Promise.all([defaultHomeEntry(provider, store), ...state.entries].map(async (e) => {
+      const login = await readAgyLogin(e);
+      const usage = login ? await fetchAgyUsage(e) : null;
+      return {
+        id: e.id, name: e.name, loggedIn: !!login, detail: login ? login.email : '',
+        login: login ? 'ok' : 'none', usage,
+      };
+    }));
+    return { provider, activeId, entries };
+  }
+  const entries = await Promise.all([defaultHomeEntry(provider, store), ...state.entries].map(async (e) => {
     const login = readCodexLogin(e.homeDir);
     const usable = !!login && (!login.expired || login.hasRefreshToken);
     // An expired token can't be used for the reading; the sign-in prompt shows instead.
@@ -258,7 +357,7 @@ async function describeProvider(provider) {
 
 function setActive(provider, id) {
   const store = loadStore();
-  const known = id === lib.DEFAULT_ENTRY_ID && provider === lib.PROVIDER_CODEX
+  const known = (id === lib.DEFAULT_ENTRY_ID && lib.HOME_PROVIDERS.includes(provider))
     || store[provider].entries.some((e) => e.id === id);
   if (!known || instanceActiveId[provider] === id) return instanceActiveId[provider];
   instanceActiveId[provider] = id;
@@ -272,7 +371,7 @@ function removeEntry(provider, id) {
   if (id === lib.DEFAULT_ENTRY_ID) return;
   const store = loadStore();
   store[provider].entries = store[provider].entries.filter((e) => e.id !== id);
-  if (store[provider].activeId === id) store[provider].activeId = lib.PROVIDER_CODEX === provider ? lib.DEFAULT_ENTRY_ID : (store[provider].entries[0]?.id || '');
+  if (store[provider].activeId === id) store[provider].activeId = lib.HOME_PROVIDERS.includes(provider) ? lib.DEFAULT_ENTRY_ID : (store[provider].entries[0]?.id || '');
   saveStore(store);
   // The folder (and its login) stays on disk, like removed Claude accounts: re-adding is a sign-in away.
   if (instanceActiveId[provider] === id) {
@@ -285,7 +384,7 @@ function renameEntry(provider, id, name) {
   const trimmed = String(name || '').trim();
   if (!trimmed) return;
   const store = loadStore();
-  if (provider === lib.PROVIDER_CODEX && id === lib.DEFAULT_ENTRY_ID) {
+  if (lib.HOME_PROVIDERS.includes(provider) && id === lib.DEFAULT_ENTRY_ID) {
     store[provider].defaultName = trimmed;
     saveStore(store);
     return;
@@ -296,16 +395,20 @@ function renameEntry(provider, id, name) {
 
 ipcMain.handle('providers-list', (_e, provider) => (lib.PROVIDERS.includes(provider) ? describeProvider(provider) : null));
 ipcMain.handle('providers-add', (_e, { provider, name, apiKey }) => (
-  lib.API_KEY_PROVIDERS.includes(provider) ? addKey(provider, name, apiKey) : addCodexAccount(name)));
+  lib.API_KEY_PROVIDERS.includes(provider) ? addKey(provider, name, apiKey)
+    : provider === lib.PROVIDER_AGY ? addAgyAccount(name) : addCodexAccount(name)));
 ipcMain.handle('providers-set-key', (_e, { provider = lib.PROVIDER_EVREN, id, apiKey }) => (
   lib.API_KEY_PROVIDERS.includes(provider) ? setKey(provider, id, apiKey) : { error: 'unknownProvider' }));
 ipcMain.handle('providers-remove', (_e, { provider, id }) => { removeEntry(provider, id); return describeProvider(provider); });
 ipcMain.handle('providers-rename', (_e, { provider, id, name }) => { renameEntry(provider, id, name); return describeProvider(provider); });
 ipcMain.handle('providers-set-active', (_e, { provider, id }) => setActive(provider, id));
-ipcMain.handle('providers-login-command', (_e, id) => codexLoginCommand(id));
+ipcMain.handle('providers-login-command', (_e, arg) => {
+  const { provider = lib.PROVIDER_CODEX, id } = typeof arg === 'string' ? { id: arg } : (arg || {});
+  return provider === lib.PROVIDER_AGY ? agyLoginCommand(id) : codexLoginCommand(id);
+});
 
 module.exports = {
-  activeEvrenCredentials, activeCodexCredentials, activeDeepseekCredentials,
+  activeEvrenCredentials, activeCodexCredentials, activeDeepseekCredentials, agySpawnAccountEnv,
   hasEvrenKey: () => !!activeEvrenCredentials(),
   hasDeepseekKey: () => !!activeDeepseekCredentials(),
 };

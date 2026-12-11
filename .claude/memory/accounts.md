@@ -234,9 +234,9 @@ of the 98% auto-switch; manual switching ignores it. An opted-out row shows a
 struck-through lightning mark (`.acct-noauto`) when not hovered.
 The sign-in dialog widens itself with `.dlg.is-wide` (`base.css`). Strings: `accounts.*`.
 
-## Codex, Evren and DeepSeek tabs
+## Codex, Antigravity, Evren and DeepSeek tabs
 
-The account menu has four tabs — **Codex · Claude · Evren · DeepSeek** — each with its own
+The account menu has five tabs — **Codex · Claude · Antigravity · Evren · DeepSeek** — each with its own
 selected entry per app instance, so they are chosen independently. Claude (the
 default tab) is everything above; the toolbar pill and usage meter follow only it.
 Code: `provider-accounts.js` (disk + IPC `providers-*`), pure `provider-accounts-lib.js`
@@ -271,6 +271,14 @@ own, so a switch needs no restart. Sessions always run in the default config (`~
   home — never refreshed by the proxy. No usable login → the session's own credentials pass through.
   A WebSocket upgrade on `/c/` is tunneled (verified with codex 0.172: a full `codex exec` turn through the
   real proxy). **Not verified**: logins kept in the OS keyring instead of `auth.json` (those read as signed out).
+- **Antigravity (`agy`)**: the default entry uses the user's normal `agy` setup (OS keyring + `~/.gemini/antigravity-cli`);
+  extra accounts live under `~/.agy-accounts/<slug>` and run with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` plus redirected
+  `HOME`/`USERPROFILE`/`APPDATA`/`LOCALAPPDATA` (Windows) or `XDG_CONFIG_HOME` (Linux) via `agyAccountEnv` (merged into
+  `agySpawnEnv` in `sessions.js`). Shared subdirs (`conversations`, `brain`, `settings.json`, `mcp`, `builtin`,
+  `annotations`, plus `.gitconfig`/`.ssh` in the home folder) are symlinked/junctioned by `linkAgySharedConfig` so
+  resuming works across accounts. Login status (`agy login --status` → `parseAgyLoginStatus`) and 5h/weekly usage
+  (`agy usage --json` → `parseAgyUsage`, Gemini Models group) refresh whenever the tab opens; sign-in runs `agy login`
+  in the login terminal (`agyAuthArgs`). New `agy` sessions use the active account; running ones are not restarted.
 - **DeepSeek**: same shape as Evren (keys encrypted in `providers.json`, `API_KEY_PROVIDERS` in the lib share the
   add/set/probe code in `provider-accounts.js`). A model id `deepseek:<name>` (`DEEPSEEK_MODELS` in
   `renderer/settings.js`: `deepseek-v4-pro`, `deepseek-flash`) is family `deepseek` (frozen for life) and spawns the
