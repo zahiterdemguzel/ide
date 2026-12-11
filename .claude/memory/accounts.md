@@ -278,7 +278,17 @@ own, so a switch needs no restart. Sessions always run in the default config (`~
   `annotations`, plus `.gitconfig`/`.ssh` in the home folder) are symlinked/junctioned by `linkAgySharedConfig` so
   resuming works across accounts. Login status (`agy login --status` → `parseAgyLoginStatus`) and 5h/weekly usage
   (`agy usage --json` → `parseAgyUsage`, Gemini Models group) refresh whenever the tab opens; sign-in runs `agy login`
-  in the login terminal (`agyAuthArgs`). New `agy` sessions use the active account; running ones are not restarted.
+  in the login terminal (`agyAuthArgs`). Running sessions switch with no restart through the proxy's `/a` route:
+  agy spawns get `CLOUD_CODE_URL=http://127.0.0.1:<port>/a` (`agyProxyEnv`; plain HTTP is accepted), and every
+  Cloud Code call (`/v1internal:*`, incl. `streamGenerateContent?alt=sse`) is forwarded to
+  **`daily-cloudcode-pa.googleapis.com`** (the host agy 1.5.29 really uses for consumer logins; forwarding to
+  `cloudcode-pa` gives a misleading 429 RESOURCE_EXHAUSTED) with `Authorization: Bearer <active account's token>`.
+  Request bodies carry no per-account data (`project: "aicode-consumers"`), so only the token is swapped (verified:
+  a session started on one account answered as the other). `activeAgyCredentials` reads the stored login
+  (`antigravity-oauth-token` JSON in the account's `.gemini/antigravity-cli`; for the default account the same
+  JSON from Windows Credential Manager target `gemini:antigravity` via a PowerShell `CredReadW`, not available
+  on macOS/Linux → session's own token passes through), caches it until 5 min before expiry, and renews an
+  expired one by running `agy login --status` as that account (never refreshed by the proxy). A 401 re-reads once.
 - **DeepSeek**: same shape as Evren (keys encrypted in `providers.json`, `API_KEY_PROVIDERS` in the lib share the
   add/set/probe code in `provider-accounts.js`). A model id `deepseek:<name>` (`DEEPSEEK_MODELS` in
   `renderer/settings.js`: `deepseek-v4-pro`, `deepseek-flash`) is family `deepseek` (frozen for life) and spawns the

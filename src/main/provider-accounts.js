@@ -297,6 +297,72 @@ async function activeAgyUsage() {
   return entry ? fetchAgyUsage(entry) : null;
 }
 
+const AGY_TOKEN_FILE = 'antigravity-oauth-token';
+const AGY_CREDENTIAL_TARGET = 'gemini:antigravity';
+const AGY_TOKEN_MARGIN_MS = 5 * 60 * 1000;
+
+// agy keeps the default login in the OS credential store unless forced to a file
+// (added accounts are). Windows only: elsewhere the default login reads as none and
+// the session's own token passes through the proxy.
+function readAgyCredentialStore() {
+  if (process.platform !== 'win32') return Promise.resolve(null);
+  const script = `$ErrorActionPreference='Stop'
+Add-Type -TypeDefinition @"
+using System; using System.Runtime.InteropServices;
+public static class IdeCred {
+  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] public struct C { public int Flags; public int Type; public string TargetName; public string Comment; public long LastWritten; public int BlobSize; public IntPtr Blob; public int Persist; public int AttributeCount; public IntPtr Attributes; public string TargetAlias; public string UserName; }
+  [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool CredReadW(string t, int type, int flags, out IntPtr p);
+  [DllImport("advapi32.dll")] static extern void CredFree(IntPtr p);
+  public static string Read(string t) { IntPtr p; if (!CredReadW(t, 1, 0, out p)) return ""; try { var c = (C)Marshal.PtrToStructure(p, typeof(C)); var b = new byte[c.BlobSize]; Marshal.Copy(c.Blob, b, 0, b.Length); return Convert.ToBase64String(b); } finally { CredFree(p); } }
+}
+"@
+[IdeCred]::Read('${AGY_CREDENTIAL_TARGET}')`;
+  return new Promise((resolve) => {
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { timeout: 20000, windowsHide: true }, (err, stdout) => {
+      if (err || !String(stdout).trim()) { resolve(null); return; }
+      try { resolve(JSON.parse(Buffer.from(String(stdout).trim(), 'base64').toString('utf8'))); }
+      catch { resolve(null); }
+    });
+  });
+}
+
+async function readAgyStoredToken(entry) {
+  const dir = entry.homeDir ? path.join(entry.homeDir, '.gemini', 'antigravity-cli') : DEFAULT_AGY_DIR;
+  try { return JSON.parse(fs.readFileSync(path.join(dir, AGY_TOKEN_FILE), 'utf8')); } catch {}
+  return entry.homeDir ? null : readAgyCredentialStore();
+}
+
+// entry id -> { login, pending }: the credential store read spawns PowerShell, so a
+// token is reused until it nears expiry instead of being read per request.
+const agyLoginCache = new Map();
+
+async function readAgyCredentials(entry) {
+  let login = lib.agyLoginFromToken(await readAgyStoredToken(entry), Date.now(), AGY_TOKEN_MARGIN_MS);
+  if (login && login.expired) {
+    // Any agy command renews a token that ran out and stores it, as a session would;
+    // the proxy never refreshes tokens itself.
+    await readAgyLogin(entry);
+    login = lib.agyLoginFromToken(await readAgyStoredToken(entry), Date.now());
+  }
+  return login && !login.expired ? login : null;
+}
+
+// The credentials the proxy sends for the active Antigravity account; null leaves the
+// session's own in place. `refused` drops a cached token the API just turned down.
+function activeAgyCredentials({ refused = false } = {}) {
+  const entry = activeEntry(lib.PROVIDER_AGY);
+  if (!entry) return Promise.resolve(null);
+  const cached = agyLoginCache.get(entry.id);
+  if (cached && cached.pending) return cached.pending;
+  const now = Date.now();
+  if (!refused && cached && cached.login && cached.login.expiresAt - AGY_TOKEN_MARGIN_MS > now) return Promise.resolve(cached.login);
+  const pending = readAgyCredentials(entry)
+    .then((login) => { agyLoginCache.set(entry.id, { login }); return login; })
+    .catch(() => { agyLoginCache.delete(entry.id); return null; });
+  agyLoginCache.set(entry.id, { pending });
+  return pending;
+}
+
 function addAgyAccount(name) {
   const store = loadStore();
   const agy = store[lib.PROVIDER_AGY];
@@ -422,7 +488,7 @@ ipcMain.handle('providers-login-command', (_e, arg) => {
 
 module.exports = {
   activeEvrenCredentials, activeCodexCredentials, activeDeepseekCredentials, agySpawnAccountEnv,
-  activeCodexUsage, activeAgyUsage,
+  activeCodexUsage, activeAgyUsage, activeAgyCredentials,
   hasEvrenKey: () => !!activeEvrenCredentials(),
   hasDeepseekKey: () => !!activeDeepseekCredentials(),
 };

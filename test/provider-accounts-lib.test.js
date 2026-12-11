@@ -262,3 +262,28 @@ test('parseAgyUsage converts remaining_fraction from the Gemini Models group to 
   assert.ok(Math.abs(parsed.windows[1].utilization - 0.15) < 1e-6);
   assert.equal(lib.parseAgyUsage(null, now), null);
 });
+
+test('agy traffic routes through the proxy on /a to the Cloud Code host', () => {
+  assert.deepEqual(lib.agyProxyEnv(4321), { CLOUD_CODE_URL: 'http://127.0.0.1:4321/a' });
+  assert.deepEqual(lib.agyProxyEnv(null), {});
+  assert.deepEqual(lib.splitProviderPath('/a/v1internal:streamGenerateContent?alt=sse'),
+    { provider: lib.PROVIDER_AGY, path: '/v1internal:streamGenerateContent?alt=sse' });
+  const headers = lib.providerUpstreamHeaders({ authorization: 'Bearer own', host: '127.0.0.1', 'content-length': '5' },
+    lib.PROVIDER_AGY, { accessToken: 'active' }, 7, HOP_BY_HOP_HEADERS);
+  assert.equal(headers.host, lib.AGY_UPSTREAM_HOST);
+  assert.equal(headers.authorization, 'Bearer active');
+  assert.equal(headers['content-length'], '7');
+  assert.equal(headers['chatgpt-account-id'], undefined);
+});
+
+test('agyLoginFromToken reads the stored login and its expiry', () => {
+  const now = Date.parse('2026-12-11T15:00:00Z');
+  const stored = (expiry) => ({ token: { access_token: 'ya29.x', expiry }, auth_method: 'consumer' });
+  assert.deepEqual(lib.agyLoginFromToken(stored('2026-12-11T18:02:26.9+03:00'), now),
+    { accessToken: 'ya29.x', expiresAt: Date.parse('2026-12-11T15:02:26.9Z'), expired: false });
+  assert.equal(lib.agyLoginFromToken(stored('2026-12-11T18:02:26+03:00'), now, 5 * 60 * 1000).expired, true);
+  assert.equal(lib.agyLoginFromToken(stored('2026-12-11T14:00:00Z'), now).expired, true);
+  assert.equal(lib.agyLoginFromToken(stored('garbage'), now).expired, false);
+  assert.equal(lib.agyLoginFromToken(null, now), null);
+  assert.equal(lib.agyLoginFromToken({ token: {} }, now), null);
+});

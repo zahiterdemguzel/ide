@@ -129,9 +129,10 @@ async function handleMeteredRequest(req, res, body, accountId, path, track) {
 
 // The credentials of the entry active in this instance for a provider route, or
 // null to leave the session's own in place.
-async function providerCredentials(provider) {
+async function providerCredentials(provider, options = {}) {
   if (provider === providerLib.PROVIDER_EVREN) return providers.activeEvrenCredentials();
   if (provider === providerLib.PROVIDER_DEEPSEEK) return providers.activeDeepseekCredentials();
+  if (provider === providerLib.PROVIDER_AGY) return providers.activeAgyCredentials(options);
   return providers.activeCodexCredentials();
 }
 
@@ -144,16 +145,27 @@ function providerRequestOptions(req, provider, path, credentials, bodyLength) {
   };
 }
 
-// A request on the Evren (/e) or Codex (/c) route: forwarded byte for byte to that
-// provider with the active entry's credentials in place of the session's own.
-async function handleProviderRequest(req, res, body, provider, path, track) {
-  const credentials = await providerCredentials(provider);
-  const upstreamRes = await new Promise((resolve, reject) => {
+function sendProviderUpstream(req, body, provider, path, credentials, track) {
+  return new Promise((resolve, reject) => {
     const upstream = https.request(providerRequestOptions(req, provider, path, credentials, body.length), resolve);
     upstream.on('error', reject);
     track(upstream);
     upstream.end(body);
   });
+}
+
+// A request on a provider route (/e Evren, /c Codex, /d DeepSeek, /a Antigravity):
+// forwarded byte for byte with the active entry's credentials in place of the
+// session's own. An Antigravity token turned down (re-signed-in elsewhere) is
+// re-read once.
+async function handleProviderRequest(req, res, body, provider, path, track) {
+  let credentials = await providerCredentials(provider);
+  let upstreamRes = await sendProviderUpstream(req, body, provider, path, credentials, track);
+  if (provider === providerLib.PROVIDER_AGY && credentials && upstreamRes.statusCode === 401) {
+    upstreamRes.resume();
+    credentials = await providerCredentials(provider, { refused: true });
+    upstreamRes = await sendProviderUpstream(req, body, provider, path, credentials, track);
+  }
   if (res.destroyed) { upstreamRes.resume(); return; }
   res.writeHead(upstreamRes.statusCode, upstreamRes.headers);
   upstreamRes.pipe(res);

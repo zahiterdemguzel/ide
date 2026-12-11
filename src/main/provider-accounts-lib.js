@@ -30,6 +30,9 @@ const EVREN_KEY_PREFIX = 'evren_llm_';
 const EVREN_MODEL_PREFIX = 'evren:';
 // Codex with a ChatGPT login sends all its traffic to chatgpt.com/backend-api/.
 const CODEX_UPSTREAM_HOST = 'chatgpt.com';
+// Antigravity's model and account calls (consumer login) go to this Cloud Code host;
+// agy's CLOUD_CODE_URL env points them at the proxy instead.
+const AGY_UPSTREAM_HOST = 'daily-cloudcode-pa.googleapis.com';
 
 // DeepSeek's own API also speaks the Anthropic Messages protocol (under /anthropic),
 // so Claude Code runs against it unchanged, billed to the user's DeepSeek balance.
@@ -79,8 +82,8 @@ const evrenModelName = (id) => (isEvrenId(id) ? id.slice(EVREN_MODEL_PREFIX.leng
 
 // The route prefixes the account proxy serves provider traffic under.
 const ROUTE_CHATGPT = 'chatgpt';
-const ROUTE_PREFIX = { [PROVIDER_EVREN]: '/e', [PROVIDER_CODEX]: '/c', [PROVIDER_DEEPSEEK]: '/d', [ROUTE_CHATGPT]: '/g' };
-const UPSTREAM_HOST = { [PROVIDER_EVREN]: EVREN_UPSTREAM_HOST, [PROVIDER_CODEX]: CODEX_UPSTREAM_HOST, [PROVIDER_DEEPSEEK]: DEEPSEEK_UPSTREAM_HOST };
+const ROUTE_PREFIX = { [PROVIDER_EVREN]: '/e', [PROVIDER_CODEX]: '/c', [PROVIDER_DEEPSEEK]: '/d', [ROUTE_CHATGPT]: '/g', [PROVIDER_AGY]: '/a' };
+const UPSTREAM_HOST = { [PROVIDER_EVREN]: EVREN_UPSTREAM_HOST, [PROVIDER_CODEX]: CODEX_UPSTREAM_HOST, [PROVIDER_DEEPSEEK]: DEEPSEEK_UPSTREAM_HOST, [PROVIDER_AGY]: AGY_UPSTREAM_HOST };
 // DeepSeek serves its Anthropic-compatible API below a sub-path, unlike the other providers.
 const UPSTREAM_PATH_PREFIX = { [PROVIDER_DEEPSEEK]: DEEPSEEK_ANTHROPIC_PATH };
 
@@ -381,6 +384,26 @@ function agyAuthArgs(platform = process.platform) {
     : ['-ilc', 'agy login'];
 }
 
+// The env that sends an agy session's Cloud Code traffic through the account proxy,
+// which swaps in the active account's token per request (no restart on a switch).
+function agyProxyEnv(port) {
+  return port ? { CLOUD_CODE_URL: `http://127.0.0.1:${port}${ROUTE_PREFIX[PROVIDER_AGY]}` } : {};
+}
+
+// agy's stored login (the antigravity-oauth-token file, or the same JSON in the OS
+// credential store) → { accessToken, expiresAt, expired }; null when there is none.
+// `marginMs` counts a token about to run out as expired so it is renewed first.
+function agyLoginFromToken(stored, now = Date.now(), marginMs = 0) {
+  const token = stored && stored.token;
+  if (!token || typeof token.access_token !== 'string' || !token.access_token) return null;
+  const expiresAt = Date.parse(token.expiry);
+  return {
+    accessToken: token.access_token,
+    expiresAt: Number.isFinite(expiresAt) ? expiresAt : null,
+    expired: Number.isFinite(expiresAt) && expiresAt - marginMs <= now,
+  };
+}
+
 function parseAgyLoginStatus(stdout, exitCode) {
   if (exitCode !== 0) return null;
   const match = /Signed in as\s+([^\s(]+)/i.exec(String(stdout || ''));
@@ -420,5 +443,5 @@ module.exports = {
   isEvrenId, evrenModelName, normalizeProviderStore, resolveActiveEntry,
   cleanEvrenKey, maskEvrenKey, evrenSpawnEnv, codexProxyOverride, splitProviderPath,
   codexLoginFromAuth, parseCodexUsage, credentialHeaders, providerUpstreamHeaders, UPSTREAM_HOST,
-  agyAccountEnv, agyAuthArgs, parseAgyLoginStatus, parseAgyUsage,
+  agyAccountEnv, agyAuthArgs, agyProxyEnv, agyLoginFromToken, AGY_UPSTREAM_HOST, parseAgyLoginStatus, parseAgyUsage,
 };
