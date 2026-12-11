@@ -1,6 +1,6 @@
 # "Seen by AI" panel
 
-Lets the user see every image the model was shown in a session: a 140px column to the right of the session terminal, in the order the model saw them (oldest at the top, newest at the bottom, auto-scrolled into view), each a thumbnail + `label · time`. Clicking one opens a full-window lightbox (click or Esc closes it). The phone shows the same history (see below).
+Lets the user see every image the model was shown in a session: a 140px column to the right of the session terminal, in the order the model saw them (oldest at the top, newest at the bottom, auto-scrolled into view), each a thumbnail + `label · time`. Clicking one opens a full-window lightbox (click or Esc closes it; mouse wheel/trackpad scroll steps through the session's images — down = next, newest last — throttled to one image per swipe). The phone shows the same history (see below).
 
 ## Where the images come from
 

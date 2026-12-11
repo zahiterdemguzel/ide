@@ -60,24 +60,59 @@ function setPanelOpen(open) {
 }
 
 // Full-size view of one image over the whole window; any click or Escape closes it.
+// Scrolling the wheel/trackpad down steps to the next (newer) image, up to the previous.
 let lightbox = null;
+let lightboxImage = null;
+let lightboxCaption = null;
+let lightboxIndex = 0;
+
+// A trackpad fires dozens of wheel events per swipe (plus inertia), so accumulate
+// delta and ignore further input briefly after each step: one swipe = one image.
+const WHEEL_STEP_THRESHOLD = 40;
+const WHEEL_COOLDOWN_MS = 220;
+let wheelDelta = 0;
+let wheelLockedUntil = 0;
+
+function showLightboxAt(index) {
+  const images = imagesBySession.get(shownSessionId) || [];
+  if (!images.length) { closeLightbox(); return; }
+  lightboxIndex = Math.max(0, Math.min(images.length - 1, index));
+  const image = images[lightboxIndex];
+  lightboxImage.src = image.src;
+  lightboxImage.alt = image.label;
+  lightboxCaption.textContent = `${image.tool} — ${image.label} · ${timeOf(image.at)} (${lightboxIndex + 1}/${images.length})`;
+}
+
 function openLightbox(image) {
   closeLightbox();
   lightbox = document.createElement('div');
   lightbox.className = 'seen-lightbox';
-  const img = document.createElement('img');
-  img.src = image.src;
-  img.alt = image.label;
-  const caption = document.createElement('div');
-  caption.className = 'seen-lightbox-caption';
-  caption.textContent = `${image.tool} — ${image.label} · ${timeOf(image.at)}`;
-  lightbox.append(img, caption);
+  lightboxImage = document.createElement('img');
+  lightboxCaption = document.createElement('div');
+  lightboxCaption.className = 'seen-lightbox-caption';
+  lightbox.append(lightboxImage, lightboxCaption);
   lightbox.addEventListener('click', closeLightbox);
+  lightbox.addEventListener('wheel', onLightboxWheel, { passive: false });
   document.body.appendChild(lightbox);
+  const images = imagesBySession.get(shownSessionId) || [];
+  showLightboxAt(Math.max(0, images.indexOf(image)));
 }
 function closeLightbox() {
   if (lightbox) { lightbox.remove(); lightbox = null; }
+  wheelDelta = 0;
 }
+
+function onLightboxWheel(e) {
+  e.preventDefault();
+  const now = performance.now();
+  if (now < wheelLockedUntil) return;
+  wheelDelta += e.deltaY;
+  if (Math.abs(wheelDelta) < WHEEL_STEP_THRESHOLD) return;
+  showLightboxAt(lightboxIndex + Math.sign(wheelDelta));
+  wheelDelta = 0;
+  wheelLockedUntil = now + WHEEL_COOLDOWN_MS;
+}
+
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && lightbox) closeLightbox(); });
 
 toggleBtn.addEventListener('click', () => setPanelOpen(!panelOpen));
