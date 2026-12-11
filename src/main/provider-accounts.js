@@ -197,6 +197,13 @@ function fetchCodexUsage(login) {
   });
 }
 
+// Usage of the active Codex account (5h / 7d windows), renewing an expired
+// token first if a refresh token is present. null when signed out or offline.
+async function activeCodexUsage() {
+  const login = await activeCodexCredentials();
+  return login ? fetchCodexUsage(login) : null;
+}
+
 // The credentials the proxy sends for the active Codex account; null leaves the
 // session's own in place (no usable login: better its own than a refusal).
 async function activeCodexCredentials() {
@@ -282,6 +289,12 @@ async function fetchAgyUsage(entry) {
   if (code !== 0) return null;
   try { return lib.parseAgyUsage(JSON.parse(stdout)); }
   catch { return null; }
+}
+
+// Usage of the active Antigravity account (5h / 7d windows), or null.
+async function activeAgyUsage() {
+  const entry = activeEntry(lib.PROVIDER_AGY);
+  return entry ? fetchAgyUsage(entry) : null;
 }
 
 function addAgyAccount(name) {
@@ -409,6 +422,7 @@ ipcMain.handle('providers-login-command', (_e, arg) => {
 
 module.exports = {
   activeEvrenCredentials, activeCodexCredentials, activeDeepseekCredentials, agySpawnAccountEnv,
+  activeCodexUsage, activeAgyUsage,
   hasEvrenKey: () => !!activeEvrenCredentials(),
   hasDeepseekKey: () => !!activeDeepseekCredentials(),
 };

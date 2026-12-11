@@ -4,8 +4,8 @@ const { MAX_PERSIST_BYTES, persistedState, serializeSession, deserializeSession,
 const { DEFAULT_EFFORT } = require('../src/main/agent-effort');
 
 // A live in-memory session entry the way sessions.js holds it.
-function liveSession({ repo = '', firstPrompt = '', name = '', archived = false, state = 'completed', model = '', subagentModel = '', effort = '', agentSessionId = '', transcript = '', startedAt = 0, lastActiveAt = 0, tool = null, edits = [], fileOps = [] } = {}) {
-  return { pty: {}, preStatus: { junk: 1 }, suspended: archived, archived, repo, firstPrompt, name, state, model, subagentModel, effort, agentSessionId, transcript, startedAt, lastActiveAt, tool, edits: new Map(edits), fileOps: new Map(fileOps) };
+function liveSession({ repo = '', firstPrompt = '', name = '', archived = false, state = 'completed', model = '', subagentModel = '', effort = '', agentSessionId = '', transcript = '', startedAt = 0, lastActiveAt = 0, tool = null, edits = [], fileOps = [], prompted = false } = {}) {
+  return { pty: {}, preStatus: { junk: 1 }, suspended: archived, archived, repo, firstPrompt, name, state, model, subagentModel, effort, agentSessionId, transcript, startedAt, lastActiveAt, tool, edits: new Map(edits), fileOps: new Map(fileOps), prompted };
 }
 
 test('serializeSession: drops runtime-only fields and flattens the Maps', () => {
@@ -23,6 +23,7 @@ test('serializeSession: drops runtime-only fields and flattens the Maps', () => 
     firstPrompt: 'fix the bug',
     name: 'Bug fix',
     archived: true,
+    prompted: false,
     state: 'completed',
     model: 'opus',
     subagentModel: 'haiku',
@@ -167,6 +168,12 @@ test('isSessionPersistable: a session with a conversation or tracked work is sav
   // Also accepts a raw snapshot whose edits/fileOps are still arrays.
   assert.equal(isSessionPersistable({ firstPrompt: 'p' }), true);
   assert.equal(isSessionPersistable({ edits: [['/r/a', []]], fileOps: [] }), true);
+});
+
+test('prompted: a submitted prompt keeps a hookless session and survives a round-trip', () => {
+  const s = liveSession({ prompted: true });
+  assert.equal(isSessionPersistable(s), true);
+  assert.equal(deserializeSession(serializeSession('a', s)).prompted, true);
 });
 
 test('sessionBytes: grows with the tracked content', () => {

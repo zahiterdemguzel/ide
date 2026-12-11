@@ -17,7 +17,7 @@ const { ensureAccountProxy } = require('./account-proxy');
 const { canRouteThroughProxy, canMeterThroughProxy, proxyRouteEnv } = require('./account-proxy-lib');
 const { isOllamaId, ollamaName } = require('./ollama-models-lib');
 const { evrenSpawnEnv, deepseekSpawnEnv, chatgptSpawnEnv, chatgptModelArgs, chatgptFamilyName, isGptViaClaudeCode, gptModelIdForRoute } = require('./provider-accounts-lib');
-const { agySpawnAccountEnv } = require('./provider-accounts');
+const { agySpawnAccountEnv, activeCodexUsage, activeAgyUsage } = require('./provider-accounts');
 const { readStore } = require('./settings-store');
 const { modelFamily, canSwitchModel, codexSpawnArgs, resolveContextTokens } = require('./agent-providers');
 const { agySpawnArgs, agySpawnEnv, agyModelWithEffort, agySlashCommand } = require('./agy-lib');
@@ -1686,13 +1686,18 @@ bridge.handle('check-codex', async () => {
   return { ...avail, loggedIn, guide: codexInstallGuide() };
 });
 
-// Remaining Claude subscription usage (5h + weekly rolling windows) for the
-// toolbar meter, read live from the Messages API's unified rate-limit headers.
-// Polled ~once a minute by the renderer; null when unavailable (no OAuth token,
-// an API-key user, or a transport error) so the meter stays hidden.
-bridge.handle('get-usage', async () => {
-  // An API-key account reads its spending limit instead (null without one).
-  try { return await accounts.accountUsage(accounts.activeAccount()); } catch { return null; }
+// Remaining subscription usage (5h + weekly rolling windows) for the toolbar
+// meter, routed to whichever provider the active session uses ('claude', 'codex',
+// or 'agy'). Polled ~once every 30s by the renderer; null when unavailable so the
+// meter stays hidden.
+bridge.handle('get-usage', async (_e, provider = 'claude') => {
+  try {
+    if (provider === 'codex') return await activeCodexUsage();
+    if (provider === 'agy') return await activeAgyUsage();
+    if (provider !== 'claude') return null;
+    // An API-key account reads its spending limit instead (null without one).
+    return await accounts.accountUsage(accounts.activeAccount());
+  } catch { return null; }
 });
 
 // Settings â†’ General â†’ per-session token meter on/off. The renderer pushes the
@@ -2064,6 +2069,13 @@ bridge.on('pty-input', guardOn('writing to a session', (_e, { id, data }) => {
   if (!s || !s.pty) return;
   hookServer.checkInterruptInput(id, data);
   s.pty.write(data);
+  // agy has no UserPromptSubmit hook, so a session whose hooks haven't reported yet
+  // (or never do) would look like an empty husk and vanish on restart. Submitting a
+  // prompt is itself proof there's a conversation worth keeping.
+  if (!s.prompted && modelFamily(s.model) === 'agy' && /[\r\n]/.test(data)) {
+    s.prompted = true;
+    persistSession(id);
+  }
   // Track a `/model <id>` or `/effort <level>` typed straight into the chat (the menus
   // write via set-session-model / set-session-effort, which bypass this handler, so
   // there's no echo to double-count). Codex sessions are skipped: their `/model`

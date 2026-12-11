@@ -848,7 +848,10 @@ export function initAccounts() {
     await refreshAccounts();
     window.dispatchEvent(new CustomEvent('account-changed'));
   });
-  window.api.onProviderAccountChanged(({ provider } = {}) => { if (provider) refreshProvider(provider); });
+  window.api.onProviderAccountChanged(({ provider } = {}) => {
+    if (provider) refreshProvider(provider);
+    window.dispatchEvent(new CustomEvent('provider-account-changed', { detail: { provider } }));
+  });
   window.api.onTermData(({ id, data }) => { if (id === login.termId && login.term) login.term.write(data); });
   window.api.onTermExit(({ id }) => {
     if (id !== login.termId) return;

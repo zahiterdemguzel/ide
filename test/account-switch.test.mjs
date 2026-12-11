@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   SWITCH_THRESHOLD, fiveHourUtilization, switchPromptKey, rankSwitchTargets, usageLevel, accountInitials,
   reloginPromptKey, AUTO_SWITCH_THRESHOLD, autoSwitchKey, pickAutoSwitchTarget, rowUsageWindows,
-  formatUsd, budgetLeftUsd, parseUsdInput,
+  formatUsd, budgetLeftUsd, parseUsdInput, usageProviderForModel,
 } from '../src/renderer/shared/account-switch.js';
 
 test('rowUsageWindows: 5-hour then weekly, with reset countdowns, skipping unknowns', () => {
@@ -167,4 +167,17 @@ test('formatUsd / budgetLeftUsd / parseUsdInput', () => {
   assert.equal(parseUsdInput(''), 0);
   assert.equal(parseUsdInput('fifty'), null);
   assert.equal(parseUsdInput('-5'), null);
+});
+
+test('usageProviderForModel: maps session model prefixes to their account meter', () => {
+  assert.equal(usageProviderForModel(''), 'claude');
+  assert.equal(usageProviderForModel('default'), 'claude');
+  assert.equal(usageProviderForModel('claude-opus-4-6'), 'claude');
+  assert.equal(usageProviderForModel(null), 'claude');
+  assert.equal(usageProviderForModel('codex:gpt-6.2-sol'), 'codex');
+  assert.equal(usageProviderForModel('chatgpt:sol'), 'codex');
+  assert.equal(usageProviderForModel('agy:gemini-3-pro'), 'agy');
+  assert.equal(usageProviderForModel('ollama:llama3'), 'none');
+  assert.equal(usageProviderForModel('evren:model'), 'none');
+  assert.equal(usageProviderForModel('deepseek:deepseek-chat'), 'none');
 });

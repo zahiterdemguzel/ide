@@ -41,6 +41,7 @@ function serializeSession(id, s) {
     firstPrompt: s.firstPrompt || '',
     name: s.name || '',
     archived: !!s.archived,
+    prompted: !!s.prompted,            // a prompt was submitted (the only signal for hookless-start agy sessions)
     state: persistedState(s.state),
     model: s.model || '',              // per-session agent model choice (ANTHROPIC_MODEL)
     subagentModel: s.subagentModel || '', // and the subagent model (CLAUDE_CODE_SUBAGENT_MODEL)
@@ -99,6 +100,7 @@ function deserializeSession(obj) {
     firstPrompt: obj.firstPrompt || '',
     name: obj.name || '',
     archived: !!obj.archived,
+    prompted: !!obj.prompted,
     // A session saved on a since-retired Codex model resumes on its replacement.
     model: currentModelId(obj.model || ''),
     subagentModel: obj.subagentModel || '',
@@ -153,6 +155,7 @@ function isSessionPersistable(s) {
     || s.worktree
     || sizeOf(s.edits)
     || sizeOf(s.fileOps)
+    || s.prompted
     || ((s.agentSessionId || s.transcript) && s.state && s.state !== 'idle')
   ));
 }

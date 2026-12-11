@@ -1,6 +1,6 @@
 import { t } from '../i18n/index.js';
 import { isPanelEnabled, onPanelsChanged } from './panels.js';
-import { usageLevel, formatUsd, budgetLeftUsd } from './shared/account-switch.js';
+import { usageLevel, formatUsd, budgetLeftUsd, usageProviderForModel } from './shared/account-switch.js';
 
 // "$37.70 left"
 export function budgetLeftText(window) {
@@ -40,6 +40,8 @@ const WINDOWS = [
 
 const fills = {}; // key -> { win, label, bar, fill, reset }
 let lastView = null; // remembered so a settings toggle can re-render without re-fetching
+let currentProvider = 'claude'; // provider of the active open session ('claude', 'codex', 'agy', or 'none')
+let refreshSeq = 0; // monotonic counter so a slow in-flight fetch from a previous session cannot overwrite a newer one
 
 function build() {
   meter.replaceChildren();
@@ -90,15 +92,22 @@ function render(view) {
 }
 
 async function refresh() {
-  // get-usage returns null whenever there's no usable OAuth token — a machine
-  // without Claude Code installed (or not yet signed in) — so the meter stays
-  // hidden there. Any unexpected error is swallowed and treated the same way.
+  // get-usage returns null whenever there's no usable credentials — or for a
+  // local/API-key session without a subscription meter — so the meter stays hidden.
+  // Any unexpected error is swallowed and treated the same way.
+  const seq = ++refreshSeq;
+  const provider = currentProvider;
   let view = null;
-  try { view = await window.api?.getUsage?.(); } catch {}
+  if (provider !== 'none') {
+    try { view = await window.api?.getUsage?.(provider); } catch {}
+  }
+  if (seq !== refreshSeq) return;
   lastView = view;
   render(view);
-  // The account switcher watches each reading to offer a switch near the limit.
-  window.dispatchEvent(new CustomEvent('usage-updated', { detail: view }));
+  // The Claude account switcher watches each reading to offer a switch near the limit.
+  if (provider === 'claude') {
+    window.dispatchEvent(new CustomEvent('usage-updated', { detail: view }));
+  }
 }
 
 // Re-read now, e.g. after the active account's spending limit changed.
@@ -119,5 +128,18 @@ export function initUsageMeter({ pollInBackground = () => false } = {}) {
   // no re-fetch, just re-render the data we already have.
   onPanelsChanged(() => render(lastView));
   // A different account has different limits — read them right away.
-  window.addEventListener('account-changed', refresh);
+  window.addEventListener('account-changed', () => {
+    if (currentProvider === 'claude') refresh();
+  });
+  window.addEventListener('provider-account-changed', (e) => {
+    if (e.detail?.provider === currentProvider) refresh();
+  });
+  // Switch the meter when the active session (or its model) changes provider.
+  window.addEventListener('active-session-changed', (e) => {
+    const model = e.detail?.model;
+    const next = model === null || model === undefined ? 'claude' : usageProviderForModel(model);
+    if (next === currentProvider) return;
+    currentProvider = next;
+    refresh();
+  });
 }

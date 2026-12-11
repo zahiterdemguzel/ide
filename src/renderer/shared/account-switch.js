@@ -119,6 +119,18 @@ export function usageLevel(utilization) {
   return utilization >= 0.8 ? 'crit' : utilization >= 0.5 ? 'warn' : 'ok';
 }
 
+// Which account provider's usage meter applies to a session running `modelId`.
+// Codex CLI and ChatGPT-via-Claude-Code both bill to the active Codex account;
+// Antigravity bills to the active Antigravity account; local/API-key models have
+// no subscription meter ('none').
+export function usageProviderForModel(modelId) {
+  const id = typeof modelId === 'string' ? modelId : '';
+  if (id.startsWith('codex:') || id.startsWith('chatgpt:')) return 'codex';
+  if (id.startsWith('agy:')) return 'agy';
+  if (id.startsWith('ollama:') || id.startsWith('evren:') || id.startsWith('deepseek:')) return 'none';
+  return 'claude';
+}
+
 // One or two letters for an account's avatar ("Work Mail" → "WM").
 export function accountInitials(name) {
   const words = String(name || '').trim().split(/\s+/).filter(Boolean);

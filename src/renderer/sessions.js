@@ -515,6 +515,9 @@ function updateSessionBar() {
   const s = sessions.get(activeId);
   showSeenImagesFor(s ? activeId : null);
   showQuickPromptsFor(s);
+  window.dispatchEvent(new CustomEvent('active-session-changed', {
+    detail: { model: s ? (s.model || '') : null },
+  }));
   if (!s) { sessionBar.style.display = 'none'; return; }
   sessionBar.style.display = 'flex';
   if (sessionRevertBtn.classList.contains('armed') || sessionMergeBtn.classList.contains('armed')) hideArmHint();
