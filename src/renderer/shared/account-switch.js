@@ -131,6 +131,17 @@ export function usageProviderForModel(modelId) {
   return 'claude';
 }
 
+// Which account-menu provider owns a session running `modelId`. Local Ollama
+// models have no account, so the switcher stays on the active Claude account.
+export function accountProviderForModel(modelId) {
+  const id = typeof modelId === 'string' ? modelId : '';
+  if (id.startsWith('codex:') || id.startsWith('chatgpt:')) return 'codex';
+  if (id.startsWith('agy:')) return 'agy';
+  if (id.startsWith('evren:')) return 'evren';
+  if (id.startsWith('deepseek:')) return 'deepseek';
+  return 'claude';
+}
+
 // One or two letters for an account's avatar ("Work Mail" → "WM").
 export function accountInitials(name) {
   const words = String(name || '').trim().split(/\s+/).filter(Boolean);

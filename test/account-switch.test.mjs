@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   SWITCH_THRESHOLD, fiveHourUtilization, switchPromptKey, rankSwitchTargets, usageLevel, accountInitials,
   reloginPromptKey, AUTO_SWITCH_THRESHOLD, autoSwitchKey, pickAutoSwitchTarget, rowUsageWindows,
-  formatUsd, budgetLeftUsd, parseUsdInput, usageProviderForModel,
+  formatUsd, budgetLeftUsd, parseUsdInput, usageProviderForModel, accountProviderForModel,
 } from '../src/renderer/shared/account-switch.js';
 
 test('rowUsageWindows: 5-hour then weekly, with reset countdowns, skipping unknowns', () => {
@@ -180,4 +180,17 @@ test('usageProviderForModel: maps session model prefixes to their account meter'
   assert.equal(usageProviderForModel('ollama:llama3'), 'none');
   assert.equal(usageProviderForModel('evren:model'), 'none');
   assert.equal(usageProviderForModel('deepseek:deepseek-chat'), 'none');
+});
+
+test('accountProviderForModel: maps session model prefixes to their account tab', () => {
+  assert.equal(accountProviderForModel(''), 'claude');
+  assert.equal(accountProviderForModel('default'), 'claude');
+  assert.equal(accountProviderForModel('claude-opus-4-6'), 'claude');
+  assert.equal(accountProviderForModel('ollama:llama3'), 'claude');
+  assert.equal(accountProviderForModel(null), 'claude');
+  assert.equal(accountProviderForModel('codex:gpt-6.2-sol'), 'codex');
+  assert.equal(accountProviderForModel('chatgpt:sol'), 'codex');
+  assert.equal(accountProviderForModel('agy:gemini-3-pro'), 'agy');
+  assert.equal(accountProviderForModel('evren:model'), 'evren');
+  assert.equal(accountProviderForModel('deepseek:deepseek-chat'), 'deepseek');
 });

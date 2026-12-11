@@ -9,7 +9,7 @@ import { registerTerminalLinks } from './terminal-links.js';
 import {
   fiveHourUtilization, switchPromptKey, rankSwitchTargets, usageLevel, accountInitials, reloginPromptKey,
   autoSwitchKey, pickAutoSwitchTarget, rowUsageWindows,
-  formatUsd, parseUsdInput,
+  formatUsd, parseUsdInput, accountProviderForModel,
 } from './shared/account-switch.js';
 import { budgetLeftText, budgetTooltip, refreshUsageMeter } from './usage-meter.js';
 
@@ -29,6 +29,7 @@ const nameLabel = document.getElementById('account-name');
 const menu = document.getElementById('account-menu');
 
 let state = { activeId: 'default', accounts: [] };
+let sessionProvider = 'claude'; // account provider of the currently open session
 let firstLoad = Promise.resolve(); // settles once the account list has been read
 let usageById = {};
 const LOGIN_POLL_MS = 5 * 60 * 1000;
@@ -130,19 +131,32 @@ function apiKeyDetail(account) {
   return `${t('accounts.apiKeyLabel')} · ${account.email}${spent}`;
 }
 
+function activeProviderEntry(provider) {
+  const view = providerState[provider];
+  if (!view || !Array.isArray(view.entries)) return null;
+  return view.entries.find((e) => e.id === view.activeId) || view.entries[0] || null;
+}
+
 function renderButton() {
-  const account = activeAccount();
+  const isClaude = sessionProvider === 'claude';
+  const account = isClaude ? activeAccount() : activeProviderEntry(sessionProvider);
+  if (!isClaude && !providerState[sessionProvider]) {
+    refreshProvider(sessionProvider);
+    return;
+  }
   switcher.hidden = !account;
   if (!account) return;
-  avatar.textContent = accountInitials(displayName(account));
-  nameLabel.textContent = displayName(account);
+  const name = displayName(account);
+  avatar.textContent = accountInitials(name);
+  nameLabel.textContent = name;
   // The built-in account's name is a UI string; tag it so a language switch re-translates it.
-  if (displayName(account) !== account.name) nameLabel.dataset.i18n = 'accounts.default';
+  if (name !== account.name) nameLabel.dataset.i18n = 'accounts.default';
   else delete nameLabel.dataset.i18n;
   const expired = account.login === 'expired';
   switcher.classList.toggle('is-expired', expired);
-  button.title = expired ? t('accounts.loginExpiredTitle').replace('{name}', displayName(account))
-    : account.email ? t('accounts.buttonTitleEmail').replace('{email}', account.email)
+  const email = isClaude ? account.email : (!isKeyTab(sessionProvider) ? account.detail : '');
+  button.title = expired ? t('accounts.loginExpiredTitle').replace('{name}', name)
+    : email ? t('accounts.buttonTitleEmail').replace('{email}', email)
       : t('accounts.buttonTitle');
 }
 
@@ -214,6 +228,7 @@ async function selectTab(id) {
 
 async function refreshProvider(provider) {
   try { providerState[provider] = await window.api.listProviderAccounts(provider); } catch { return; }
+  if (provider === sessionProvider) renderButton();
   if (!menu.hidden && activeTab === provider) renderMenu();
 }
 
@@ -400,6 +415,7 @@ async function renameProviderEntry(provider, entry) {
   const name = await promptText({ title: t('accounts.renameTitle'), label: t('accounts.nameLabel'), value: entry.name, ok: t('accounts.renameOk') });
   if (!name) return;
   providerState[provider] = await window.api.renameProviderAccount(provider, entry.id, name);
+  if (provider === sessionProvider) renderButton();
 }
 
 async function removeProviderEntry(provider, entry) {
@@ -407,7 +423,10 @@ async function removeProviderEntry(provider, entry) {
   const ok = await confirmDialog({
     title: t('accounts.removeTitle').replace('{name}', entry.name), message: t('accounts.removeBody'), ok: t('accounts.remove'), danger: true,
   });
-  if (ok) providerState[provider] = await window.api.removeProviderAccount(provider, entry.id);
+  if (ok) {
+    providerState[provider] = await window.api.removeProviderAccount(provider, entry.id);
+    if (provider === sessionProvider) renderButton();
+  }
 }
 
 // The per-account "may the 98% auto-switch pick this one" toggle (manual switching
@@ -851,6 +870,14 @@ export function initAccounts() {
   window.api.onProviderAccountChanged(({ provider } = {}) => {
     if (provider) refreshProvider(provider);
     window.dispatchEvent(new CustomEvent('provider-account-changed', { detail: { provider } }));
+  });
+  window.addEventListener('active-session-changed', (e) => {
+    const model = e.detail?.model;
+    const next = model === null || model === undefined ? 'claude' : accountProviderForModel(model);
+    if (next === sessionProvider) return;
+    sessionProvider = next;
+    activeTab = next;
+    renderButton();
   });
   window.api.onTermData(({ id, data }) => { if (id === login.termId && login.term) login.term.write(data); });
   window.api.onTermExit(({ id }) => {
