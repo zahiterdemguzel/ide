@@ -120,13 +120,27 @@ async function copyEntry(srcAbs, dstAbs, token, tick, limit = createLimiter(FS_C
     await limit(() => fs.promises.mkdir(longPath(dstAbs), { recursive: true }));
     let ents = [];
     try { ents = await limit(() => fs.promises.readdir(longPath(srcAbs))); } catch { return; }
-    await Promise.all(ents.map((name) => copyEntry(path.join(srcAbs, name), path.join(dstAbs, name), token, tick, limit)));
+    await copyChildren(srcAbs, dstAbs, ents, token || { canceled: false }, tick, limit);
     return;
   }
   await limit(() => fs.promises.mkdir(longPath(path.dirname(dstAbs)), { recursive: true }));
   if (token && token.canceled) throw new Error(CANCELED);
   await limit(() => fs.promises.copyFile(longPath(srcAbs), longPath(dstAbs)));
   tick(1, st.size);
+}
+
+// Copy a directory's children in parallel, but settle ALL of them before reporting
+// a failure: Promise.all would hand control to rollback while siblings are still
+// writing into the tree it deletes. The first failure flips the token so the
+// remaining siblings stop at their next check instead of finishing the copy.
+async function copyChildren(srcAbs, dstAbs, names, token, tick, limit) {
+  const results = await Promise.allSettled(names.map((name) =>
+    copyEntry(path.join(srcAbs, name), path.join(dstAbs, name), token, tick, limit)
+      .catch((err) => { token.canceled = true; throw err; })));
+  const failures = results.filter((r) => r.status === 'rejected').map((r) => r.reason);
+  if (!failures.length) return;
+  // Report the real cause, not the cancel it triggered in its siblings.
+  throw failures.find((err) => !(err && err.message === CANCELED)) || failures[0];
 }
 
 // Pre-scan for the create dialog: the heavy copy roots, with sizes, so the user

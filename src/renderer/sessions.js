@@ -44,7 +44,8 @@ export const getActiveId = () => activeId;
 // that the session bar, model badge and keyboard act on.
 let splitIds = null;
 const isSplittableId = (id) => canSplitSession(sessions.get(id));
-const isOnScreen = (id) => (id === activeId || (!!splitIds && splitIds.includes(id))) && !isOverlayOpen();
+const isPaneSession = (id) => id === activeId || (!!splitIds && splitIds.includes(id));
+const isOnScreen = (id) => isPaneSession(id) && !isOverlayOpen();
 
 // Anything else taking over the center (a file, the browser, the diagram) ends
 // the double session; closing it comes back to the focused session alone.
@@ -2135,7 +2136,10 @@ function scheduleIdleFlush() {
 window.api.onPtyData(({ id, data }) => {
   const s = sessions.get(id);
   if (s && s.term) {
-    if (isOnScreen(id)) s.term.write(data);
+    // isPaneSession, not isOnScreen: this runs per output chunk, and the overlay
+    // check forces a style recalc. A pane session covered by an overlay is still
+    // written live so its scrollback can't overflow the hidden buffer and reset.
+    if (isPaneSession(id)) s.term.write(data);
     else queueHiddenOutput(s, data);
   }
   // First output means Claude's TUI is painting — give it a beat to ready its

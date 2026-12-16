@@ -2,7 +2,7 @@ const { test } = require('node:test');
 const assert = require('node:assert');
 const {
   clampCaptureSize, clampFps, clampQuality, keyCandidates, normalizeMods,
-  toControlOps, normalizeCursor, clampRegion, regionSourceSize, cropRect, injectionSpace,
+  toControlOps, normalizeCursor, clampRegion, regionSourceSize, cropRect, injectionSpace, enqueueControlOp,
   MIN_CAP, MAX_CAP, DEFAULT_FPS, DEFAULT_QUALITY, MAX_TEXT,
 } = require('../src/main/remote-control-lib');
 
@@ -149,4 +149,39 @@ test('injectionSpace uses logical points on macOS and physical px elsewhere', ()
     { origin: { x: 1728, y: 0 }, size: { w: 1728, h: 1117 } });
   assert.deepEqual(injectionSpace(retina, 'win32'),
     { origin: { x: 3456, y: 0 }, size: { w: 3456, h: 2234 } });
+});
+
+test('enqueueControlOp collapses consecutive moves', () => {
+  const queue = [];
+  const skipped = new Map();
+  enqueueControlOp(queue, { op: 'move', x: 1, y: 1 }, 4, skipped);
+  enqueueControlOp(queue, { op: 'move', x: 2, y: 2 }, 4, skipped);
+  assert.deepEqual(queue, [{ op: 'move', x: 2, y: 2 }]);
+});
+
+test('enqueueControlOp drops moves, then scrolls, before anything paired', () => {
+  const queue = [
+    { op: 'button-down', button: 'left' }, { op: 'scroll', dy: 1, dx: 0 },
+    { op: 'move', x: 0, y: 0 }, { op: 'button-up', button: 'left' },
+  ];
+  const skipped = new Map();
+  enqueueControlOp(queue, { op: 'click', button: 'left' }, 4, skipped);
+  assert.deepEqual(queue.map((o) => o.op), ['button-down', 'scroll', 'button-up', 'click']);
+  enqueueControlOp(queue, { op: 'type', text: 'a' }, 4, skipped);
+  assert.deepEqual(queue.map((o) => o.op), ['button-down', 'button-up', 'click', 'type']);
+});
+
+test('enqueueControlOp never splits a press from its release when full of pairs', () => {
+  const pair = (button) => [{ op: 'button-down', button }, { op: 'button-up', button }];
+  const queue = [...pair('left'), ...pair('right')];
+  const skipped = new Map();
+  // A press that can't fit is refused, and so is its matching release later.
+  assert.equal(enqueueControlOp(queue, { op: 'button-down', button: 'middle' }, 4, skipped), false);
+  assert.equal(enqueueControlOp(queue, { op: 'button-up', button: 'middle' }, 4, skipped), false);
+  assert.equal(queue.length, 4);
+  assert.equal(skipped.get('middle'), 0);
+  // A release whose press is already queued always gets in.
+  queue.splice(3, 1); queue.push({ op: 'button-down', button: 'left' });
+  assert.equal(enqueueControlOp(queue, { op: 'button-up', button: 'left' }, 4, skipped), true);
+  assert.equal(queue[queue.length - 1].op, 'button-up');
 });

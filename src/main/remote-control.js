@@ -15,7 +15,7 @@ const {
 const { handle, on } = require('./remote-bridge');
 const {
   clampCaptureSize, clampFps, clampQuality, keyCandidates, toControlOps, normalizeCursor,
-  clampRegion, regionSourceSize, cropRect, injectionSpace,
+  clampRegion, regionSourceSize, cropRect, injectionSpace, enqueueControlOp,
 } = require('./remote-control-lib');
 
 let broadcast = null; // injected by remote.js while remote access is enabled
@@ -42,6 +42,7 @@ let nutError = null;
 const MAX_PENDING_OPS = 64;
 const pendingOps = []; // input is order-sensitive: one op at a time, bounded depth
 let drainingOps = false;
+const skippedButtonUps = new Map(); // button -> releases to drop, for presses the full queue refused
 
 async function drainOps() {
   if (drainingOps) return;
@@ -57,17 +58,7 @@ async function drainOps() {
 }
 
 function enqueueOp(op) {
-  if (op.op === 'move' && pendingOps.length && pendingOps[pendingOps.length - 1].op === 'move') {
-    pendingOps[pendingOps.length - 1] = op;
-  } else {
-    if (pendingOps.length >= MAX_PENDING_OPS) {
-      const moveIdx = pendingOps.findIndex((o) => o.op === 'move');
-      if (moveIdx >= 0) pendingOps.splice(moveIdx, 1);
-      else pendingOps.shift();
-    }
-    pendingOps.push(op);
-  }
-  drainOps();
+  if (enqueueControlOp(pendingOps, op, MAX_PENDING_OPS, skippedButtonUps)) drainOps();
 }
 
 function loadNut() {
@@ -289,6 +280,7 @@ function scheduleNext(delayMs = nextFrameDelayMs()) {
     if (!running || !broadcast) return;
     if (capturing) { scheduleNext(); return; }
     capturing = true;
+    lastCaptureStartedAt = Date.now();
     captureFrame()
       .then((changed) => { idleStreak = changed ? 0 : idleStreak + 1; })
       .catch(() => {})
@@ -299,9 +291,15 @@ function scheduleNext(delayMs = nextFrameDelayMs()) {
   }, delayMs);
 }
 
+// Input means the screen is about to change, so leave the idle back-off and
+// capture as soon as the fps budget allows -- but never sooner: a drag streams
+// moves at 30-60 Hz, and capturing on each one would ignore the fps setting.
+let lastCaptureStartedAt = 0;
 function wakeCapture() {
   idleStreak = 0;
-  if (running && !capturing) scheduleNext(0);
+  if (!running || capturing) return;
+  const frameMs = Math.floor(1000 / activeFps);
+  scheduleNext(Math.max(0, frameMs - (Date.now() - lastCaptureStartedAt)));
 }
 
 function stop() {
@@ -313,6 +311,7 @@ function stop() {
   lastCursorKey = '';
   capturing = false;
   pendingOps.length = 0;
+  skippedButtonUps.clear();
 }
 
 function start(fps) {

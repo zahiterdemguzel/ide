@@ -171,8 +171,48 @@ function normalizeCursor(point, bounds) {
   return { cx, cy };
 }
 
+// Add one input op to the bounded injection queue. Consecutive moves collapse into
+// the latest. When the queue is full something must go, but a button-down and its
+// button-up are a pair: dropping only one leaves a button stuck down on the desktop
+// (or fires a stray release). So the cheapest op goes first (a move, then a scroll,
+// then any self-contained click/combo/type); a release is never dropped; and a
+// press that can't fit is dropped together with its future release, tracked in
+// `skippedUps` (button -> count) so the queue stays balanced.
+const DROP_PREFERENCE = [
+  (o) => o.op === 'move',
+  (o) => o.op === 'scroll',
+  (o) => o.op !== 'button-down' && o.op !== 'button-up',
+];
+
+function enqueueControlOp(queue, op, maxPending, skippedUps) {
+  if (op.op === 'button-up' && skippedUps.get(op.button) > 0) {
+    skippedUps.set(op.button, skippedUps.get(op.button) - 1);
+    return false;
+  }
+  if (op.op === 'move' && queue.length && queue[queue.length - 1].op === 'move') {
+    queue[queue.length - 1] = op;
+    return true;
+  }
+  if (queue.length >= maxPending) {
+    let dropIdx = -1;
+    for (const isDroppable of DROP_PREFERENCE) {
+      dropIdx = queue.findIndex(isDroppable);
+      if (dropIdx >= 0) break;
+    }
+    if (dropIdx >= 0) queue.splice(dropIdx, 1);
+    else if (op.op === 'button-down') {
+      skippedUps.set(op.button, (skippedUps.get(op.button) || 0) + 1);
+      return false;
+    }
+    // A button-up with only pairs ahead of it overshoots the cap by one rather
+    // than leave its press held.
+  }
+  queue.push(op);
+  return true;
+}
+
 module.exports = {
   clampCaptureSize, clampFps, clampQuality, keyCandidates, normalizeMods,
-  toControlOps, normalizeCursor, clampRegion, regionSourceSize, cropRect, injectionSpace,
+  toControlOps, normalizeCursor, clampRegion, regionSourceSize, cropRect, injectionSpace, enqueueControlOp,
   MIN_CAP, MAX_CAP, DEFAULT_FPS, DEFAULT_QUALITY, MAX_TEXT,
 };

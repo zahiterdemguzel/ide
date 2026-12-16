@@ -128,8 +128,11 @@ function desiredContextSize(promptTokens, trainCtx) {
 // KV cache so a big context fits more often); if it won't fit, reloads the model on
 // CPU/system RAM, where a large context always fits — slower, but it actually works.
 async function ensureContext(size) {
-  const oversized = loaded.contextSize > 16384 && size < loaded.contextSize * 0.5;
-  if (loaded.context && loaded.contextSize >= size && !oversized) return loaded.chat;
+  // A big-enough context is always reused, even when far larger than this prompt
+  // needs: shrinking it would throw away the warm KV cache, and mixed big/small
+  // requests would then rebuild it on every switch. Memory comes back through the
+  // idle unload instead.
+  if (loaded.context && loaded.contextSize >= size) return loaded.chat;
   const { LlamaChat } = await nlc();
   const llama = await getLlamaInstance();
   if (loaded.context) await disposeContext(loaded);

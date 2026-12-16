@@ -110,7 +110,13 @@ async function runPreLaunch(session, specs) {
 async function debugpyEnvironment(python) {
   const env = cleanEnv();
   const key = python.join('\0');
-  const cached = debugpyProbeCache.get(key);
+  let cached = debugpyProbeCache.get(key);
+  // VS Code deletes the old versioned extension folder when it updates; probe again
+  // instead of pointing PYTHONPATH at a directory that no longer exists.
+  if (cached && cached.bundled && !fs.existsSync(path.join(cached.bundled, 'debugpy'))) {
+    debugpyProbeCache.delete(key);
+    cached = null;
+  }
   if (cached) {
     if (cached.bundled) env.PYTHONPATH = env.PYTHONPATH ? `${cached.bundled}${path.delimiter}${env.PYTHONPATH}` : cached.bundled;
     return env;

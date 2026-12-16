@@ -72,3 +72,15 @@ test('DiskBackedMap: mutations prevent unloading', () => {
   assert.equal(map.unload(), false);
   assert.equal(isUnloaded(map), false);
 });
+
+// Mirrors sessions.js appendEditOp: an in-place push on a loaded value is invisible
+// to the map, so the append must be written back through set() to survive idle unload.
+test('DiskBackedMap: an op appended and written back through set() is kept', () => {
+  const load = counted([['/a', [1]]]);
+  const map = new DiskBackedMap(['/a'], load, () => [], { idleUnloadMs: 1000 });
+  const ops = map.get('/a');
+  ops.push(2);
+  map.set('/a', ops);
+  assert.equal(map.unload(), false);
+  assert.deepEqual(map.get('/a'), [1, 2]);
+});

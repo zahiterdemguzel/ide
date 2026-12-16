@@ -108,17 +108,32 @@ function writeSessionFileAtomic(filePath, data) {
   }
 }
 
+// The rename is synchronous on purpose: `stillWanted()` and the rename must happen
+// in one tick, or a delete (or a quit-time sync write) that runs in between would
+// be undone by this older write landing after it. Returns false when it was dropped.
 let tmpWriteSeq = 0;
-async function writeSessionFileAtomicAsync(filePath, data) {
+async function writeSessionFileAtomicAsync(filePath, data, stillWanted = () => true) {
   const tmp = `${filePath}.${process.pid}.${++tmpWriteSeq}.tmp`;
   try {
     await fs.promises.writeFile(tmp, data);
-    await fs.promises.rename(tmp, filePath);
+    if (!stillWanted()) {
+      fs.unlinkSync(tmp);
+      return false;
+    }
+    fs.renameSync(tmp, filePath);
+    return true;
   } catch (err) {
-    try { await fs.promises.unlink(tmp); } catch { /* nothing to clean up */ }
+    try { fs.unlinkSync(tmp); } catch { /* nothing to clean up */ }
     throw err;
   }
 }
+
+// Bumped whenever a session's file is deleted or rewritten synchronously. An async
+// write captures the value when it starts and lands only if it hasn't moved, so a
+// session deleted (or flushed on quit) mid-write is never resurrected or rolled back.
+const fileGenerations = new Map(); // id -> counter
+const fileGeneration = (id) => fileGenerations.get(id) || 0;
+function bumpFileGeneration(id) { fileGenerations.set(id, fileGeneration(id) + 1); }
 
 // Per-session async write queue so concurrent runtime saves for the same session
 // execute in order and never clobber each other's temp file or final rename.
@@ -136,6 +151,7 @@ function enqueueSessionWrite(id, fn) {
 // Delete one session's file (on kill or eviction). A missing file is fine — the
 // session may never have been written yet.
 function removeSessionFile(id) {
+  bumpFileGeneration(id);
   syncedStamps.delete(id);
   persistedBytes.delete(id);
   try { fs.unlinkSync(sessionFilePath(id)); }
@@ -162,18 +178,24 @@ async function currentFileStampAsync(id) {
 function writeSessionFile(id, s) {
   if (s._seq === undefined) s._seq = seqCounter++;
   const data = JSON.stringify({ ...serializeSession(id, s), _seq: s._seq });
+  bumpFileGeneration(id);
   writeSessionFileAtomic(sessionFilePath(id), data);
   persistedBytes.set(id, Buffer.byteLength(data));
   syncedStamps.set(id, currentFileStamp(id));
 }
 
+// Returns false when the write was dropped because the session was deleted or
+// written synchronously while this one was in flight.
 async function writeSessionFileAsync(id, s) {
   if (s._seq === undefined) s._seq = seqCounter++;
   const data = JSON.stringify({ ...serializeSession(id, s), _seq: s._seq });
+  const generation = fileGeneration(id);
+  const stillWanted = () => fileGeneration(id) === generation && sessions.get(id) === s;
   await fs.promises.mkdir(sessionsDir, { recursive: true });
-  await writeSessionFileAtomicAsync(sessionFilePath(id), data);
+  if (!await writeSessionFileAtomicAsync(sessionFilePath(id), data, stillWanted)) return false;
   persistedBytes.set(id, Buffer.byteLength(data));
   syncedStamps.set(id, await currentFileStampAsync(id));
+  return true;
 }
 
 // A session with no Claude process here (archived, or restored and not yet resumed)
@@ -187,6 +209,15 @@ function offloadEdits(id, s) {
   if (!s || isLiveHere(s) || isUnloaded(s.edits) || !s.edits.size) return;
   sessionDiffStat(s);
   s.edits = new DiskBackedMap(s.edits.keys(), () => readStoredEdits(id), undefined, { idleUnloadMs: OFFLOAD_IDLE_MS });
+}
+
+// Append through set(), never `get(path).push(op)`: an offloaded DiskBackedMap only
+// knows it was modified (and must not idle-unload back to the older file) when a
+// write goes through set().
+function appendEditOp(s, filePath, op) {
+  const ops = s.edits.get(filePath) || [];
+  ops.push(op);
+  s.edits.set(filePath, ops);
 }
 
 function readStoredEdits(id) {
@@ -439,7 +470,7 @@ function persistSession(id) {
     // session off disk until its first prompt; clear any older file just in case.
     if (!isSessionPersistable(s)) { removeSessionFile(id); return; }
     try {
-      await writeSessionFileAsync(id, s);
+      if (!await writeSessionFileAsync(id, s)) return;
       if (sessions.get(id) !== s) return;
       offloadEdits(id, s);
       evictOverBudget();
@@ -948,8 +979,7 @@ async function applyFsDiff(s, base, after, { deferToOpenWindows = false } = {}) 
       // only this session's change instead of the whole file.
       const op = await windowOp(repoPath, rel, before, after);
       if (op) {
-        if (!s.edits.has(abs)) s.edits.set(abs, []);
-        s.edits.get(abs).push(op);
+        appendEditOp(s, abs, op);
         s.fileOps.delete(abs); // an exact op supersedes a whole-file record
         changed = true;
       } else if (!s.edits.has(abs)) {
@@ -1234,8 +1264,7 @@ async function trackFsChanges(s, payload, repo) {
     // the repo (and, once tracked, surface them in the changes panel).
     if (f && TEXT_EDIT_TOOLS.has(payload.tool_name) && isInsideRepo(repo, f)
       && !(await isIgnored(f, repo))) {
-      if (!s.edits.has(f)) s.edits.set(f, []);
-      s.edits.get(f).push(editOp(payload.tool_name, ti));
+      appendEditOp(s, f, editOp(payload.tool_name, ti));
       changed = true;
     }
     // Released only now that the edit is recorded (or rejected), so there is no

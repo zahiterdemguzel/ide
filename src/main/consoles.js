@@ -46,7 +46,9 @@ const SCROLL_MAX_LOCAL = 64 * 1024;
 const REMOTE_CHECK_TTL_MS = 30_000;
 const remoteDevicesFile = path.join(sharedDataDir, 'remote-devices.json');
 let remoteClients = 0;
-let hasPairedDevices = false;
+// Assume paired until the file read says otherwise, so output arriving before the
+// first (async) check never gets trimmed to the local cap by mistake.
+let hasPairedDevices = true;
 let pairedCheckedAt = 0;
 let pairedCheckInFlight = false;
 
