@@ -116,6 +116,11 @@ function sendUpstream(req, body, token, onRequest, { path = req.url, headers = r
   });
 }
 
+function noAccountError(provider) {
+  const menu = provider === providerLib.PROVIDER_AGY ? 'Antigravity' : provider === providerLib.PROVIDER_CODEX ? 'Codex' : 'Claude';
+  return { type: 'error', error: { type: 'authentication_error', message: `No signed-in ${menu} account: add one or sign in again from the account menu.` } };
+}
+
 function sendJsonError(res, status, payload) {
   res.writeHead(status, { 'content-type': 'application/json' });
   res.end(JSON.stringify(payload));
@@ -159,7 +164,7 @@ async function handleMeteredRequest(req, res, accountId, path, track) {
 }
 
 // The credentials of the entry active in this instance for a provider route, or
-// null to leave the session's own in place.
+// null when it has none (a login provider's request is then refused, see below).
 async function providerCredentials(provider, options = {}) {
   if (provider === providerLib.PROVIDER_EVREN) return providers.activeEvrenCredentials();
   if (provider === providerLib.PROVIDER_DEEPSEEK) return providers.activeDeepseekCredentials();
@@ -202,6 +207,11 @@ async function handleProviderRequest(req, res, provider, path, track) {
   const retryable = provider === providerLib.PROVIDER_AGY && canBufferForRetry(req);
   const body = retryable ? await readBody(req) : null;
   let credentials = await providerCredentials(provider);
+  if (providerLib.refusesWithoutAccount(provider, credentials)) {
+    req.resume();
+    sendJsonError(res, 401, noAccountError(provider));
+    return;
+  }
   let upstreamRes = await sendProviderUpstream(req, body, provider, path, credentials, track);
   if (retryable && credentials && upstreamRes.statusCode === 401) {
     upstreamRes.resume();
@@ -221,6 +231,10 @@ async function handleProviderUpgrade(req, socket, head) {
   try {
     const credentials = await providerCredentials(provider);
     if (socket.destroyed) return;
+    if (providerLib.refusesWithoutAccount(provider, credentials)) {
+      socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+      return;
+    }
     const tls = require('tls');
     const upstream = tls.connect({ host: providerLib.UPSTREAM_HOST[provider], port: 443, servername: providerLib.UPSTREAM_HOST[provider] }, () => {
       if (socket.destroyed) { upstream.destroy(); return; }
@@ -260,6 +274,12 @@ async function handleRequest(req, res) {
       return;
     }
     const account = accounts.activeAccount();
+    // Every account was removed: the session's own login would be one the user dropped.
+    if (!account && lib.carriesClaudeLogin(req.headers)) {
+      req.resume();
+      sendJsonError(res, 401, noAccountError('claude'));
+      return;
+    }
     // An API-key account has no login to lend: sessions still on the proxy keep
     // their own until they restart onto the key (see planAccountMove).
     const swapsLogin = !isApiKeyAccount(account) && lib.carriesClaudeLogin(req.headers);

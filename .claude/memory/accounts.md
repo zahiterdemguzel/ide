@@ -13,16 +13,18 @@ account**: switching in one window never touches another window's sessions.
 Claude Code reads its whole config — including the login — from `CLAUDE_CONFIG_DIR`
 (default `~/.claude`). So an extra account is just **its own config folder**,
 `~/.claude-accounts/<slug>`, and running the CLI with that env var *is* being that
-account. The built-in **default** account is the user's normal setup: no env override.
+account. **There is no built-in default account**: the plain `~/.claude` login (and likewise
+`~/.codex` and the user's own `agy` login) is never used. The IDE requires a sign-in — see
+[No account, no session](#no-account-no-session).
 
-- **Store**: `~/.claude-accounts/accounts.json` (`{activeId, defaultName, defaultAutoSwitch, accounts:[{id,name,configDir,autoSwitch}], removedDirs}`),
+- **Store**: `~/.claude-accounts/accounts.json` (`{activeId, accounts:[{id,name,configDir,autoSwitch,kind}], removedDirs}`; the old `defaultName`/`defaultAutoSwitch`/`activeId: 'default'` fields are ignored),
   beside the account folders — **not** in the app's data folder, because the dev build and the installed
   app each get their own (`-dev` suffix, `instance.js`), so a list kept there vanished when the other build
   was opened. Read fresh on every call so all app instances agree on the *list*. Shape logic: `accounts-lib.js`.
 - **Active account is per instance**: `instanceActiveId` in `accounts.js`, in memory. The store's
   `activeId` is only the latest choice made in any window, read once at launch so a new window starts
-  on it. `activeAccount()` = `resolveActiveAccount(store, instanceActiveId)` (falls back to default if
-  another window removed that account). Everything that "uses the active account" — spawns, the
+  on it. `activeAccount()` = `resolveActiveAccount(store, instanceActiveId)` (falls back to the first account if
+  another window removed that one; null with no account). Everything that "uses the active account" — spawns, the
   proxy, Haiku/AI assist, the usage meter, `runCli` — therefore follows this window's choice.
 - **Persistence across restarts / builds** (`restoreAccounts()`, once per launch): first run migrates the
   newest legacy `<userData>/accounts.json` (this build's or its dev/packaged twin); then `recoverAccounts`
@@ -50,7 +52,34 @@ account. The built-in **default** account is the user's normal setup: no env ove
   the login identity) so the CLI skips first-run setup.
 - **Removing** an account only forgets it: the folder is full of links into `~/.claude`
   and a recursive delete isn't worth the risk. Removing the active one switches to
-  default first.
+  another account first (`nextActiveAfterRemoval`); removing the last leaves none active
+  (`planAccountMove` then moves nothing). The first account added becomes active at once.
+
+## No account, no session
+
+`activeAccount()` (main) and the Codex/agy `activeEntry()` are null until the user adds an
+account; nothing falls back to the plain login.
+- **Spawn gate**: `missingAccountFor(family)` in `sessions.js` (provider from the tested
+  `accountProviderForFamily`: `claude` → Claude menu, `codex`/`chatgpt` → Codex, `agy` →
+  Antigravity, local/Evren/DeepSeek → none) makes `new-session`/`resume-session` return `{ error: <readable text>, code: 'noAccount' }` (checked before the record changes; `respawnSession` keeps the running PTY instead)
+  and `spawnPty` throw, so resume, restarts and the phone are covered too. Local, Evren and
+  DeepSeek sessions may run with no Claude account (in `~/.claude`'s config, never its login).
+- **Renderer gate**: `ensureSignedInAccount(model)` (`renderer/accounts.js`) runs before
+  `newSession` and resuming (`resumeSignedIn`), answering from the cached list first: with no signed-in active account it opens Add account (or Sign in for an
+  expired active one; the add-key dialog for Evren/DeepSeek); closing it cancels the session.
+  With no account the toolbar pill reads "Sign in" (`accounts.signInNeeded`) and opens the menu.
+- **No login readers**: `claude.js`'s `activeConfigDir()` returns the `NO_ACCOUNT` symbol, for
+  which `readOauthToken*`/`readOauthCreds*`/`readUsage` return null and `runCli` returns null
+  (unless `envOverrides` point it at another provider) — titles, AI assist and the usage meter
+  stay off instead of using `~/.claude`'s login.
+- **Proxy refuses**: with no Claude account a request carrying a Claude login gets a 401; Codex and
+  agy routes with no usable credentials get a 401 too (`refusesWithoutAccount`, tested) instead of
+  passing the session's own `~/.codex`/agy login through.
+- Fallback/next account prefers a claude.ai login over an API-key one (`fallbackAccount`).
+- Existing users who only had the old Default account must add and sign in to an account once.
+- **Known gap (Codex)**: Codex sessions still run in `~/.codex` (no `CODEX_HOME` per account), so the
+  setup wizard's `codex login status` check and the CLI's own account/plugin calls still use `~/.codex`'s
+  login; only model traffic goes out as the added account.
 
 ## API-key accounts
 
@@ -261,18 +290,18 @@ own, so a switch needs no restart. Sessions always run in the default config (`~
   `limit_window_seconds`. Some plans (e.g. prolite) have only the weekly window, so only one bar shows. Refreshed
   whenever the tab opens.
 - **Codex**: an account is a `CODEX_HOME` folder under `~/.codex-accounts/<name>` holding a
-  `codex login`; the default entry is `~/.codex`. Codex spawns get
+  `codex login`; there is no built-in `~/.codex` entry. Codex spawns get
   `-c openai_base_url="http://127.0.0.1:<port>/c/backend-api/codex"`: model traffic (`/models`, the
   `/responses` WebSocket) carries `Authorization` + `chatgpt-account-id`, which the proxy replaces from the
   active account's `auth.json`. **Never use `chatgpt_base_url` for this**: codex 0.172 rejects a
   plain-HTTP one (`workspace backend must use an HTTPS origin without credentials`), so every turn failed
   after its 5 reconnects and the session died. Account checks/plugins now bypass the proxy with the
   session's own login. A token that ran out is renewed by running `codex login status` as that
-  home — never refreshed by the proxy. No usable login → the session's own credentials pass through.
+  home — never refreshed by the proxy. No usable login → the request is refused (401), never sent with `~/.codex`'s own login.
   A WebSocket upgrade on `/c/` is tunneled (verified with codex 0.172: a full `codex exec` turn through the
   real proxy). **Not verified**: logins kept in the OS keyring instead of `auth.json` (those read as signed out).
-- **Antigravity (`agy`)**: the default entry uses the user's normal `agy` setup (OS keyring + `~/.gemini/antigravity-cli`);
-  extra accounts live under `~/.agy-accounts/<slug>` and run with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` plus redirected
+- **Antigravity (`agy`)**: no built-in entry (the user's own keyring login is never used);
+  accounts live under `~/.agy-accounts/<slug>` and run with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` plus redirected
   `HOME`/`USERPROFILE`/`APPDATA`/`LOCALAPPDATA` (Windows) or `XDG_CONFIG_HOME` (Linux) via `agyAccountEnv` (merged into
   `agySpawnEnv` in `sessions.js`). Shared subdirs (`conversations`, `brain`, `settings.json`, `mcp`, `builtin`,
   `annotations`, plus `.gitconfig`/`.ssh` in the home folder) are symlinked/junctioned by `linkAgySharedConfig` so
@@ -285,9 +314,8 @@ own, so a switch needs no restart. Sessions always run in the default config (`~
   `cloudcode-pa` gives a misleading 429 RESOURCE_EXHAUSTED) with `Authorization: Bearer <active account's token>`.
   Request bodies carry no per-account data (`project: "aicode-consumers"`), so only the token is swapped (verified:
   a session started on one account answered as the other). `activeAgyCredentials` reads the stored login
-  (`antigravity-oauth-token` JSON in the account's `.gemini/antigravity-cli`; for the default account the same
-  JSON from Windows Credential Manager target `gemini:antigravity` via a PowerShell `CredReadW`, not available
-  on macOS/Linux → session's own token passes through), caches it until 5 min before expiry, and renews an
+  (`antigravity-oauth-token` JSON in the account's `.gemini/antigravity-cli`; none → the request is refused),
+  caches it until 5 min before expiry, and renews an
   expired one by running `agy login --status` as that account (never refreshed by the proxy). A 401 re-reads once.
 - **DeepSeek**: same shape as Evren (keys encrypted in `providers.json`, `API_KEY_PROVIDERS` in the lib share the
   add/set/probe code in `provider-accounts.js`). A model id `deepseek:<name>` (`DEEPSEEK_MODELS` in

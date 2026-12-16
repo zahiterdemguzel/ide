@@ -5,13 +5,15 @@
 //
 // Each extra account is its own Claude Code config folder, selected with the
 // CLI's CLAUDE_CONFIG_DIR env var: the folder holds that account's login, so
-// switching accounts is just spawning the CLI with a different folder. The
-// built-in "default" account is the user's normal setup (no env override).
+// switching accounts is just spawning the CLI with a different folder. There is
+// no built-in account: the user's plain ~/.claude login is never used, so the IDE
+// only runs Claude sessions once at least one account has been added and signed in.
 
 const crypto = require('crypto');
 const path = require('path');
 
-const DEFAULT_ACCOUNT_ID = 'default';
+// The id the removed built-in account used; dropped from stores written before it went.
+const LEGACY_DEFAULT_ACCOUNT_ID = 'default';
 const KEYCHAIN_BASE_SERVICE = 'Claude Code-credentials';
 
 // An account is either a claude.ai login ('claude', signed in with `claude auth
@@ -45,10 +47,6 @@ const SEEDED_CONFIG_KEYS = [
   'mcpServers', 'projects', 'autoUpdates', 'installMethod',
 ];
 
-function defaultAccount() {
-  return { id: DEFAULT_ACCOUNT_ID, name: 'Default', configDir: null, autoSwitch: true, kind: ACCOUNT_KIND_CLAUDE };
-}
-
 function isApiKeyAccount(account) {
   return !!account && account.kind === ACCOUNT_KIND_API_KEY;
 }
@@ -57,17 +55,17 @@ function cleanAccountKind(kind) {
   return kind === ACCOUNT_KIND_API_KEY ? ACCOUNT_KIND_API_KEY : ACCOUNT_KIND_CLAUDE;
 }
 
-// Whatever was on disk → a well-formed store: the default account always first,
-// no duplicate ids, every extra account with a name and a folder, and an active
-// id that names an account that exists. `autoSwitch` (default on) says whether
-// the unattended auto-switch may pick the account. `removedDirs` lists the folders of
-// accounts the user removed, so recovery (recoverAccounts) never re-adds them.
+// Whatever was on disk → a well-formed store: no duplicate ids, every account with
+// a name and a folder, and an active id that names an account that exists ('' when
+// there are none). `autoSwitch` (default on) says whether the unattended auto-switch
+// may pick the account. `removedDirs` lists the folders of accounts the user removed,
+// so recovery (recoverAccounts) never re-adds them. Fields of the old built-in default
+// account (`defaultName`, `defaultAutoSwitch`, `activeId: 'default'`) are ignored.
 function normalizeAccountStore(raw) {
-  const accounts = [defaultAccount()];
-  const seen = new Set([DEFAULT_ACCOUNT_ID]);
+  const accounts = [];
+  const seen = new Set([LEGACY_DEFAULT_ACCOUNT_ID]);
   for (const a of (raw && Array.isArray(raw.accounts) ? raw.accounts : [])) {
     if (!a || typeof a.id !== 'string' || seen.has(a.id)) continue;
-    if (a.id === DEFAULT_ACCOUNT_ID) continue;
     if (typeof a.configDir !== 'string' || !a.configDir) continue;
     const name = typeof a.name === 'string' && a.name.trim() ? a.name.trim() : a.id;
     accounts.push({
@@ -75,30 +73,39 @@ function normalizeAccountStore(raw) {
     });
     seen.add(a.id);
   }
-  if (raw && typeof raw.defaultName === 'string' && raw.defaultName.trim()) {
-    accounts[0].name = raw.defaultName.trim();
-  }
-  if (raw && raw.defaultAutoSwitch === false) accounts[0].autoSwitch = false;
-  const activeId = raw && seen.has(raw.activeId) ? raw.activeId : DEFAULT_ACCOUNT_ID;
+  const activeId = raw && accounts.some((a) => a.id === raw.activeId) ? raw.activeId : firstAccountId(accounts);
   const removedDirs = raw && Array.isArray(raw.removedDirs)
     ? [...new Set(raw.removedDirs.filter((d) => typeof d === 'string' && d))]
     : [];
   return { accounts, activeId, removedDirs };
 }
 
-// The account an app instance runs as: the one it chose, or the default account
-// when that one is gone (another instance removed it).
-function resolveActiveAccount(store, activeId) {
-  return store.accounts.find((a) => a.id === activeId) || store.accounts[0];
+// The account to fall back on when none is chosen: the first claude.ai login, since an
+// API-key account bills per token and is never picked unasked; else the first account.
+function fallbackAccount(accounts) {
+  return accounts.find((a) => !isApiKeyAccount(a)) || accounts[0] || null;
 }
 
-// The store as written to disk (the default account is implied, only its name kept).
+function firstAccountId(accounts) {
+  return fallbackAccount(accounts)?.id || '';
+}
+
+// The account an app instance runs as: the one it chose, or the fallback account when
+// that one is gone (another instance removed it). null when no account was added.
+function resolveActiveAccount(store, activeId) {
+  return store.accounts.find((a) => a.id === activeId) || fallbackAccount(store.accounts);
+}
+
+// The account to switch to once `removedId` is removed, or null when it was the last one.
+function nextActiveAfterRemoval(store, removedId) {
+  return fallbackAccount(store.accounts.filter((a) => a.id !== removedId));
+}
+
+// The store as written to disk.
 function serializeAccountStore(store) {
   return {
-    activeId: store.activeId,
-    defaultName: store.accounts[0].name,
-    defaultAutoSwitch: store.accounts[0].autoSwitch !== false,
-    accounts: store.accounts.slice(1).map(({ id, name, configDir, autoSwitch, kind }) => (
+    activeId: store.activeId || '',
+    accounts: store.accounts.map(({ id, name, configDir, autoSwitch, kind }) => (
       { id, name, configDir, autoSwitch: autoSwitch !== false, kind: cleanAccountKind(kind) })),
     removedDirs: store.removedDirs || [],
   };
@@ -136,8 +143,9 @@ function claudeJsonPathFor(configDir, homeDir) {
   return configDir ? path.join(configDir, '.claude.json') : path.join(homeDir, '.claude.json');
 }
 
-// The env a spawned CLI needs to run as `account` ({} for the default account).
-// An API-key account also passes its key (`apiKey`, read by the caller).
+// The env a spawned CLI needs to run as `account` ({} without one: the caller decides
+// whether running with no account is allowed). An API-key account also passes its key
+// (`apiKey`, read by the caller).
 function accountEnv(account, apiKey = '') {
   const env = account && account.configDir ? { CLAUDE_CONFIG_DIR: account.configDir } : {};
   if (isApiKeyAccount(account) && apiKey) env.ANTHROPIC_API_KEY = apiKey;
@@ -219,7 +227,9 @@ const BUSY_STATES = new Set(['working', 'bg-agents', 'needs-input']);
 // without a restart — unless the switch is to an API-key account
 // (`activeIsApiKey`): the proxy only swaps claude.ai logins, so such a session
 // restarts to pick up the key.
+// With no account left (`activeId` ''), nothing moves: there is nowhere to move to.
 function needsRestartToMove(s, activeId, activeIsApiKey = false) {
+  if (!activeId) return false;
   if (!(s && s.live && s.family === 'claude' && s.accountId && s.accountId !== activeId)) return false;
   return !s.proxied || activeIsApiKey;
 }
@@ -296,8 +306,7 @@ module.exports = {
   encodeStoredApiKey, decodeStoredApiKey,
   discoveredAccountName, recoverAccounts,
   classifyLogin,
-  DEFAULT_ACCOUNT_ID,
-  normalizeAccountStore, serializeAccountStore, resolveActiveAccount, accountFolderName,
+  normalizeAccountStore, serializeAccountStore, resolveActiveAccount, nextActiveAfterRemoval, accountFolderName,
   keychainServiceFor, credentialsPathFor, claudeJsonPathFor, accountEnv,
   sharedEntriesToLink, seedAccountConfig, planAccountMove, shouldMoveAfterState,
 };

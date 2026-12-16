@@ -28,7 +28,8 @@ const avatar = document.getElementById('account-avatar');
 const nameLabel = document.getElementById('account-name');
 const menu = document.getElementById('account-menu');
 
-let state = { activeId: 'default', accounts: [] };
+let state = { activeId: '', accounts: [] };
+let accountsLoaded = false; // the pill stays hidden until the first list, so it never flashes "Sign in"
 let sessionProvider = 'claude'; // account provider of the currently open session
 let firstLoad = Promise.resolve(); // settles once the account list has been read
 let usageById = {};
@@ -47,7 +48,7 @@ function rememberPrompted(key) {
 }
 
 function displayName(account) {
-  return account.id === 'default' && account.name === 'Default' ? t('accounts.default') : account.name;
+  return account.name;
 }
 
 function activeAccount() {
@@ -144,14 +145,21 @@ function renderButton() {
     refreshProvider(sessionProvider);
     return;
   }
-  switcher.hidden = !account;
-  if (!account) return;
+  if (!account && isClaude && !accountsLoaded) { switcher.hidden = true; return; }
+  switcher.hidden = false;
+  if (!account) {
+    // No account added for this provider yet: the pill becomes the way to add one.
+    avatar.textContent = '+';
+    nameLabel.textContent = t('accounts.signInNeeded');
+    nameLabel.dataset.i18n = 'accounts.signInNeeded';
+    switcher.classList.add('is-expired');
+    button.title = t('accounts.signInNeededTitle');
+    return;
+  }
+  delete nameLabel.dataset.i18n;
   const name = displayName(account);
   avatar.textContent = accountInitials(name);
   nameLabel.textContent = name;
-  // The built-in account's name is a UI string; tag it so a language switch re-translates it.
-  if (name !== account.name) nameLabel.dataset.i18n = 'accounts.default';
-  else delete nameLabel.dataset.i18n;
   const expired = account.login === 'expired';
   switcher.classList.toggle('is-expired', expired);
   const email = isClaude ? account.email : (!isKeyTab(sessionProvider) ? account.detail : '');
@@ -162,7 +170,13 @@ function renderButton() {
 
 // `recheck` asks main to re-test the logins now instead of using its few-minute cache.
 async function refreshAccounts({ recheck = false } = {}) {
-  try { state = await window.api.listAccounts({ recheck }); } catch { return; }
+  try {
+    state = await window.api.listAccounts({ recheck });
+  } catch {
+    return;
+  } finally {
+    accountsLoaded = true;
+  }
   renderButton();
   if (!menu.hidden) renderMenu();
   askToRenewExpiredLogin();
@@ -259,7 +273,7 @@ function renderMenu() {
     actions.append(iconButton(ICON_RENAME, t('accounts.rename'), () => rename(account)));
     // The auto-switch never picks an API-key account, so it has no toggle.
     if (!isApiKey(account)) actions.append(autoSwitchToggle(account));
-    if (account.id !== 'default') actions.append(iconButton(ICON_REMOVE, t('accounts.remove'), () => remove(account)));
+    actions.append(iconButton(ICON_REMOVE, t('accounts.remove'), () => remove(account)));
     row.append(actions);
     // Kept visible outside the hover actions, so an opted-out account reads as such at a glance.
     if (account.autoSwitch === false && !isApiKey(account)) row.insertBefore(autoSwitchOffMark(), actions);
@@ -282,7 +296,7 @@ function providerRow(provider, entry, active) {
   const row = el('div', 'acct-row');
   if (active) row.classList.add('is-active');
   const text = el('span', 'acct-text');
-  text.append(el('span', 'acct-row-name', entry.id === 'default' && entry.name === 'Default' ? t('accounts.default') : entry.name));
+  text.append(el('span', 'acct-row-name', entry.name));
   const expired = entry.login === 'expired';
   // A DeepSeek key shows its remaining prepaid balance next to the masked key.
   const signedInText = [entry.detail, entry.balance && t('accounts.balanceLeft').replace('{amount}', entry.balance)].filter(Boolean).join(' · ');
@@ -301,7 +315,7 @@ function providerRow(provider, entry, active) {
   const reauth = () => (isKeyTab(provider) ? changeProviderKey(provider, entry) : signInCliProvider(provider, entry));
   actions.append(iconButton(isKeyTab(provider) ? ICON_KEY : ICON_SIGN_IN, t(isKeyTab(provider) ? 'accounts.changeApiKey' : 'accounts.signIn'), reauth));
   actions.append(iconButton(ICON_RENAME, t('accounts.rename'), () => renameProviderEntry(provider, entry)));
-  if (entry.id !== 'default') actions.append(iconButton(ICON_REMOVE, t('accounts.remove'), () => removeProviderEntry(provider, entry)));
+  actions.append(iconButton(ICON_REMOVE, t('accounts.remove'), () => removeProviderEntry(provider, entry)));
   row.append(actions);
   const pick = () => (entry.loggedIn ? switchProviderTo(provider, entry.id) : reauth());
   row.addEventListener('click', pick);
@@ -363,13 +377,45 @@ async function addProviderKey(provider) {
 // A new session on a key provider's model needs a key: with none saved, the add-key dialog opens first.
 async function ensureProviderKey(provider) {
   let view = null;
-  try { view = await window.api.listProviderAccounts(provider); } catch { return true; }
+  try { view = await window.api.listProviderAccounts(provider); } catch { return false; }
   if (view && view.entries.some((e) => e.loggedIn)) return true;
   providerState[provider] = view;
   return addProviderKey(provider);
 }
-export const ensureEvrenKey = () => ensureProviderKey('evren');
-export const ensureDeepseekKey = () => ensureProviderKey('deepseek');
+
+// A new session needs a signed-in account for its model's provider: the IDE never
+// falls back to the plain ~/.claude, ~/.codex or agy login. With none, this asks the
+// user to add one (or sign the active one in again) and resolves whether they did.
+export async function ensureSignedInAccount(model) {
+  const provider = accountProviderForModel(model);
+  if (isKeyTab(provider)) return ensureProviderKey(provider);
+  if (provider === 'claude') return ensureClaudeAccount();
+  return ensureCliProviderAccount(provider);
+}
+
+// The cached list answers the common case at once; only a miss pays for a fresh login check.
+async function ensureClaudeAccount() {
+  await firstLoad;
+  if (activeAccount()?.loggedIn) return true;
+  await refreshAccounts({ recheck: true });
+  if (activeAccount()?.loggedIn) return true;
+  const account = activeAccount();
+  if (account) await signIn(account);
+  else await addAccount();
+  await refreshAccounts();
+  return !!activeAccount()?.loggedIn;
+}
+
+async function ensureCliProviderAccount(provider) {
+  if (activeProviderEntry(provider)?.loggedIn) return true;
+  await refreshProvider(provider);
+  const entry = activeProviderEntry(provider);
+  if (entry?.loggedIn) return true;
+  if (entry) await signInCliProvider(provider, entry);
+  else await addCliProviderAccount(provider);
+  await refreshProvider(provider);
+  return !!activeProviderEntry(provider)?.loggedIn;
+}
 
 async function changeProviderKey(provider, entry) {
   closeMenu();

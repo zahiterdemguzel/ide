@@ -21,7 +21,8 @@ const PROVIDERS = [PROVIDER_EVREN, PROVIDER_CODEX, PROVIDER_DEEPSEEK, PROVIDER_A
 // Providers whose entries are plain API keys (stored encrypted), as opposed to CLI login folders.
 const API_KEY_PROVIDERS = [PROVIDER_EVREN, PROVIDER_DEEPSEEK];
 const HOME_PROVIDERS = [PROVIDER_CODEX, PROVIDER_AGY];
-const DEFAULT_ENTRY_ID = 'default';
+// The id the removed built-in Codex/Antigravity account used; dropped from old stores.
+const LEGACY_DEFAULT_ENTRY_ID = 'default';
 
 // SSB's Evren LLM platform speaks the Anthropic Messages protocol, so Claude Code
 // runs against it unchanged (checked against the platform's Claude Code guide).
@@ -92,19 +93,20 @@ const deepseekModelName = (id) => (isDeepseekId(id) ? id.slice(DEEPSEEK_MODEL_PR
 const upstreamPath = (provider, path) => `${UPSTREAM_PATH_PREFIX[provider] || ''}${path}`;
 
 function emptyProviderState() {
-  return { activeId: DEFAULT_ENTRY_ID, entries: [] };
+  return { activeId: '', entries: [] };
 }
 
 // Whatever was on disk → { evren: { activeId, entries }, codex: { activeId, entries } }.
 // An Evren entry is { id, name, secret } (secret = the stored form of the key, see
 // encodeStoredApiKey). A Codex entry is { id, name, homeDir } (a CODEX_HOME holding
-// that account's login); the built-in default Codex account is implied, not stored.
+// that account's login). No provider has a built-in account: the user's plain
+// ~/.codex or agy login is never used, only accounts added in the menu.
 function normalizeProviderStore(raw) {
   const store = {};
   for (const provider of PROVIDERS) store[provider] = emptyProviderState();
   for (const provider of PROVIDERS) {
     const source = raw && raw[provider];
-    const seen = new Set([DEFAULT_ENTRY_ID]);
+    const seen = new Set([LEGACY_DEFAULT_ENTRY_ID]);
     for (const e of (source && Array.isArray(source.entries) ? source.entries : [])) {
       if (!e || typeof e.id !== 'string' || seen.has(e.id)) continue;
       const name = typeof e.name === 'string' && e.name.trim() ? e.name.trim() : e.id;
@@ -115,28 +117,37 @@ function normalizeProviderStore(raw) {
       } else continue;
       seen.add(e.id);
     }
-    const isKnownId = source && (source.activeId === DEFAULT_ENTRY_ID || store[provider].entries.some((e) => e.id === source.activeId));
-    // The key providers have no built-in entry: without any key, nothing is active.
-    store[provider].activeId = isKnownId ? source.activeId : defaultActiveId(provider, store[provider].entries);
-    if (HOME_PROVIDERS.includes(provider) && source && typeof source.defaultName === 'string' && source.defaultName.trim()) {
-      store[provider].defaultName = source.defaultName.trim();
-    }
+    // Without any entry nothing is active; a choice that's gone falls back to the first entry.
+    const entries = store[provider].entries;
+    const isKnownId = !!source && entries.some((e) => e.id === source.activeId);
+    store[provider].activeId = isKnownId ? source.activeId : (entries[0]?.id || '');
   }
   return store;
 }
 
-// Codex and Antigravity always have their built-in default account; the key providers start on their first key.
-function defaultActiveId(provider, entries) {
-  if (HOME_PROVIDERS.includes(provider)) return DEFAULT_ENTRY_ID;
-  return entries.length ? entries[0].id : '';
+// The entry an app instance runs as: the one it chose, or the first entry when that
+// one is gone (another instance removed it). null when the provider has no entry.
+function resolveActiveEntry(store, provider, activeId) {
+  const entries = store[provider].entries;
+  return entries.find((e) => e.id === activeId) || entries[0] || null;
 }
 
-// The entry an app instance runs as: the one it chose, or the fallback when that one
-// is gone (another instance removed it). null when there is none (Evren, no keys).
-function resolveActiveEntry(store, provider, activeId, defaultEntry = null) {
-  const entries = store[provider].entries;
-  if (HOME_PROVIDERS.includes(provider) && (activeId === DEFAULT_ENTRY_ID || !entries.some((e) => e.id === activeId))) return defaultEntry;
-  return entries.find((e) => e.id === activeId) || entries[0] || null;
+// Codex and Antigravity sessions run in the plain ~/.codex / agy config, so a proxied
+// request sent on without an added account's login would go out as that plain login,
+// which the IDE never uses: such a request is refused instead.
+function refusesWithoutAccount(provider, credentials) {
+  return !credentials && HOME_PROVIDERS.includes(provider);
+}
+
+// Which account menu a session's model family needs a signed-in account from:
+// 'claude' for Claude models, 'codex' for Codex and GPT-in-Claude-Code, 'agy' for
+// Antigravity, '' for families that bring their own credentials (local models, and
+// the key providers, which have their own add-key gate).
+function accountProviderForFamily(family) {
+  if (family === 'claude') return 'claude';
+  if (family === 'codex' || family === 'chatgpt') return PROVIDER_CODEX;
+  if (family === PROVIDER_AGY) return PROVIDER_AGY;
+  return '';
 }
 
 // A pasted DeepSeek key, trimmed; '' when it can't be one.
@@ -362,9 +373,8 @@ function providerUpstreamHeaders(incoming, provider, credentials, bodyLength, ho
 
 // Antigravity (`agy`) has no AGY_HOME env var and defaults to the OS keyring, so extra
 // accounts force file-based token storage and redirect the home/config dirs to their folder.
-// The built-in default account keeps the user's normal environment untouched.
 function agyAccountEnv(entry, platform = process.platform) {
-  if (!entry || entry.id === DEFAULT_ENTRY_ID || !entry.homeDir) return {};
+  if (!entry || !entry.homeDir) return {};
   const env = { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1', HOME: entry.homeDir };
   if (platform === 'win32') {
     env.USERPROFILE = entry.homeDir;
@@ -434,7 +444,7 @@ function parseAgyUsage(body, nowMs = Date.now()) {
 module.exports = {
   PROVIDER_EVREN, PROVIDER_CODEX, PROVIDER_DEEPSEEK, PROVIDER_AGY, PROVIDERS, API_KEY_PROVIDERS, HOME_PROVIDERS,
   DEEPSEEK_UPSTREAM_HOST,
-  isDeepseekId, deepseekModelName, upstreamPath, cleanDeepseekKey, maskDeepseekKey, parseDeepseekBalance, formatDeepseekBalance, deepseekSpawnEnv, DEFAULT_ENTRY_ID,
+  isDeepseekId, deepseekModelName, upstreamPath, cleanDeepseekKey, maskDeepseekKey, parseDeepseekBalance, formatDeepseekBalance, deepseekSpawnEnv, accountProviderForFamily, refusesWithoutAccount,
   EVREN_UPSTREAM_HOST, CODEX_UPSTREAM_HOST,
   ROUTE_CHATGPT, isChatgptId, chatgptFamilyName, chatgptSpawnEnv, chatgptModelArgs, GPT_VIA_CLAUDE_CODE_KEY, isGptViaClaudeCode, gptModelIdForRoute,
   isEvrenId, evrenModelName, normalizeProviderStore, resolveActiveEntry,

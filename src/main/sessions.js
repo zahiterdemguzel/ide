@@ -16,8 +16,8 @@ const { planAccountMove, shouldMoveAfterState, isApiKeyAccount } = require('./ac
 const { ensureAccountProxy } = require('./account-proxy');
 const { canRouteThroughProxy, canMeterThroughProxy, proxyRouteEnv } = require('./account-proxy-lib');
 const { isOllamaId, ollamaName } = require('./ollama-models-lib');
-const { evrenSpawnEnv, deepseekSpawnEnv, chatgptSpawnEnv, chatgptModelArgs, chatgptFamilyName, isGptViaClaudeCode, gptModelIdForRoute, agyProxyEnv } = require('./provider-accounts-lib');
-const { agySpawnAccountEnv, activeCodexUsage, activeAgyUsage } = require('./provider-accounts');
+const { evrenSpawnEnv, deepseekSpawnEnv, chatgptSpawnEnv, chatgptModelArgs, chatgptFamilyName, isGptViaClaudeCode, gptModelIdForRoute, agyProxyEnv, accountProviderForFamily } = require('./provider-accounts-lib');
+const { agySpawnAccountEnv, activeCodexUsage, activeAgyUsage, hasActiveEntry } = require('./provider-accounts');
 const { readStore } = require('./settings-store');
 const { modelFamily, canSwitchModel, codexSpawnArgs, resolveContextTokens } = require('./agent-providers');
 const { agySpawnArgs, agySpawnEnv, agyModelWithEffort, agySlashCommand } = require('./agy-lib');
@@ -1021,10 +1021,31 @@ function sessionEnv(models) {
 
 // The CLAUDE_CONFIG_DIR (and, for an API-key account, ANTHROPIC_API_KEY) of the
 // account a Claude session was just spawned as (spawnPty sets `accountId`); {} for
-// the default account and non-Claude sessions.
+// non-Claude sessions.
 function accountEnvFor(s) {
   const account = s && s.accountId ? accounts.accountById(s.accountId) : null;
   return account ? accounts.spawnEnv(account) : {};
+}
+
+function activeAccountId() {
+  return accounts.activeAccount()?.id || '';
+}
+
+// The account menu ('claude' | 'codex' | 'agy') a session of `family` can't start
+// without because nothing is added there; '' when it can start. The IDE never falls
+// back to the plain ~/.claude, ~/.codex or agy login.
+function missingAccountFor(family) {
+  const provider = accountProviderForFamily(family);
+  if (!provider) return '';
+  const has = provider === 'claude' ? !!accounts.activeAccount() : hasActiveEntry(provider);
+  return has ? '' : provider;
+}
+
+// The refusal a client shows: `error` is readable as is (the phone prints it), `code`
+// lets the desktop show its own translated notice.
+function noAccountResult(provider) {
+  const menu = { claude: 'Claude', codex: 'Codex', agy: 'Antigravity' }[provider] || provider;
+  return { error: `No signed-in ${menu} account. Add one and sign in from the account menu on the desktop.`, code: 'noAccount', provider };
 }
 
 // What planAccountMove/shouldMoveAfterState need to know about the target account.
@@ -1092,11 +1113,11 @@ accounts.onActiveAccountChanged((activeId) => {
 // answer before the CLI that sent it is restarted.
 function moveToActiveAccountIfSettled(id, state) {
   const s = sessions.get(id);
-  if (!s || !shouldMoveAfterState(accountMoveView(id, s), state, accounts.activeAccount().id, activeMoveOptions())) return;
+  if (!s || !shouldMoveAfterState(accountMoveView(id, s), state, activeAccountId(), activeMoveOptions())) return;
   setTimeout(() => {
     const cur = sessions.get(id);
     if (cur && cur.pty && !cur.respawning
-      && shouldMoveAfterState(accountMoveView(id, cur), cur.state, accounts.activeAccount().id, activeMoveOptions())) {
+      && shouldMoveAfterState(accountMoveView(id, cur), cur.state, activeAccountId(), activeMoveOptions())) {
       moveToActiveAccount(id, cur);
     }
   }, 500);
@@ -1552,6 +1573,8 @@ async function spawnPty(id, cols, rows, resume) {
   // open — a session always belongs to the repo it was created in.
   const s = sessions.get(id);
   const family = modelFamily(s && s.model);
+  const missingAccount = missingAccountFor(family);
+  if (missingAccount) throw new Error(noAccountResult(missingAccount).error);
   let exe;
   let args;
   if (family === 'codex') {
@@ -1589,10 +1612,12 @@ async function spawnPty(id, cols, rows, resume) {
     exe = await resolveClaude();
     // Every spawn runs as the account active right now; remembering which one lets
     // an account switch find the sessions still running as the old one.
+    // Families that bring their own credentials (local models, Evren, DeepSeek) may run
+    // with no Claude account; they then use ~/.claude's config but never its login.
     const account = accounts.activeAccount();
     accounts.linkSharedConfig(account);
-    if (s) s.accountId = account.id;
-    ensureFolderTrusted(sessionCwd(s), account.configDir);
+    if (s) s.accountId = account ? account.id : '';
+    ensureFolderTrusted(sessionCwd(s), account ? account.configDir : null);
     args = [...startArg, ...effortArgs(s && s.effort), ...chatgptModelArgs(s && s.model), '--settings', hookServer.hooksSettings(id)];
   }
   // An Ollama model routes the CLI through the local proxy; a Claude model through
@@ -1803,7 +1828,8 @@ bridge.handle('get-usage', async (_e, provider = 'claude') => {
     if (provider === 'agy') return await activeAgyUsage();
     if (provider !== 'claude') return null;
     // An API-key account reads its spending limit instead (null without one).
-    return await accounts.accountUsage(accounts.activeAccount());
+    const account = accounts.activeAccount();
+    return account ? await accounts.accountUsage(account) : null;
   } catch { return null; }
 });
 
@@ -1820,6 +1846,9 @@ bridge.handle('new-session', guard('creating a session', async (_e, { cols, rows
   // A GPT pick runs on the route Settings chooses (Codex CLI by default, or Claude
   // Code), whichever form the client sent — the phone may not know the setting.
   const model = gptModelIdForRoute(requestedModel, isGptViaClaudeCode(readStore()));
+  // The renderer asks for a sign-in first; this catches the phone and any other caller.
+  const missingAccount = missingAccountFor(modelFamily(model));
+  if (missingAccount) return noAccountResult(missingAccount);
   // The PROJECT, never the active tree: a session created while a worktree
   // session is selected still belongs to the project, and `repo` is what the
   // session list filters on and what per-project settings key on. Where the
@@ -2057,6 +2086,7 @@ async function resumeStoppedSession(id) {
   const s = sessions.get(id);
   if (!s) return false;
   if (s.spawning) { await s.spawning; return !!s.pty; }
+  if (missingAccountFor(modelFamily(s.model))) return false; // checked before the record changes
   s.suspended = false;
   s.archived = false;
   if (s.edits instanceof DiskBackedMap) s.edits.pin();
@@ -2103,6 +2133,9 @@ bridge.handle('resume-session', guard('restoring a session', async (_e, { id, co
   // `s.pty`. Dedupe on the in-flight promise instead — set SYNCHRONOUSLY, so the
   // second caller joins the first spawn rather than starting its own.
   if (s.spawning) { await s.spawning; return { ok: !!s.pty, repo: getRepoPath() }; }
+  // Checked before the record changes, so a refused resume leaves the session archived.
+  const missingAccount = missingAccountFor(modelFamily(s.model));
+  if (missingAccount) return { ok: false, ...noAccountResult(missingAccount) };
   s.suspended = false;
   s.archived = false;
   if (s.edits instanceof DiskBackedMap) s.edits.pin();
@@ -2139,6 +2172,8 @@ bridge.handle('resume-session', guard('restoring a session', async (_e, { id, co
 // values ride on the argv — takes effect immediately. `respawning` makes the
 // dying PTY's onExit skip teardown (see spawnPty).
 function respawnSession(id, s, context) {
+  // Without an account the replacement couldn't spawn: keep the running one instead.
+  if (missingAccountFor(modelFamily(s.model))) return;
   const cols = s.pty.cols; const rows = s.pty.rows;
   s.respawning = true;
   try { s.pty.kill(); } catch { /* already gone */ }

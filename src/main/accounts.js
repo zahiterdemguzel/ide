@@ -99,8 +99,9 @@ try {
 // switching in one window never moves another window's sessions. The store's
 // `activeId` only remembers the latest choice, so a newly opened instance starts
 // on it. Set once the store has been restored (below).
-let instanceActiveId = lib.DEFAULT_ACCOUNT_ID;
+let instanceActiveId = '';
 
+// null until the user has added an account: nothing ever runs as the plain ~/.claude login.
 function activeAccount() {
   return lib.resolveActiveAccount(loadStore(), instanceActiveId);
 }
@@ -195,9 +196,9 @@ async function apiKeyProblem(apiKey) {
   return status === 401 || status === 403 ? 'rejected' : '';
 }
 
-// The env a CLI needs to run as the account with this config folder (null: the
-// default account): its CLAUDE_CONFIG_DIR, plus ANTHROPIC_API_KEY for an API-key
-// account. Used for sessions and for the one-off `claude -p` runs.
+// The env a CLI needs to run as the account with this config folder: its
+// CLAUDE_CONFIG_DIR, plus ANTHROPIC_API_KEY for an API-key account. Used for
+// sessions and for the one-off `claude -p` runs.
 function accountEnvForConfigDir(configDir) {
   const account = configDir ? loadStore().accounts.find((a) => a.configDir === configDir) : null;
   return account ? spawnEnv(account) : lib.accountEnv({ configDir });
@@ -277,9 +278,14 @@ async function addAccount(name, options = {}) {
   seedClaudeJson(configDir);
   if (kind === lib.ACCOUNT_KIND_API_KEY) writeApiKey(configDir, apiKey);
   linkSharedConfig(account);
+  const isFirstAccount = !activeAccount();
   store.accounts.push(account);
   store.removedDirs = store.removedDirs.filter((dir) => dir !== configDir);
+  if (isFirstAccount) store.activeId = account.id;
   saveStore(store);
+  // The first account becomes this instance's account straight away, so the toolbar
+  // and usage meter follow it.
+  if (isFirstAccount) announceActiveAccount(account.id);
   return { account };
 }
 
@@ -299,16 +305,22 @@ async function setAccountApiKey(id, rawKey) {
 // folder is full of links into ~/.claude, and a recursive delete is not worth
 // the risk to the user's real config. Re-adding is a quick login away.
 function removeAccount(id) {
-  if (id === lib.DEFAULT_ACCOUNT_ID) return loadStore();
-  // Removing the active account switches back to the default one first, so open
-  // sessions move off it like any other switch.
-  if (activeAccount().id === id) setActiveAccount(lib.DEFAULT_ACCOUNT_ID);
+  // Removing the active account switches to another one first, so open sessions
+  // move off it like any other switch. The last account leaves none active: new
+  // sessions then wait for a sign-in.
+  const current = activeAccount();
+  if (current && current.id === id) {
+    const next = lib.nextActiveAfterRemoval(loadStore(), id);
+    if (next) setActiveAccount(next.id);
+  }
   const store = loadStore();
   const removed = store.accounts.find((a) => a.id === id);
   store.accounts = store.accounts.filter((a) => a.id !== id);
   // Remembered so startup recovery doesn't bring it back from its folder.
   if (removed && removed.configDir) store.removedDirs = [...store.removedDirs, removed.configDir];
+  if (store.activeId === id) store.activeId = '';
   saveStore(store);
+  if (instanceActiveId === id) announceActiveAccount('');
   return store;
 }
 
@@ -336,15 +348,21 @@ function onActiveAccountChanged(cb) { activeListeners.add(cb); }
 
 function setActiveAccount(id) {
   const store = loadStore();
-  if (!store.accounts.some((a) => a.id === id) || activeAccount().id === id) return activeAccount().id;
-  instanceActiveId = id;
+  const current = activeAccount();
+  if (!store.accounts.some((a) => a.id === id) || (current && current.id === id)) return current ? current.id : '';
   store.activeId = id;
   saveStore(store);
+  announceActiveAccount(id);
+  return id;
+}
+
+// Makes `id` this instance's account ('' for none) and tells the listeners and the toolbar.
+function announceActiveAccount(id) {
+  instanceActiveId = id;
   for (const cb of activeListeners) {
     try { cb(id); } catch (err) { console.error('[accounts] active-change listener failed', err); }
   }
   sendToRenderer('account-changed', { activeId: id });
-  return id;
 }
 
 // `claude auth status --json` run as the account: whether it is signed in, and as
@@ -408,7 +426,7 @@ async function describeAccounts({ recheck = false } = {}) {
     return { ...status, loggedIn: state === 'ok', login: state, loginStamp };
   }));
   return {
-    activeId: lib.resolveActiveAccount(store, instanceActiveId).id,
+    activeId: lib.resolveActiveAccount(store, instanceActiveId)?.id || '',
     accounts: store.accounts.map((a, i) => ({
       id: a.id, name: a.name, configDir: a.configDir, autoSwitch: a.autoSwitch !== false, kind: a.kind, ...results[i],
     })),

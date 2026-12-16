@@ -6,8 +6,8 @@
 //
 // Evren entries are API keys, stored encrypted (safeStorage) in the list itself.
 // Codex entries are CODEX_HOME folders under ~/.codex-accounts, each holding the
-// login `codex login` wrote there; the built-in default entry is the user's own
-// ~/.codex. Sessions always run in the default config — only credentials differ.
+// login `codex login` wrote there. There is no built-in entry: the plain ~/.codex
+// login is never used. Sessions still run in ~/.codex's config — only credentials differ.
 
 const { ipcMain, safeStorage } = require('electron');
 const { execFile } = require('child_process');
@@ -26,7 +26,6 @@ const lib = require('./provider-accounts-lib');
 const STORE_ROOT = path.join(os.homedir(), '.claude-accounts');
 const STORE_PATH = path.join(STORE_ROOT, 'providers.json');
 const CODEX_ACCOUNTS_ROOT = path.join(os.homedir(), '.codex-accounts');
-const DEFAULT_CODEX_HOME = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
 const AGY_ACCOUNTS_ROOT = path.join(os.homedir(), '.agy-accounts');
 const DEFAULT_AGY_DIR = path.join(os.homedir(), '.gemini', 'antigravity-cli');
 const SHARED_AGY_ENTRIES = ['conversations', 'brain', 'settings.json', 'mcp', 'builtin', 'annotations'];
@@ -51,14 +50,14 @@ const instanceActiveId = Object.fromEntries(
   Object.entries(loadStore()).map(([provider, state]) => [provider, state.activeId]),
 );
 
-function defaultHomeEntry(provider, store) {
-  const homeDir = provider === lib.PROVIDER_CODEX ? DEFAULT_CODEX_HOME : '';
-  return { id: lib.DEFAULT_ENTRY_ID, name: (store[provider] && store[provider].defaultName) || 'Default', homeDir };
+// The account this instance runs `provider` as; null until one has been added.
+function activeEntry(provider) {
+  return lib.resolveActiveEntry(loadStore(), provider, instanceActiveId[provider]);
 }
 
-function activeEntry(provider) {
-  const store = loadStore();
-  return lib.resolveActiveEntry(store, provider, instanceActiveId[provider], defaultHomeEntry(provider, store));
+// Whether `provider` has an account to run sessions as (the spawn gate in sessions.js).
+function hasActiveEntry(provider) {
+  return !!activeEntry(provider);
 }
 
 // --- API-key providers (Evren, DeepSeek) ---
@@ -204,8 +203,8 @@ async function activeCodexUsage() {
   return login ? fetchCodexUsage(login) : null;
 }
 
-// The credentials the proxy sends for the active Codex account; null leaves the
-// session's own in place (no usable login: better its own than a refusal).
+// The credentials the proxy sends for the active Codex account; null when there is
+// no usable one, which the proxy refuses rather than letting ~/.codex's own login through.
 async function activeCodexCredentials() {
   const entry = activeEntry(lib.PROVIDER_CODEX);
   if (!entry) return null;
@@ -228,13 +227,13 @@ function addCodexAccount(name) {
   const entry = { id: crypto.randomUUID(), name: displayName, homeDir };
   codex.entries.push(entry);
   saveStore(store);
+  adoptIfFirst(lib.PROVIDER_CODEX, entry.id);
   return { entry: { id: entry.id } };
 }
 
 // The shell argv + env that signs a Codex account in, for an embedded terminal.
 function codexLoginCommand(id) {
-  const entry = id === lib.DEFAULT_ENTRY_ID ? defaultHomeEntry(lib.PROVIDER_CODEX, loadStore())
-    : loadStore()[lib.PROVIDER_CODEX].entries.find((e) => e.id === id);
+  const entry = loadStore()[lib.PROVIDER_CODEX].entries.find((e) => e.id === id);
   if (!entry) return null;
   return { args: codexAuthArgs(), env: { CODEX_HOME: entry.homeDir } };
 }
@@ -298,38 +297,12 @@ async function activeAgyUsage() {
 }
 
 const AGY_TOKEN_FILE = 'antigravity-oauth-token';
-const AGY_CREDENTIAL_TARGET = 'gemini:antigravity';
 const AGY_TOKEN_MARGIN_MS = 5 * 60 * 1000;
 
-// agy keeps the default login in the OS credential store unless forced to a file
-// (added accounts are). Windows only: elsewhere the default login reads as none and
-// the session's own token passes through the proxy.
-function readAgyCredentialStore() {
-  if (process.platform !== 'win32') return Promise.resolve(null);
-  const script = `$ErrorActionPreference='Stop'
-Add-Type -TypeDefinition @"
-using System; using System.Runtime.InteropServices;
-public static class IdeCred {
-  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] public struct C { public int Flags; public int Type; public string TargetName; public string Comment; public long LastWritten; public int BlobSize; public IntPtr Blob; public int Persist; public int AttributeCount; public IntPtr Attributes; public string TargetAlias; public string UserName; }
-  [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool CredReadW(string t, int type, int flags, out IntPtr p);
-  [DllImport("advapi32.dll")] static extern void CredFree(IntPtr p);
-  public static string Read(string t) { IntPtr p; if (!CredReadW(t, 1, 0, out p)) return ""; try { var c = (C)Marshal.PtrToStructure(p, typeof(C)); var b = new byte[c.BlobSize]; Marshal.Copy(c.Blob, b, 0, b.Length); return Convert.ToBase64String(b); } finally { CredFree(p); } }
-}
-"@
-[IdeCred]::Read('${AGY_CREDENTIAL_TARGET}')`;
-  return new Promise((resolve) => {
-    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { timeout: 20000, windowsHide: true }, (err, stdout) => {
-      if (err || !String(stdout).trim()) { resolve(null); return; }
-      try { resolve(JSON.parse(Buffer.from(String(stdout).trim(), 'base64').toString('utf8'))); }
-      catch { resolve(null); }
-    });
-  });
-}
-
+// Added accounts keep their login in a file (AGY_CLI_FORCE_FILE_TOKEN_STORAGE, see agyAccountEnv).
 async function readAgyStoredToken(entry) {
-  const dir = entry.homeDir ? path.join(entry.homeDir, '.gemini', 'antigravity-cli') : DEFAULT_AGY_DIR;
-  try { return JSON.parse(fs.readFileSync(path.join(dir, AGY_TOKEN_FILE), 'utf8')); } catch {}
-  return entry.homeDir ? null : readAgyCredentialStore();
+  const dir = path.join(entry.homeDir, '.gemini', 'antigravity-cli');
+  try { return JSON.parse(fs.readFileSync(path.join(dir, AGY_TOKEN_FILE), 'utf8')); } catch { return null; }
 }
 
 // entry id -> { login, pending }: the credential store read spawns PowerShell, so a
@@ -347,8 +320,8 @@ async function readAgyCredentials(entry) {
   return login && !login.expired ? login : null;
 }
 
-// The credentials the proxy sends for the active Antigravity account; null leaves the
-// session's own in place. `refused` drops a cached token the API just turned down.
+// The credentials the proxy sends for the active Antigravity account; null when there
+// is no usable one, which the proxy refuses. `refused` drops a cached token the API just turned down.
 function activeAgyCredentials({ refused = false } = {}) {
   const entry = activeEntry(lib.PROVIDER_AGY);
   if (!entry) return Promise.resolve(null);
@@ -375,15 +348,15 @@ function addAgyAccount(name) {
   const entry = { id: crypto.randomUUID(), name: displayName, homeDir };
   agy.entries.push(entry);
   saveStore(store);
+  adoptIfFirst(lib.PROVIDER_AGY, entry.id);
   return { entry: { id: entry.id } };
 }
 
 function agyLoginCommand(id) {
   const store = loadStore();
-  const entry = id === lib.DEFAULT_ENTRY_ID ? defaultHomeEntry(lib.PROVIDER_AGY, store)
-    : store[lib.PROVIDER_AGY].entries.find((e) => e.id === id);
+  const entry = store[lib.PROVIDER_AGY].entries.find((e) => e.id === id);
   if (!entry) return null;
-  if (entry.homeDir) linkAgySharedConfig(entry.homeDir);
+  linkAgySharedConfig(entry.homeDir);
   return { args: lib.agyAuthArgs(), env: lib.agyAccountEnv(entry) };
 }
 
@@ -398,7 +371,7 @@ function agySpawnAccountEnv() {
 async function describeProvider(provider) {
   const store = loadStore();
   const state = store[provider];
-  const active = lib.resolveActiveEntry(store, provider, instanceActiveId[provider], defaultHomeEntry(provider, store));
+  const active = lib.resolveActiveEntry(store, provider, instanceActiveId[provider]);
   const activeId = active ? active.id : '';
   if (lib.API_KEY_PROVIDERS.includes(provider)) {
     const entries = await Promise.all(state.entries.map(async (e) => {
@@ -411,7 +384,7 @@ async function describeProvider(provider) {
     return { provider, activeId, entries };
   }
   if (provider === lib.PROVIDER_AGY) {
-    const entries = await Promise.all([defaultHomeEntry(provider, store), ...state.entries].map(async (e) => {
+    const entries = await Promise.all(state.entries.map(async (e) => {
       const login = await readAgyLogin(e);
       const usage = login ? await fetchAgyUsage(e) : null;
       return {
@@ -421,7 +394,7 @@ async function describeProvider(provider) {
     }));
     return { provider, activeId, entries };
   }
-  const entries = await Promise.all([defaultHomeEntry(provider, store), ...state.entries].map(async (e) => {
+  const entries = await Promise.all(state.entries.map(async (e) => {
     const login = readCodexLogin(e.homeDir);
     const usable = !!login && (!login.expired || login.hasRefreshToken);
     // An expired token can't be used for the reading; the sign-in prompt shows instead.
@@ -434,10 +407,14 @@ async function describeProvider(provider) {
   return { provider, activeId, entries };
 }
 
+// The first account added to a provider becomes active at once: there is no other to run as.
+function adoptIfFirst(provider, id) {
+  if (loadStore()[provider].entries.length === 1) setActive(provider, id);
+}
+
 function setActive(provider, id) {
   const store = loadStore();
-  const known = (id === lib.DEFAULT_ENTRY_ID && lib.HOME_PROVIDERS.includes(provider))
-    || store[provider].entries.some((e) => e.id === id);
+  const known = store[provider].entries.some((e) => e.id === id);
   if (!known || instanceActiveId[provider] === id) return instanceActiveId[provider];
   instanceActiveId[provider] = id;
   store[provider].activeId = id;
@@ -447,10 +424,10 @@ function setActive(provider, id) {
 }
 
 function removeEntry(provider, id) {
-  if (id === lib.DEFAULT_ENTRY_ID) return;
   const store = loadStore();
   store[provider].entries = store[provider].entries.filter((e) => e.id !== id);
-  if (store[provider].activeId === id) store[provider].activeId = lib.HOME_PROVIDERS.includes(provider) ? lib.DEFAULT_ENTRY_ID : (store[provider].entries[0]?.id || '');
+  // The next account takes over; removing the last one leaves none (sessions then need a sign-in).
+  if (store[provider].activeId === id) store[provider].activeId = store[provider].entries[0]?.id || '';
   saveStore(store);
   // The folder (and its login) stays on disk, like removed Claude accounts: re-adding is a sign-in away.
   if (instanceActiveId[provider] === id) {
@@ -463,11 +440,6 @@ function renameEntry(provider, id, name) {
   const trimmed = String(name || '').trim();
   if (!trimmed) return;
   const store = loadStore();
-  if (lib.HOME_PROVIDERS.includes(provider) && id === lib.DEFAULT_ENTRY_ID) {
-    store[provider].defaultName = trimmed;
-    saveStore(store);
-    return;
-  }
   const entry = store[provider].entries.find((e) => e.id === id);
   if (entry) { entry.name = trimmed; saveStore(store); }
 }
@@ -488,5 +460,5 @@ ipcMain.handle('providers-login-command', (_e, arg) => {
 
 module.exports = {
   activeEvrenCredentials, activeCodexCredentials, activeDeepseekCredentials, agySpawnAccountEnv,
-  activeCodexUsage, activeAgyUsage, activeAgyCredentials,
+  activeCodexUsage, activeAgyUsage, activeAgyCredentials, hasActiveEntry,
 };

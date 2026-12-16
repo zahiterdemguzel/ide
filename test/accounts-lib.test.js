@@ -6,16 +6,15 @@ const crypto = require('crypto');
 const path = require('path');
 const lib = require('../src/main/accounts-lib');
 
-test('normalizeAccountStore: an empty or broken store is just the default account', () => {
-  for (const raw of [null, undefined, {}, { accounts: 'nope' }, { activeId: 'ghost' }]) {
+test('normalizeAccountStore: an empty or broken store has no account at all', () => {
+  for (const raw of [null, undefined, {}, { accounts: 'nope' }, { activeId: 'ghost' }, { activeId: 'default' }]) {
     const store = lib.normalizeAccountStore(raw);
-    assert.deepEqual(store.accounts.map((a) => a.id), ['default']);
-    assert.equal(store.activeId, 'default');
-    assert.equal(store.accounts[0].configDir, null);
+    assert.deepEqual(store.accounts, []);
+    assert.equal(store.activeId, '');
   }
 });
 
-test('normalizeAccountStore: keeps valid extra accounts, drops duplicates and folderless ones', () => {
+test('normalizeAccountStore: keeps valid accounts, drops duplicates, folderless ones and the old built-in default', () => {
   const store = lib.normalizeAccountStore({
     activeId: 'work',
     defaultName: 'Personal',
@@ -28,30 +27,40 @@ test('normalizeAccountStore: keeps valid extra accounts, drops duplicates and fo
     ],
   });
   assert.deepEqual(store.accounts, [
-    { id: 'default', name: 'Personal', configDir: null, autoSwitch: true, kind: 'claude' },
     { id: 'work', name: 'Work', configDir: '/h/.claude-accounts/work', autoSwitch: true, kind: 'claude' },
     { id: 'noname', name: 'noname', configDir: '/h/.claude-accounts/noname', autoSwitch: true, kind: 'claude' },
   ]);
   assert.equal(store.activeId, 'work');
 });
 
-test('serializeAccountStore round-trips through normalizeAccountStore', () => {
+test('normalizeAccountStore: a store left on the old default account starts on its first real one', () => {
   const store = lib.normalizeAccountStore({
-    activeId: 'b', defaultName: 'Home',
-    accounts: [{ id: 'b', name: 'B', configDir: '/b' }],
+    activeId: 'default', defaultName: 'Home', defaultAutoSwitch: false,
+    accounts: [{ id: 'b', name: 'B', configDir: '/b' }, { id: 'c', name: 'C', configDir: '/c' }],
   });
-  assert.deepEqual(lib.normalizeAccountStore(lib.serializeAccountStore(store)), store);
+  assert.equal(store.activeId, 'b');
+  assert.equal(lib.serializeAccountStore(store).defaultName, undefined);
 });
 
-test('normalizeAccountStore: auto-switch is allowed unless turned off, for the default account too', () => {
+test('serializeAccountStore round-trips through normalizeAccountStore, keeping every account', () => {
   const store = lib.normalizeAccountStore({
-    defaultAutoSwitch: false,
+    activeId: 'b',
+    accounts: [{ id: 'a', name: 'A', configDir: '/a' }, { id: 'b', name: 'B', configDir: '/b' }],
+  });
+  assert.deepEqual(lib.serializeAccountStore(store).accounts.map((a) => a.id), ['a', 'b']);
+  assert.deepEqual(lib.normalizeAccountStore(lib.serializeAccountStore(store)), store);
+  const empty = lib.normalizeAccountStore(null);
+  assert.deepEqual(lib.normalizeAccountStore(lib.serializeAccountStore(empty)), empty);
+});
+
+test('normalizeAccountStore: auto-switch is allowed unless turned off', () => {
+  const store = lib.normalizeAccountStore({
     accounts: [
       { id: 'sparing', name: 'Sparing', configDir: '/s', autoSwitch: false },
       { id: 'legacy', name: 'Legacy', configDir: '/l' },
     ],
   });
-  assert.deepEqual(store.accounts.map((a) => a.autoSwitch), [false, false, true]);
+  assert.deepEqual(store.accounts.map((a) => a.autoSwitch), [false, true]);
   assert.deepEqual(lib.normalizeAccountStore(lib.serializeAccountStore(store)), store);
 });
 
@@ -76,8 +85,7 @@ test('credential and config paths follow the account folder', () => {
   assert.equal(lib.claudeJsonPathFor('/a', '/h'), path.join('/a', '.claude.json'));
 });
 
-test('accountEnv: only an extra account sets CLAUDE_CONFIG_DIR', () => {
-  assert.deepEqual(lib.accountEnv({ id: 'default', configDir: null }), {});
+test('accountEnv: an account sets CLAUDE_CONFIG_DIR, no account sets nothing', () => {
   assert.deepEqual(lib.accountEnv({ id: 'w', configDir: '/w' }), { CLAUDE_CONFIG_DIR: '/w' });
   assert.deepEqual(lib.accountEnv(null), {});
 });
@@ -115,10 +123,38 @@ test('shouldMoveAfterState: a session behind the account proxy never restarts', 
   assert.equal(lib.shouldMoveAfterState(s, 'completed', 'work'), false);
 });
 
-test('resolveActiveAccount: the instance choice, or the default once that account is gone', () => {
+test('resolveActiveAccount: the instance choice, the first account once that one is gone, null with none', () => {
   const store = lib.normalizeAccountStore({ accounts: [{ id: 'work', name: 'Work', configDir: '/w' }] });
   assert.equal(lib.resolveActiveAccount(store, 'work').id, 'work');
-  assert.equal(lib.resolveActiveAccount(store, 'removed-elsewhere').id, 'default');
+  assert.equal(lib.resolveActiveAccount(store, 'removed-elsewhere').id, 'work');
+  assert.equal(lib.resolveActiveAccount(lib.normalizeAccountStore(null), ''), null);
+  assert.equal(lib.resolveActiveAccount(lib.normalizeAccountStore(null), 'default'), null);
+});
+
+test('planAccountMove: nothing moves once no account is left', () => {
+  const sessions = [{ id: 'idle', live: true, family: 'claude', accountId: 'gone', state: 'completed' }];
+  assert.deepEqual(lib.planAccountMove(sessions, ''), { now: [], later: [] });
+  assert.equal(lib.shouldMoveAfterState(sessions[0], 'completed', ''), false);
+});
+
+test('the fallback account is a claude.ai login before an API key, which bills per token', () => {
+  const store = lib.normalizeAccountStore({
+    activeId: 'default',
+    accounts: [{ id: 'key', name: 'Key', configDir: '/k', kind: 'apiKey' }, { id: 'sub', name: 'Sub', configDir: '/s' }],
+  });
+  assert.equal(store.activeId, 'sub');
+  assert.equal(lib.resolveActiveAccount(store, 'gone').id, 'sub');
+  assert.equal(lib.nextActiveAfterRemoval(store, 'sub').id, 'key');
+});
+
+test('nextActiveAfterRemoval: another account, or none once the last one goes', () => {
+  const store = lib.normalizeAccountStore({
+    accounts: [{ id: 'a', name: 'A', configDir: '/a' }, { id: 'b', name: 'B', configDir: '/b' }],
+  });
+  assert.equal(lib.nextActiveAfterRemoval(store, 'a').id, 'b');
+  assert.equal(lib.nextActiveAfterRemoval(store, 'b').id, 'a');
+  const single = lib.normalizeAccountStore({ accounts: [{ id: 'a', name: 'A', configDir: '/a' }] });
+  assert.equal(lib.nextActiveAfterRemoval(single, 'a'), null);
 });
 
 test('shouldMoveAfterState: a deferred session moves once it settles', () => {
@@ -159,8 +195,8 @@ test('recoverAccounts: re-adds signed-in folders the list lost, nothing else', (
     { folderName: 'never', configDir: '/r/never', signedIn: false, claudeJson: null },
   ];
   const next = lib.recoverAccounts(store, folders);
-  assert.deepEqual(next.accounts.map((a) => a.id), ['default', 'kept', 'dir-lost']);
-  assert.equal(next.accounts[2].name, 'Lost Org');
+  assert.deepEqual(next.accounts.map((a) => a.id), ['kept', 'dir-lost']);
+  assert.equal(next.accounts[1].name, 'Lost Org');
   assert.equal(next.activeId, 'kept');
   // Idempotent: a second pass finds nothing new and hands back the same store.
   assert.equal(lib.recoverAccounts(next, folders), next);
@@ -184,7 +220,7 @@ test('normalizeAccountStore: keeps the API-key kind, anything else reads as a Cl
       { id: 'odd', name: 'Odd', configDir: '/x', kind: 'weird' },
     ],
   });
-  assert.deepEqual(store.accounts.map((a) => a.kind), ['claude', 'apiKey', 'claude', 'claude']);
+  assert.deepEqual(store.accounts.map((a) => a.kind), ['apiKey', 'claude', 'claude']);
   assert.deepEqual(lib.normalizeAccountStore(lib.serializeAccountStore(store)), store);
 });
 
@@ -252,6 +288,6 @@ test('recoverAccounts: a lost API-key folder comes back as an API-key account', 
   const recovered = lib.recoverAccounts(store, [
     { folderName: 'billing', configDir: '/r/billing', signedIn: false, hasApiKey: true, claudeJson: null },
   ]);
-  assert.equal(recovered.accounts[1].kind, 'apiKey');
-  assert.equal(recovered.accounts[1].configDir, '/r/billing');
+  assert.equal(recovered.accounts[0].kind, 'apiKey');
+  assert.equal(recovered.accounts[0].configDir, '/r/billing');
 });

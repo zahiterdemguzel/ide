@@ -8,7 +8,7 @@ import { openDialog } from './shared/dialog.js';
 import { showArmHint, hideArmHint } from './shared/arm-hint.js';
 import { showWarning } from './shared/warn.js';
 import { ensureClaude, ensureCodex } from './claude-setup.js';
-import { ensureEvrenKey, ensureDeepseekKey } from './accounts.js';
+import { ensureSignedInAccount } from './accounts.js';
 import { isCompletionTransition, playNotification } from './shared/notify.js';
 import { compileQuery, matchesTerms } from './shared/name-match.js';
 import { nextSessionId } from './shared/session-cycle.js';
@@ -1139,10 +1139,16 @@ function rebuildTerminalUI(s) {
 
 function resumeSessionUI(s) {
   if (s.resuming || !s.suspended) return s.resuming;
-  const term = rebuildTerminalUI(s);
-  s.resuming = window.api.resumeSession(s.id, { cols: term.cols || 80, rows: term.rows || 24 })
-    .finally(() => { s.resuming = null; });
+  s.resuming = resumeSignedIn(s).finally(() => { s.resuming = null; });
   return s.resuming;
+}
+
+// A resumed session runs as an account too: with none signed in, ask first and leave
+// the archived placeholder in place if the user backs out.
+async function resumeSignedIn(s) {
+  if (modelFamily(s.model) !== 'ollama' && !(await ensureSignedInAccount(s.model))) return { ok: false };
+  const term = rebuildTerminalUI(s);
+  return window.api.resumeSession(s.id, { cols: term.cols || 80, rows: term.rows || 24 });
 }
 
 // Build the sidebar row (dot + label + restore/close buttons) and wire its
@@ -1252,9 +1258,9 @@ export async function newSession(opts = {}) {
     openDialog({ title: 'Antigravity', body: t('agy.notInstalled'), buttons: [{ label: t('warn.ok'), value: true, variant: 'primary' }] });
     return;
   }
-  // An evren: model needs an Evren API key; the add-key dialog opens when there is none.
-  if (modelFamily(model) === 'evren' && !(await ensureEvrenKey())) return;
-  if (modelFamily(model) === 'deepseek' && !(await ensureDeepseekKey())) return;
+  // Every provider but local models needs a signed-in account (or a saved key): with
+  // none, the add-account or add-key dialog opens first, and closing it means "not now".
+  if (modelFamily(model) !== 'ollama' && !(await ensureSignedInAccount(model))) return;
   const subagentModel = opts.subagentModel || getSubagentModel();
   // Worktree mode: ask what to skip, then keep a progress dialog up for the whole
   // copy. `forceMainTree` is how the merge-conflict hand-off (and anything else
@@ -1275,6 +1281,11 @@ export async function newSession(opts = {}) {
   // the half-built tree back, so there is nothing to report. (`canceled` is the
   // session being closed mid-copy; `code === 'canceled'` is the dialog's Cancel.)
   if (res && (res.canceled || res.code === 'canceled')) return;
+  // Main refuses a session whose provider has no account (a sign-in elsewhere was undone meanwhile).
+  if (res && res.code === 'noAccount') {
+    await noticeDialog({ title: t('accounts.noAccountTitle'), message: t('accounts.noAccountBody') });
+    return;
+  }
   if (res && res.error && !res.id) {
     await noticeDialog({ title: t('worktree.createFailedTitle'), message: res.error });
     return;

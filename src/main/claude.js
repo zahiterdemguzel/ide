@@ -75,9 +75,16 @@ function* credsCandidates(configDir) {
   yield readKeychainCreds(service, null);
 }
 
+// Stands in for a config folder when no account has been added. A null folder would
+// mean the plain ~/.claude login, which the IDE never uses: every reader below
+// answers "no login" for it instead.
+const NO_ACCOUNT = Symbol('no account');
+
 // Required lazily: accounts.js needs Electron and itself requires this file.
 function activeConfigDir() {
-  try { return require('./accounts').activeAccount().configDir; } catch { return null; }
+  let account = null;
+  try { account = require('./accounts').activeAccount(); } catch {}
+  return account ? account.configDir : NO_ACCOUNT;
 }
 
 // The env that runs the CLI as the account with this config folder — including
@@ -87,11 +94,13 @@ function cliAccountEnv(configDir) {
 }
 
 function readOauthToken(configDir = activeConfigDir()) {
+  if (configDir === NO_ACCOUNT) return null;
   return pickOauthToken(credsCandidates(configDir), Date.now());
 }
 
 // The account's stored login, expired or not (see pickOauthCreds), or null.
 function readOauthCreds(configDir = activeConfigDir()) {
+  if (configDir === NO_ACCOUNT) return null;
   return pickOauthCreds(credsCandidates(configDir), Date.now());
 }
 
@@ -106,6 +115,7 @@ function readKeychainCredsAsync(service, account) {
 }
 
 async function readOauthCredsAsync(configDir = activeConfigDir()) {
+  if (configDir === NO_ACCOUNT) return null;
   const blobs = [];
   try { blobs.push(fs.readFileSync(credentialsPathFor(configDir, os.homedir()), 'utf8')); } catch {}
   if (process.platform !== 'darwin') return pickOauthCreds(blobs, Date.now());
@@ -311,6 +321,12 @@ const DEFAULT_CLI_SYSTEM = `${CC_IDENTITY} ${OUTPUT_RULE}`;
 // `envOverrides` points the CLI elsewhere (e.g. GPT through the account proxy); a proxy
 // token there must not lose to an API-key account's ANTHROPIC_API_KEY.
 async function runCli(prompt, { model = 'haiku', systemPrompt = DEFAULT_CLI_SYSTEM, signal, configDir = activeConfigDir(), envOverrides } = {}) {
+  // No account: nothing to run as, unless the caller points the CLI at another
+  // provider's credentials (envOverrides), which needs no Claude login.
+  if (configDir === NO_ACCOUNT) {
+    if (!envOverrides) return null;
+    configDir = null;
+  }
   const exe = await resolveClaude();
   if (signal?.aborted) return null;
   return new Promise((resolve) => {
@@ -428,6 +444,7 @@ function probeOauthToken(token) {
 // usable OAuth token or the call fails — the renderer hides the meter on null.
 // `configDir` picks the account (default: the active one).
 async function readUsage(configDir = activeConfigDir()) {
+  if (configDir === NO_ACCOUNT) return null;
   const token = await readOauthTokenAsync(configDir);
   return token ? fetchUsage(token) : null;
 }

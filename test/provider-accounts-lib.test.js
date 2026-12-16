@@ -47,15 +47,35 @@ test('normalizeProviderStore keeps valid entries and falls back to a known activ
   assert.equal(store.codex.activeId, 'c1');
   assert.equal(store.codex.entries.length, 1);
   assert.equal(lib.normalizeProviderStore(null).evren.activeId, '');
-  assert.equal(lib.normalizeProviderStore(null).codex.activeId, 'default');
+  assert.equal(lib.normalizeProviderStore(null).codex.activeId, '');
+  // A store left on the removed built-in account starts on its first real one.
+  assert.equal(lib.normalizeProviderStore({ codex: { activeId: 'default', defaultName: 'Home', entries: [{ id: 'c1', name: 'Work', homeDir: '/h' }] } }).codex.activeId, 'c1');
 });
 
-test('resolveActiveEntry falls back to the default Codex account when the chosen one is gone', () => {
-  const store = lib.normalizeProviderStore({ codex: { entries: [{ id: 'c1', name: 'Work', homeDir: '/h' }] } });
-  const fallback = { id: 'default', name: 'Default', homeDir: '/home/.codex' };
-  assert.equal(lib.resolveActiveEntry(store, 'codex', 'c1', fallback).id, 'c1');
-  assert.equal(lib.resolveActiveEntry(store, 'codex', 'removed', fallback), fallback);
+test('resolveActiveEntry: the chosen account, the first one once it is gone, null with none', () => {
+  const store = lib.normalizeProviderStore({ codex: { entries: [{ id: 'c1', name: 'Work', homeDir: '/h' }, { id: 'c2', name: 'Home', homeDir: '/h2' }] } });
+  assert.equal(lib.resolveActiveEntry(store, 'codex', 'c2').id, 'c2');
+  assert.equal(lib.resolveActiveEntry(store, 'codex', 'removed').id, 'c1');
+  assert.equal(lib.resolveActiveEntry(store, 'codex', 'default').id, 'c1');
+  assert.equal(lib.resolveActiveEntry(lib.normalizeProviderStore(null), 'codex', 'default'), null);
   assert.equal(lib.resolveActiveEntry(store, 'evren', 'none'), null);
+});
+
+test('refusesWithoutAccount: login providers never fall back to the plain login', () => {
+  assert.equal(lib.refusesWithoutAccount('codex', null), true);
+  assert.equal(lib.refusesWithoutAccount('agy', null), true);
+  assert.equal(lib.refusesWithoutAccount('codex', { accessToken: 't' }), false);
+  // Key providers have no plain login to leak; a missing key fails upstream on its own.
+  assert.equal(lib.refusesWithoutAccount('evren', null), false);
+  assert.equal(lib.refusesWithoutAccount('deepseek', null), false);
+});
+
+test('accountProviderForFamily: which account menu a session needs a sign-in from', () => {
+  assert.equal(lib.accountProviderForFamily('claude'), 'claude');
+  assert.equal(lib.accountProviderForFamily('codex'), 'codex');
+  assert.equal(lib.accountProviderForFamily('chatgpt'), 'codex');
+  assert.equal(lib.accountProviderForFamily('agy'), 'agy');
+  for (const family of ['ollama', 'evren', 'deepseek']) assert.equal(lib.accountProviderForFamily(family), '');
 });
 
 test('codexLoginFromAuth reads token, account id, expiry and email', () => {
@@ -199,21 +219,20 @@ test('a GPT session keeps its claude.ai login (so /voice works) and only falls b
   assert.equal(chatgptSpawnEnv({ port: 7, model: 'chatgpt:sol' }).ANTHROPIC_AUTH_TOKEN, 'chatgpt-via-account-proxy');
 });
 
-test('Antigravity accounts normalize, default to built-in, and fall back when removed', () => {
+test('Antigravity accounts normalize with no built-in account and fall back to the first when removed', () => {
   const store = lib.normalizeProviderStore({
     agy: { activeId: 'a1', defaultName: 'Personal', entries: [{ id: 'a1', name: 'Work', homeDir: '/h/agy-work' }, { id: 'default', homeDir: '/x' }] },
   });
   assert.equal(store.agy.activeId, 'a1');
-  assert.equal(store.agy.defaultName, 'Personal');
+  assert.equal(store.agy.defaultName, undefined);
   assert.deepEqual(store.agy.entries, [{ id: 'a1', name: 'Work', homeDir: '/h/agy-work' }]);
-  assert.equal(lib.normalizeProviderStore(null).agy.activeId, 'default');
-  const fallback = { id: 'default', name: 'Personal', homeDir: '' };
-  assert.equal(lib.resolveActiveEntry(store, 'agy', 'a1', fallback).id, 'a1');
-  assert.equal(lib.resolveActiveEntry(store, 'agy', 'gone', fallback), fallback);
+  assert.equal(lib.normalizeProviderStore(null).agy.activeId, '');
+  assert.equal(lib.resolveActiveEntry(store, 'agy', 'a1').id, 'a1');
+  assert.equal(lib.resolveActiveEntry(store, 'agy', 'gone').id, 'a1');
+  assert.equal(lib.resolveActiveEntry(lib.normalizeProviderStore(null), 'agy', ''), null);
 });
 
-test('agyAccountEnv leaves the default account untouched and isolates extra accounts with file token storage', () => {
-  assert.deepEqual(lib.agyAccountEnv({ id: 'default', homeDir: '' }, 'win32'), {});
+test('agyAccountEnv isolates every account with file token storage, and sets nothing without one', () => {
   assert.deepEqual(lib.agyAccountEnv(null, 'darwin'), {});
   const winEnv = lib.agyAccountEnv({ id: 'a1', homeDir: 'C:\\agy\\work' }, 'win32');
   assert.equal(winEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, '1');
