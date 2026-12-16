@@ -680,6 +680,8 @@ export default {
     'settings.customModels.install': 'Installieren',
     'settings.customModels.installing': 'Wird installiert…',
     'settings.customModels.installFailed': 'Installation fehlgeschlagen',
+    'settings.customModels.cancel': 'Abbrechen',
+    'settings.customModels.cancelled': 'Abgebrochen',
     'settings.customModels.uninstall': 'Deinstallieren',
     'settings.customModels.uninstallConfirm': '„{name}“ entfernen? Die Modelldateien werden gelöscht.',
     'settings.customModels.removeAll': 'Alle Daten lokaler Modelle entfernen',

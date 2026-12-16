@@ -96,9 +96,11 @@ bridge.handle('ollama-pull', async (_e, name) => {
   const target = resolvePullTarget(name);
   if (!target) return { error: 'unknown model — pick one from the list or paste a GGUF URL' };
   try {
-    await engine.pull(target.source, target.name, (prog) => {
+    const { cancelled } = await engine.pull(target.source, target.name, (prog) => {
       if (prog) sendToRenderer('ollama-pull-progress', { name: target.name, ...prog });
     });
+    // Nothing was installed, so no models-changed push; the renderer resets the row.
+    if (cancelled) return { cancelled: true };
     sendToRenderer('ollama-models-changed', {});
     return { ok: true };
   } catch (err) { return report(`pulling ${target.name}`, err); }

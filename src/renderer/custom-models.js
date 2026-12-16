@@ -58,8 +58,17 @@ function catalogRow(m) {
   const fill = document.createElement('div');
   fill.className = 'cm-progress-fill';
   bar.appendChild(fill);
-  btn.onclick = () => install(m.name, btn, bar, fill);
-  action.append(btn, bar);
+  const cancelBtn = document.createElement('button');
+  cancelBtn.className = 'cm-cancel-btn';
+  cancelBtn.textContent = t('settings.customModels.cancel');
+  cancelBtn.hidden = true;
+  const note = document.createElement('span');
+  note.className = 'cm-row-note';
+  note.hidden = true;
+  const controls = { btn, bar, fill, cancelBtn, note };
+  btn.onclick = () => install(m.name, controls);
+  cancelBtn.onclick = () => cancelInstall(m.name, controls);
+  action.append(note, btn, bar, cancelBtn);
 
   row.append(info, action);
   return row;
@@ -89,21 +98,41 @@ function installedRow(m) {
   return row;
 }
 
-async function install(name, btn, bar, fill) {
-  btn.disabled = true;
-  btn.textContent = t('settings.customModels.installing');
-  bar.hidden = false;
-  fill.style.width = '0%';
+// Toggle a catalog row between its idle (Install) and downloading (progress +
+// Cancel) looks.
+function showInstalling(controls, installing) {
+  const { btn, bar, fill, cancelBtn, note } = controls;
+  btn.disabled = installing;
+  btn.textContent = t(installing ? 'settings.customModels.installing' : 'settings.customModels.install');
+  bar.hidden = !installing;
+  cancelBtn.hidden = !installing;
+  cancelBtn.disabled = false;
+  note.hidden = true;
+  if (installing) fill.style.width = '0%';
+}
+
+async function install(name, controls) {
+  showInstalling(controls, true);
   try {
     const res = await window.api.ollamaPull(name);
     if (res && res.error) throw new Error(res.error);
+    if (res && res.cancelled) {
+      showInstalling(controls, false);
+      controls.note.textContent = t('settings.customModels.cancelled');
+      controls.note.hidden = false;
+    }
     // Success — the models-changed push refreshes the lists.
   } catch (err) {
     showWarning(err && err.message ? err.message : String(err), t('settings.customModels.installFailed'));
-    btn.disabled = false;
-    btn.textContent = t('settings.customModels.install');
-    bar.hidden = true;
+    showInstalling(controls, false);
   }
+}
+
+// Ask main to stop the download; the pending ollamaPull() then resolves with
+// { cancelled: true } and install() resets the row.
+function cancelInstall(name, controls) {
+  controls.cancelBtn.disabled = true;
+  window.api.ollamaCancelPull(name);
 }
 
 async function uninstall(name) {

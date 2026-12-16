@@ -86,6 +86,17 @@ Anthropic ⇄ the model, set per-session via `ANTHROPIC_BASE_URL`.
    `resolvePullTarget`; the engine downloads with node-llama-cpp's
    `createModelDownloader` and reports the same `{phase, pct, done, error}` shape (run
    through the unchanged `parsePullProgress`).
+   **Cancel:** while a catalog row downloads it shows a **Cancel** button next to the
+   progress bar; it calls `ollamaCancelPull(name)` with the same name passed to
+   `ollamaPull`. `llama-engine.js` `cancelPull` records the name in `cancelledPulls`
+   and cancels the downloader (`deleteTempFileOnCancel` removes the partial file; a
+   cancel arriving while the downloader is still being created is honored right after
+   creation). `pull()` resolves `{ cancelled: true }` — an ipull cancel can either
+   resolve early or reject with a stream error, and both are swallowed when the name
+   was cancelled — so `ollama-pull` returns `{ cancelled: true }` without pushing
+   `ollama-models-changed`, and the renderer resets the row (Install re-enabled) with a
+   quiet "Cancelled" note instead of the install-failed warning. `stop()` on quit uses
+   the same `cancelPull` path.
 4. **RAM/VRAM fit warning** — `llama-engine.js` `detectSystem()` probes RAM
    (`os.totalmem()`) + VRAM (node-llama-cpp `llama.getVramState()`; a non-zero
    `unifiedSize` marks Apple-Silicon unified memory). The pure `ollama-fit-lib.js`

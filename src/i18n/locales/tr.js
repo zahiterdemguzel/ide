@@ -680,6 +680,8 @@ export default {
     'settings.customModels.install': 'Kur',
     'settings.customModels.installing': 'Kuruluyor…',
     'settings.customModels.installFailed': 'Kurulum başarısız',
+    'settings.customModels.cancel': 'İptal',
+    'settings.customModels.cancelled': 'İptal edildi',
     'settings.customModels.uninstall': 'Kaldır',
     'settings.customModels.uninstallConfirm': '“{name}” kaldırılsın mı? Model dosyaları silinecek.',
     'settings.customModels.removeAll': 'Tüm yerel model verilerini sil',

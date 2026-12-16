@@ -326,8 +326,7 @@ async function removeAll() {
 
 // Tear down on quit so nothing keeps the GPU/model memory or a partial download.
 async function stop() {
-  for (const [, d] of activeDownloads) { try { d.cancel(); } catch { /* ignore */ } }
-  activeDownloads.clear();
+  for (const name of [...activeDownloads.keys()]) cancelPull(name);
   await unload();
 }
 

@@ -500,6 +500,16 @@
 .cm-uninstall-btn:hover { background: color-mix(in srgb, var(--red) 12%, transparent); }
 .cm-progress { width: 80px; height: 5px; background: var(--bg-1, var(--bg)); border-radius: 3px; overflow: hidden; }
 .cm-progress-fill { height: 100%; width: 0; background: var(--accent); transition: width .2s ease; }
+.cm-cancel-btn {
+  padding: 4px 10px; font-size: 12px; cursor: pointer;
+  background: none; color: var(--fg-dim);
+  border: 1px solid var(--border); border-radius: 6px;
+  transition: color .12s ease, border-color .12s ease;
+}
+.cm-cancel-btn:hover { color: var(--fg); border-color: var(--fg-dim); }
+.cm-cancel-btn:disabled { opacity: .6; cursor: default; }
+/* "Cancelled" after a stopped download; cleared on the next install. */
+.cm-row-note { font-size: 11.5px; color: var(--fg-dim); }
 /* The fit warning sign — red when a model won't fit, yellow when it's tight.
    Also used inline in the New-session / session-bar model menus. */
 .cm-warn { cursor: help; font-size: 12px; }
