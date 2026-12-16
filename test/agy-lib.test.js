@@ -2,8 +2,8 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const lib = require('../src/main/agy-lib');
 const { modelFamily, canSwitchModel } = require('../src/main/agent-providers');
-const { eventToState, deriveStatus } = require('../src/main/hook-events');
-const { parseTranscript, extractAgyFirstPrompt } = require('../src/main/transcript-lib');
+const { eventToState, deriveStatus, isInterruptKey, canStartInterruptCheck, shouldKeepInterruptCheck, shouldSettleInterrupt } = require('../src/main/hook-events');
+const { parseTranscript, extractAgyFirstPrompt, extractAgyContextUsage, hasTranscriptInterrupt, isAgyTurnCanceled } = require('../src/main/transcript-lib');
 
 test('agy ids form their own family and switch within it only', () => {
   assert.equal(modelFamily('agy:gemini-4-neon-high'), 'agy');
@@ -144,4 +144,95 @@ test('extractAgyFirstPrompt reads the first USER_INPUT prompt and ignores noise/
   assert.equal(extractAgyFirstPrompt(lines), 'explain this repo');
   assert.equal(extractAgyFirstPrompt(''), '');
   assert.equal(extractAgyFirstPrompt(JSON.stringify({ step_index: 0, type: 'PLANNER_RESPONSE', content: 'hi' })), '');
+});
+
+test('agyContextWindow returns the model context window size or null when unknown', () => {
+  assert.equal(lib.agyContextWindow('agy:gemini-4-hydrogen-medium'), 1_000_000);
+  assert.equal(lib.agyContextWindow('gemini-pro-orchestrator-neon'), 1_000_000);
+  assert.equal(lib.agyContextWindow('agy:claude-opus-5-5-high'), 200_000);
+  assert.equal(lib.agyContextWindow('unknown-model'), null);
+  assert.equal(lib.agyContextWindow(''), null);
+});
+
+test('extractAgyContextUsage reads the latest PLANNER_RESPONSE token counts', () => {
+  const lines = [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'hi' }),
+    JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', model: 'gemini-4-hydrogen-medium', input_tokens: 9997, cache_read_tokens: 0, output_tokens: 263 }),
+    JSON.stringify({ step_index: 2, type: 'GENERIC', content: 'ok' }),
+    '{broken json',
+    JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', model: 'gemini-4-hydrogen-medium', input_tokens: 3688, cache_read_tokens: 7780, output_tokens: 203 }),
+    JSON.stringify({ step_index: 4, type: 'PLANNER_RESPONSE', content: 'no tokens yet' }),
+  ].join('\n');
+  assert.deepEqual(extractAgyContextUsage(lines, 'agy:gemini-4-neon'), {
+    usedTokens: 3688 + 7780,
+    model: 'gemini-4-hydrogen-medium',
+  });
+  assert.deepEqual(extractAgyContextUsage(JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', input_tokens: 500 }), 'agy:gemini-4-neon'), {
+    usedTokens: 500,
+    model: 'agy:gemini-4-neon',
+  });
+  assert.equal(extractAgyContextUsage('', 'agy:gemini-4-neon'), null);
+  assert.equal(extractAgyContextUsage(JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'hi' })), null);
+});
+
+test('hasTranscriptInterrupt and isAgyTurnCanceled detect agy CANCELED steps', () => {
+  const since = Date.parse('2026-12-16T10:00:00Z');
+  const canceledEntry = JSON.stringify({
+    step_index: 5,
+    type: 'PLANNER_RESPONSE',
+    status: 'CANCELED',
+    created_at: '2026-12-16T09:59:50Z',
+    content: '',
+  });
+  const quoted = JSON.stringify({
+    step_index: 4,
+    type: 'GENERIC',
+    status: 'DONE',
+    created_at: '2026-12-16T10:00:01Z',
+    content: 'status: "CANCELED" in tool output',
+  });
+  assert.equal(hasTranscriptInterrupt(`${quoted}\n`, 'agy', since), false);
+  assert.equal(hasTranscriptInterrupt(`${canceledEntry}\n`, 'agy', since), true);
+
+  const turnCanceled = [
+    JSON.stringify({ step_index: 1, type: 'USER_INPUT', content: 'hi' }),
+    canceledEntry,
+  ].join('\n');
+  assert.equal(isAgyTurnCanceled(turnCanceled), true);
+
+  const nextTurnDone = [
+    turnCanceled,
+    JSON.stringify({ step_index: 6, type: 'USER_INPUT', content: 'continue' }),
+    JSON.stringify({ step_index: 7, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'ok' }),
+  ].join('\n');
+  assert.equal(isAgyTurnCanceled(nextTurnDone), false);
+});
+
+test('PreInvocation clears a prior TurnInterrupted state so the next Stop settles as completed', () => {
+  let tracking = {};
+  ({ tracking } = deriveStatus({ session_id: 's1', hook_event_name: 'PreInvocation' }, tracking));
+  const interrupted = deriveStatus({ session_id: 's1', hook_event_name: 'TurnInterrupted' }, tracking);
+  assert.equal(interrupted.state, 'interrupted');
+  const resumed = deriveStatus({ session_id: 's1', hook_event_name: 'PreInvocation' }, interrupted.tracking);
+  assert.equal(resumed.state, 'working');
+  const done = deriveStatus({ session_id: 's1', hook_event_name: 'Stop' }, resumed.tracking);
+  assert.equal(done.state, 'completed');
+});
+
+test('agy Esc/Ctrl+C interrupt check starts without a transcript target and settles working -> interrupted', () => {
+  assert.equal(isInterruptKey('\x1b'), true);
+  assert.equal(isInterruptKey('\x03'), true);
+  assert.equal(isInterruptKey('\x1b[A'), false);
+
+  assert.equal(canStartInterruptCheck('agy', 'working', false, true), true);
+  assert.equal(canStartInterruptCheck('claude', 'working', false, true), false);
+  assert.equal(canStartInterruptCheck('agy', 'idle', false, true), false);
+
+  assert.equal(shouldKeepInterruptCheck('agy', 'completed'), true);
+  assert.equal(shouldKeepInterruptCheck('codex', 'completed'), true);
+  assert.equal(shouldKeepInterruptCheck('claude', 'completed'), false);
+
+  assert.equal(shouldSettleInterrupt('agy', 'working'), true);
+  assert.equal(shouldSettleInterrupt('agy', 'completed'), false);
+  assert.equal(shouldSettleInterrupt('claude', 'working'), false);
 });
