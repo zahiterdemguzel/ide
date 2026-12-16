@@ -7,7 +7,7 @@ const { sendToRenderer } = require('./window');
 const { createLimiter } = require('./concurrency');
 const {
   WORKTREES_GITIGNORE, worktreeName, branchNameFor, worktreesRoot, worktreePath,
-  parseWorktreeList, copyRoots, applySkipList, prescanRows, removeVerdict, titledBranchFor,
+  copyRoots, applySkipList, prescanRows, removeVerdict, titledBranchFor,
 } = require('./worktrees-lib');
 
 const FS_CONCURRENCY = 12;
@@ -264,18 +264,9 @@ async function renameSessionBranch({ id, branch, title } = {}) {
   });
 }
 
-async function listWorktrees() {
-  const main = getMainRepoPath();
-  if (!main) return { ok: false, worktrees: [] };
-  const r = await git(['worktree', 'list', '--porcelain'], { cwd: main });
-  if (!r.ok) return { ok: false, worktrees: [], stderr: r.stderr };
-  const all = parseWorktreeList(r.stdout);
-  return { ok: true, main, worktrees: all.filter((w) => path.resolve(w.path) !== path.resolve(main)) };
-}
-
 // Stale registrations accumulate when a worktree directory is deleted outside the
-// app (a manual rm, a cleanup script). Pruning at project-open keeps `worktree
-// list` honest, which every guard below reads.
+// app (a manual rm, a cleanup script). Pruning at project-open drops them, so git
+// doesn't refuse a new worktree at a path it still thinks is taken.
 async function pruneWorktrees() {
   const main = getMainRepoPath();
   if (main) await git(['worktree', 'prune'], { cwd: main });
@@ -334,16 +325,14 @@ async function worktreeStatus({ dir, branch, baseBranch, live = false } = {}) {
 
 // Prune when a PROJECT is opened (not on every worktree switch — those are
 // frequent and change nothing on disk). A worktree directory deleted outside the
-// app leaves a stale registration behind, and every guard below reads
-// `worktree list`, so it has to be honest before anything else runs.
+// app leaves a stale registration behind, which would make git refuse a new
+// worktree at that path, so it has to go before anything else runs.
 onRepoChange((active) => { if (active && active === getMainRepoPath()) pruneWorktrees().catch(() => {}); });
 
 bridge.handle('worktree-support', () => worktreeSupport());
 bridge.handle('worktree-prescan', () => prescan());
-bridge.handle('worktree-list', () => listWorktrees());
 bridge.handle('worktree-status', (_e, opts) => worktreeStatus(opts || {}));
 bridge.handle('worktree-cancel', (_e, id) => cancelCreate(id));
-bridge.handle('worktree-remove', (_e, opts) => removeWorktree(opts || {}));
 
 // Progress is pushed rather than polled: the copy is one long synchronous-ish
 // walk, and the renderer needs to paint a bar during it.
@@ -351,5 +340,5 @@ const emitProgress = (msg) => sendToRenderer('worktree-progress', msg);
 
 module.exports = {
   worktreeSupport, createWorktree, cancelCreate, removeWorktree, worktreeStatus, renameSessionBranch,
-  listWorktrees, pruneWorktrees, rollback, emitProgress, worktreeName, longPath,
+  emitProgress, worktreeName,
 };

@@ -93,7 +93,7 @@ export function useAccounts(enabled: boolean, { withUsage = false } = {}) {
 }
 
 // Same question the desktop asks before a switch, same consequence spelled out.
-export async function confirmAndSwitch(conn: Conn, account: Account): Promise<boolean> {
+async function confirmAndSwitch(conn: Conn, account: Account): Promise<boolean> {
   const ok = await confirmAction({
     title: `Switch to “${accountLabel(account)}” now?`,
     message: 'Open sessions in this desktop window move to the new account right away, without restarting — even mid-turn.',

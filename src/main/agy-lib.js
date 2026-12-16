@@ -164,7 +164,7 @@ function normalizeAgyPayload(p) {
 }
 
 module.exports = {
-  AGY_PREFIX, isAgyId, agyModelName, agyHookCommand, mergeAgyHooks, withExcludeLine,
+  isAgyId, agyModelName, agyHookCommand, mergeAgyHooks, withExcludeLine,
   agySpawnArgs, agySpawnEnv, agyModelWithEffort, agyContextWindow, agySlashCommand, normalizeAgyPayload,
-  HOOKS_DIR, HOOKS_FILE, ENV_SESSION_ID, ENV_HOOK_PORT,
+  HOOKS_DIR, HOOKS_FILE,
 };

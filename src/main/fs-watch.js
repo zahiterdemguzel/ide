@@ -125,13 +125,6 @@ function subscribeRepo(repo, onEvent) {
   };
 }
 
-// Whether `repo` is being watched — false when the OS refused, which the tracker
-// notes but does not act on.
-function isWatching(repo) {
-  const e = watchers.get(path.resolve(repo));
-  return Boolean(e && e.watcher);
-}
-
 function stopAll() {
   for (const [, e] of watchers) {
     clearTimeout(e.timer);
@@ -140,4 +133,4 @@ function stopAll() {
   watchers.clear();
 }
 
-module.exports = { watchRepo, subscribeRepo, isWatching, stopAll, QUIET_MS };
+module.exports = { watchRepo, subscribeRepo, stopAll};

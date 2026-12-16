@@ -6,7 +6,7 @@ Opening a text file shows it in a **Monaco** editor (the editor component of VS 
 
 | File | Role |
 |---|---|
-| `viewer/file.js` | The host. Creates the one editor, owns tab state, wires every module below. Public API: `showFile(file, jump, {preview})`, `getActiveFile`, `getEditorContext`, `saveActiveFile`, `saveAllFiles`, `closeFile`, `renameOpenFile`, `onEditorRepoChanged(root)`, `getEditorSettings`/`setEditorSettings`. |
+| `viewer/file.js` | The host. Creates the one editor, owns tab state, wires every module below. Public API: `showFile(file, jump, {preview})`, `getEditorContext`, `renameOpenFile`, `onEditorRepoChanged(root)`, `getEditorSettings`/`setEditorSettings`. |
 | `editor/monaco-loader.js` | Loads Monaco's prebuilt AMD build from `node_modules/monaco-editor/min/vs` (no bundler), on first use or when the app goes idle. |
 | `editor/theme.js` | Builds the `ide` Monaco theme from the app's CSS variables and rebuilds it when `html[data-theme]` changes. Also holds the semantic-token colours (Dark+/Light+). |
 | `editor/gdscript-lang.js` | A Monarch tokenizer and language config for GDScript (Monaco has none). |

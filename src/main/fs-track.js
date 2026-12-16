@@ -256,4 +256,4 @@ function isUnderIgnored(rel, ignoredEntries) {
   return false;
 }
 
-module.exports = { bulkDirs, isUnderBulkDir, isUnderIgnored, BULK_DIR_LIMIT, isBulkVcsCommand, tracksFs, editedFilePath, pendingEditChange, changedPaths, serialFsPlan, turnFsPlan, newlyStagedPaths, statusCode, isInsideRepo, TEXT_EDIT_TOOLS, READONLY_TOOLS, TURN_END_EVENTS };
+module.exports = { bulkDirs, isUnderBulkDir, isUnderIgnored, isBulkVcsCommand, tracksFs, editedFilePath, pendingEditChange, changedPaths, serialFsPlan, turnFsPlan, newlyStagedPaths, statusCode, isInsideRepo, TEXT_EDIT_TOOLS, TURN_END_EVENTS };

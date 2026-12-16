@@ -697,29 +697,15 @@ function toolTarget(s, toolInput) {
   return rel && !rel.startsWith('..') ? rel.split(path.sep).join('/') : f;
 }
 
-// True when a session OTHER than `self` already owns this absolute path. Text
+// Every absolute path a session OTHER than `self` already owns, as a Set. Text
 // edits (`edits`) are an EXACT, per-session-attributed signal — the hook payload
 // carries the session id and file path. The working-tree diff that fills
 // `fileOps` is GLOBAL and can't tell sessions apart, so when two sessions run
-// concurrently (one editing code, one running a Bash/MCP command) the diff would
-// otherwise attribute the editor's file to the other session. This predicate is
-// how that change is kept out of the wrong session. `kinds` selects which maps to
-// consult — fileOp attribution checks both (text-edit authority + first-recorder-
-// wins for two fs-only sessions); the commit/diff read path checks only `edits`,
-// since a path another session edited precisely must never be swept into this
-// session's whole-file blob.
-function pathClaimedByOther(self, abs, { edits = true, fileOps = true } = {}) {
-  for (const [, o] of sessions) {
-    if (o === self) continue;
-    if (edits && o.edits.has(abs)) return true;
-    if (fileOps && o.fileOps.has(abs)) return true;
-  }
-  return false;
-}
-
-// Same predicate as a Set snapshot, for callers that loop over many paths:
-// probing per path is O(paths × sessions), and applyFsDiff/commit run over every
-// changed path — with tens of sessions that multiplied out into real stalls.
+// concurrently the diff would otherwise attribute one session's file to the
+// other; this set is how that change is kept out of the wrong session. fileOp
+// attribution checks both maps; the commit/diff read path checks only `edits`.
+// A snapshot rather than a per-path probe: applyFsDiff/commit run over every
+// changed path, and O(paths × sessions) stalled with tens of sessions.
 function pathsClaimedByOthers(self, { edits = true, fileOps = true } = {}) {
   const out = new Set();
   for (const [, o] of sessions) {
@@ -2439,4 +2425,4 @@ function killAllSessions() {
   stopAll();
 }
 
-module.exports = { sessions, sessionCwd, recordSessionActivity, noteAgentSessionId, setSessionState, getSessionState, trackedFiles, pathClaimedByOther, pathsClaimedByOthers, killAllSessions, persistSession, persistSessions, reportSessionError, guard };
+module.exports = { sessions, sessionCwd, recordSessionActivity, noteAgentSessionId, setSessionState, getSessionState, trackedFiles, pathsClaimedByOthers, killAllSessions, persistSession, persistSessions, reportSessionError, guard };

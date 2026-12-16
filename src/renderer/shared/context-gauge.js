@@ -11,7 +11,7 @@ export const CONTEXT_CRITICAL_PERCENT = 90;
 
 // What the badge text shows (Settings → Sessions → Context & usage). The tooltip
 // always carries both, whichever is picked.
-export const CONTEXT_BADGE_MODES = ['tokens', 'percent', 'both'];
+const CONTEXT_BADGE_MODES = ['tokens', 'percent', 'both'];
 export const DEFAULT_CONTEXT_BADGE_MODE = 'tokens';
 
 export function cleanContextBadgeMode(mode) {

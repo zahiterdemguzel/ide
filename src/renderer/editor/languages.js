@@ -5,7 +5,7 @@
 // dotfiles…). Pure — the registry is passed in — so it's unit-tested without Monaco.
 
 // Extension (lower-case, no dot) → language id, checked before the registry.
-export const EXTENSION_OVERRIDES = {
+const EXTENSION_OVERRIDES = {
   gd: 'gdscript',
   // Godot's scene/resource/config files are INI-shaped.
   tscn: 'ini', tres: 'ini', godot: 'ini', import: 'ini', cfg: 'ini',
@@ -18,7 +18,7 @@ export const EXTENSION_OVERRIDES = {
 };
 
 // Whole basenames that carry no telling extension.
-export const FILENAME_OVERRIDES = {
+const FILENAME_OVERRIDES = {
   '.bashrc': 'shell', '.zshrc': 'shell', '.profile': 'shell', '.bash_profile': 'shell',
   '.gitconfig': 'ini', '.npmrc': 'ini', '.env': 'ini',
   'cmakelists.txt': 'plaintext',

@@ -124,4 +124,4 @@ function singleUseHead(buf) {
   return Buffer.concat([Buffer.from(lines.join('\r\n'), 'latin1'), buf.subarray(end)]);
 }
 
-module.exports = { parseHead, route, singleUseHead, isRoom, isInstance, isPort, TUNNEL_COOKIE, MAX_HEAD, DEFAULT_INSTANCE };
+module.exports = { parseHead, route, singleUseHead, isRoom, isInstance, MAX_HEAD, DEFAULT_INSTANCE };

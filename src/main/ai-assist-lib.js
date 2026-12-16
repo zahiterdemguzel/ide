@@ -282,10 +282,6 @@ function cleanEdit(raw, { baseIndent = '' } = {}) {
 
 module.exports = {
   MODEL_ORDER,
-  HAIKU_FALLBACK,
-  COMPLETION_PREFIX_CHARS,
-  COMPLETION_SUFFIX_CHARS,
-  COMPLETION_MAX_LINES,
   requestExtrasFor,
   isModelRejection,
   prefixWindow,

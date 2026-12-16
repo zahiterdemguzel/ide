@@ -27,7 +27,7 @@ export type Segment = { kind: 'text' | 'url' | 'path'; text: string };
 
 // Cut a run of plain text into text / URL / path-candidate pieces, URLs first so a
 // URL's own path is never read as a file.
-export function splitLinks(text: string): Segment[] {
+function splitLinks(text: string): Segment[] {
   const spans: { start: number; end: number; kind: 'url' | 'path' }[] = [];
   const taken = (s: number, e: number) => spans.some((x) => s < x.end && e > x.start);
   for (const m of text.matchAll(URL_RE)) {

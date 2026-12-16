@@ -51,7 +51,7 @@ export function onDebugSessionsChanged(cb) { sessionListeners.add(cb); }
 export function debuggingNames() { return new Set([...sessions.values()].map((s) => s.name)); }
 function notifySessions() { for (const cb of sessionListeners) cb(); }
 
-export function showPanel() { panel.hidden = false; }
+function showPanel() { panel.hidden = false; }
 $('debug-close').onclick = () => { panel.hidden = true; };
 
 // ── Events from main ───────────────────────────────────────────────────────

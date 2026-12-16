@@ -125,7 +125,7 @@ export function matchEdges(edges, hits) {
   return on;
 }
 
-export const edgeKey = (e) => `${e.kind} ${e.from} ${e.to}`;
+const edgeKey = (e) => `${e.kind} ${e.from} ${e.to}`;
 
 // Breadcrumb trail for the drill-in path: [{ label, focus }], root first.
 export function crumbs(focus, rootLabel = 'Project') {

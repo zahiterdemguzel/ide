@@ -130,4 +130,4 @@ function createP2pHost({
   };
 }
 
-module.exports = { createP2pHost, NEGOTIATE_TIMEOUT_MS, DISCONNECT_GRACE_MS };
+module.exports = { createP2pHost};

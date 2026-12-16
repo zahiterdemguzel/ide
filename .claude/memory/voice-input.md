@@ -24,8 +24,8 @@ select the terminal and type speech into its prompt for review and Enter.
    [`sherpa-onnx-node`](https://www.npmjs.com/package/sherpa-onnx-node) (npm dep with
    prebuilt binaries per platform; no compiler, `npmRebuild` stays false) on the CPU
    everywhere else. Holds an LRU-of-1 recognizer plus a Silero `Vad` (always sherpa's). Channels: `stt-status`,
-   `stt-warm`, `stt-start`, `stt-audio`, `stt-stop`, `stt-finish` (an awaited stop, for the
-   New session hold), `stt-release`; pushes `stt-text`,
+   `stt-warm`, `stt-start`, `stt-audio`, `stt-finish` (the awaited stop that ends every
+   capture), `stt-release`; pushes `stt-text`,
    `stt-busy` and `stt-error`. Decodes run one at a time (the addon is not reentrant)
    through `createLimiter(1)` from `concurrency.js`, so a failed decode settles on its
    own promise instead of poisoning the queue for the rest of the session.

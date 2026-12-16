@@ -132,4 +132,3 @@ function closeMenu() { if (menuEl) { menuEl.remove(); menuEl = null; } }
 document.addEventListener('mousedown', (e) => { if (menuEl && !menuEl.contains(e.target)) closeMenu(); });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeMenu(); });
 
-export function hideTabs() { strip.hidden = true; closeMenu(); }

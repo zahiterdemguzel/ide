@@ -9,10 +9,8 @@ module.exports = {
   setProjectSetting: (opts) => ipcRenderer.invoke('set-project-setting', opts),
   worktreeSupport: () => ipcRenderer.invoke('worktree-support'),
   worktreePrescan: () => ipcRenderer.invoke('worktree-prescan'),
-  worktreeList: () => ipcRenderer.invoke('worktree-list'),
   worktreeStatus: (opts) => ipcRenderer.invoke('worktree-status', opts),
   worktreeCancel: (id) => ipcRenderer.invoke('worktree-cancel', id),
-  worktreeRemove: (opts) => ipcRenderer.invoke('worktree-remove', opts),
   // Returns an unsubscribe: the copy dialog is opened per session creation, so
   // its listener must go away with it rather than stacking one per session.
   onWorktreeProgress: (cb) => on('worktree-progress', cb),

@@ -71,4 +71,4 @@ function remove() {
 // there and can pick another.
 const list = () => liveInstances(read(), isAlive);
 
-module.exports = { publish, remove, list, startHeartbeat, stopHeartbeat, instanceId };
+module.exports = { publish, remove, list, startHeartbeat, instanceId };

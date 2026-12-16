@@ -42,13 +42,11 @@ const DEEPSEEK_KEY_PREFIX = 'sk-';
 const DEEPSEEK_MODEL_PREFIX = 'deepseek:';
 const DEEPSEEK_MAIN_MODEL = 'deepseek-v4-pro';
 const DEEPSEEK_FAST_MODEL = 'deepseek-flash';
-const DEEPSEEK_SESSION_MODELS = [DEEPSEEK_MAIN_MODEL, DEEPSEEK_FAST_MODEL];
 
 // Models offered for Evren sessions, and the one Claude Code's background work
 // (titles, quick calls) uses instead of the main model.
 const EVREN_MAIN_MODEL = 'glm-5.3';
 const EVREN_FAST_MODEL = 'qwen3.8-flash-next';
-const EVREN_SESSION_MODELS = [EVREN_MAIN_MODEL, 'deepseek-v4.1-flash'];
 
 // Claude Code on a ChatGPT login: `chatgpt:<family>` models run the `claude` CLI
 // against the account proxy's `/g` route, which translates Anthropic Messages to the
@@ -435,11 +433,10 @@ function parseAgyUsage(body, nowMs = Date.now()) {
 
 module.exports = {
   PROVIDER_EVREN, PROVIDER_CODEX, PROVIDER_DEEPSEEK, PROVIDER_AGY, PROVIDERS, API_KEY_PROVIDERS, HOME_PROVIDERS,
-  DEEPSEEK_UPSTREAM_HOST, DEEPSEEK_KEY_PREFIX, DEEPSEEK_MODEL_PREFIX, DEEPSEEK_MAIN_MODEL, DEEPSEEK_FAST_MODEL, DEEPSEEK_SESSION_MODELS,
+  DEEPSEEK_UPSTREAM_HOST,
   isDeepseekId, deepseekModelName, upstreamPath, cleanDeepseekKey, maskDeepseekKey, parseDeepseekBalance, formatDeepseekBalance, deepseekSpawnEnv, DEFAULT_ENTRY_ID,
-  EVREN_UPSTREAM_HOST, EVREN_KEY_PREFIX, EVREN_MODEL_PREFIX, CODEX_UPSTREAM_HOST,
-  EVREN_MAIN_MODEL, EVREN_FAST_MODEL, EVREN_SESSION_MODELS,
-  CHATGPT_MODEL_PREFIX, CHATGPT_FAMILIES, ROUTE_CHATGPT, isChatgptId, chatgptFamilyName, chatgptSpawnEnv, chatgptModelArgs, GPT_VIA_CLAUDE_CODE_KEY, isGptViaClaudeCode, gptModelIdForRoute,
+  EVREN_UPSTREAM_HOST, CODEX_UPSTREAM_HOST,
+  ROUTE_CHATGPT, isChatgptId, chatgptFamilyName, chatgptSpawnEnv, chatgptModelArgs, GPT_VIA_CLAUDE_CODE_KEY, isGptViaClaudeCode, gptModelIdForRoute,
   isEvrenId, evrenModelName, normalizeProviderStore, resolveActiveEntry,
   cleanEvrenKey, maskEvrenKey, evrenSpawnEnv, codexProxyOverride, splitProviderPath,
   codexLoginFromAuth, parseCodexUsage, credentialHeaders, providerUpstreamHeaders, UPSTREAM_HOST,

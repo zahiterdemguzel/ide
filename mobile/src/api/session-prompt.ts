@@ -23,7 +23,7 @@ type NewSession = { id?: string; error?: string };
 
 // Queue `text` into a session that is starting up: type it once the TUI paints, then
 // submit. Fires at most once, whichever trigger wins.
-export function primePrompt(conn: Connection, id: string, text: string) {
+function primePrompt(conn: Connection, id: string, text: string) {
   let sent = false;
   // pty-data is a watched stream — the desktop won't send this session's output at
   // all unless we ask. Watch just long enough to see the TUI's first paint.

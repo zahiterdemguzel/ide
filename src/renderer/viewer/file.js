@@ -79,7 +79,6 @@ let autoSaveTimer = null;
 // The file most recently opened in the editor — backs the run toolbar's
 // ${file}-family variable substitution (VS Code's "active editor" context).
 let activeFile = null;
-export function getActiveFile() { return activeFile; }
 
 // The active editor's caret and selection, for the run toolbar's ${lineNumber} /
 // ${columnNumber} / ${selectedText} variables. Both numbers are 1-based, as VS
@@ -430,7 +429,7 @@ async function activateFile(file) {
 
 // Close a tab, asking first when it has unsaved edits. Resolves false if the
 // user cancelled.
-export async function closeFile(file) {
+async function closeFile(file) {
   const doc = getDoc(file);
   if (doc && isDirty(doc)) {
     const choice = await openDialog({
@@ -518,12 +517,12 @@ async function saveDocWithHooks(doc) {
   return r;
 }
 
-export async function saveActiveFile() {
+async function saveActiveFile() {
   if (!activeDoc || !isDirty(activeDoc)) return;
   await saveDocWithHooks(activeDoc);
 }
 
-export async function saveAllFiles() {
+async function saveAllFiles() {
   for (const doc of allDocs()) if (isDirty(doc) && !doc.readOnly) await saveDocWithHooks(doc);
 }
 

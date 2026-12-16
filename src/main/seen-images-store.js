@@ -97,4 +97,4 @@ function createSeenStore({
   };
 }
 
-module.exports = { createSeenStore, DEFAULT_GLOBAL_MAX_BYTES };
+module.exports = { createSeenStore};

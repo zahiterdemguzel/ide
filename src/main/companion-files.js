@@ -12,4 +12,4 @@ function companionPaths(rel) {
   return SIDECAR_SUFFIXES.map((suf) => rel + suf);
 }
 
-module.exports = { companionPaths, SIDECAR_SUFFIXES };
+module.exports = { companionPaths};

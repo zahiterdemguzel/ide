@@ -566,10 +566,9 @@ function searchNodes(nodes, query) {
 }
 
 module.exports = {
-  VIEWS, PASSES, DEFAULT_PASSES, VIEW_SPEC,
-  TYPE_KINDS, CALLABLE_KINDS, METHOD_KINDS, READABLE_MAX, VIEW_MAX_NODES,
+  DEFAULT_PASSES,
   folderId, moduleId, symbolId, externalId, packageId,
   dirOf, baseOf, simpleName, joinRel,
-  buildGraph, projectView, liftEdges, dedupeEdges, searchNodes, isInlinedMember, strayMember,
-  aggregateId, transitiveReduction, markCycles,
+  buildGraph, projectView, liftEdges, dedupeEdges, searchNodes,
+  transitiveReduction, markCycles,
 };

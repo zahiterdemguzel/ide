@@ -341,7 +341,7 @@ const COLLIDER_RE = /collider/i;
 const BOX_RE = /_box$/i;
 export const isBoxProxy = (obj) => BOX_RE.test(obj.name || '');
 
-export function isCollider(obj) {
+function isCollider(obj) {
   for (let n = obj; n; n = n.parent) if (COLLIDER_RE.test(n.name || '') || BOX_RE.test(n.name || '')) return true;
   return false;
 }
@@ -397,7 +397,7 @@ function makeEmptyMarker(size) {
 }
 
 // Wireframe lives on the material, so toggling a node walks its subtree's meshes.
-export function setMeshWireframe(obj, on) {
+function setMeshWireframe(obj, on) {
   obj.traverse((o) => {
     if (!o.isMesh) return;
     for (const m of Array.isArray(o.material) ? o.material : [o.material]) {

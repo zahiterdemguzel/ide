@@ -521,10 +521,9 @@ function stopCapture() {
     }
   });
 }
-bridge.on('stt-stop', () => { stopCapture(); });
 
-// The New session hold's release: the same stop, awaited, so the renderer knows
-// every phrase of the clip has arrived before it creates the session.
+// Stops the capture and waits for its last decode, so the renderer knows every
+// phrase of the clip has arrived (e.g. before the New session hold creates the session).
 bridge.handle('stt-finish', async () => {
   await stopCapture();
   return { ok: true };

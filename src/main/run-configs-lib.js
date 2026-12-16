@@ -744,7 +744,7 @@ function makeRunConfigLib(repoPath, platform = process.platform, ctx = {}) {
 }
 
 module.exports = {
-  parseJsonc, TYPE_RUNTIME, quoteArg, toArray, parseEnvFile, compoundMembers,
-  listRunConfigs, npmTaskLabel, autoDetectedNpmTask, findInputIds, findCommandIds,
+  parseJsonc, TYPE_RUNTIME, quoteArg, parseEnvFile, compoundMembers,
+  listRunConfigs, autoDetectedNpmTask, findInputIds, findCommandIds,
   defaultBuildTaskName, makeRunConfigLib,
 };

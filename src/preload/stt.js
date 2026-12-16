@@ -8,7 +8,6 @@ module.exports = {
   sttWarm: (opts) => ipcRenderer.invoke('stt-warm', opts),
   sttStart: (opts) => ipcRenderer.invoke('stt-start', opts),
   sttAudio: (samples) => ipcRenderer.send('stt-audio', samples),
-  sttStop: () => ipcRenderer.send('stt-stop'),
   sttFinish: () => ipcRenderer.invoke('stt-finish'),
   sttRelease: () => ipcRenderer.send('stt-release'),
   onRowPreview: (cb) => on('stt-row-preview', cb),

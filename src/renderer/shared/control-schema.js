@@ -19,7 +19,7 @@ const V2 = (x, y) => ({ x, y });
 const WHITE = { r: 1, g: 1, b: 1, a: 1 };
 
 // Godot's Control inheritance chain, only as deep as the schemas need.
-export const PARENT_OF = {
+const PARENT_OF = {
   Control: 'CanvasItem',
   Panel: 'Control', ColorRect: 'Control', ReferenceRect: 'Control',
   TextureRect: 'Control', NinePatchRect: 'Control',

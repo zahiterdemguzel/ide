@@ -10,7 +10,7 @@
 // (rotation, split screen) is always real.
 
 // Layout sizes jitter by fractions of a point between passes.
-export const LAYOUT_EPSILON = 2;
+const LAYOUT_EPSILON = 2;
 
 /**
  * @param {{ w: number, h: number } | null} stable  the last size acted on

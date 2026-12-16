@@ -63,7 +63,6 @@ function createCloseShortcutTracker({ graceMs = CLOSE_SHORTCUT_GRACE_MS } = {}) 
 
 module.exports = {
   QUIT_CONFIRM_WINDOW_MS,
-  CLOSE_SHORTCUT_GRACE_MS,
   isCloseWindowShortcut,
   isQuitShortcut,
   createQuitConfirmer,

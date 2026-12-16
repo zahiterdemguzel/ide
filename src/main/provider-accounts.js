@@ -489,6 +489,4 @@ ipcMain.handle('providers-login-command', (_e, arg) => {
 module.exports = {
   activeEvrenCredentials, activeCodexCredentials, activeDeepseekCredentials, agySpawnAccountEnv,
   activeCodexUsage, activeAgyUsage, activeAgyCredentials,
-  hasEvrenKey: () => !!activeEvrenCredentials(),
-  hasDeepseekKey: () => !!activeDeepseekCredentials(),
 };

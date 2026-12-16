@@ -49,9 +49,9 @@ let hold = null;
 let rowDraft = null;
 const rowDrafts = new Map();
 
-export function isVoiceEnabled() { return localStorage.getItem(STORE.enabled) === '1'; }
-export function getVoiceModel() { return localStorage.getItem(STORE.model) || DEFAULT_MODEL; }
-export function getVoiceLanguage() { return localStorage.getItem(STORE.language) || DEFAULT_LANGUAGE; }
+function isVoiceEnabled() { return localStorage.getItem(STORE.enabled) === '1'; }
+function getVoiceModel() { return localStorage.getItem(STORE.model) || DEFAULT_MODEL; }
+function getVoiceLanguage() { return localStorage.getItem(STORE.language) || DEFAULT_LANGUAGE; }
 
 // What every stt-warm / stt-start call carries.
 function engineOpts() { return { modelId: getVoiceModel(), language: getVoiceLanguage() }; }
@@ -612,7 +612,7 @@ export function initHoldToTalk(button, startDraft) {
 
 // --- settings section --------------------------------------------------------
 
-export function setVoiceEnabled(on) {
+function setVoiceEnabled(on) {
   localStorage.setItem(STORE.enabled, on ? '1' : '0');
   if (!on) {
     gestureSession = null;

@@ -8,7 +8,7 @@ import { nodeSections, attrStr } from './tscn.js';
 // Every Control subclass the UI editor knows how to lay out or at least place.
 // Types outside this set still work (they draw as a labelled box) — the set only
 // has to be good enough to classify a scene and to offer sensible defaults.
-export const CONTROL_TYPES = new Set([
+const CONTROL_TYPES = new Set([
   'Control',
   'Panel', 'PanelContainer', 'ColorRect', 'TextureRect', 'NinePatchRect', 'ReferenceRect',
   'Label', 'RichTextLabel', 'LinkButton',
@@ -27,7 +27,7 @@ export const CONTROL_TYPES = new Set([
 
 // Node2D-family types. They live in the same 2D editor but are positioned by a
 // plain `position`, not by anchors.
-export const NODE2D_TYPES = new Set([
+const NODE2D_TYPES = new Set([
   'Node2D', 'Sprite2D', 'AnimatedSprite2D', 'Polygon2D', 'Line2D', 'TileMap', 'TileMapLayer',
   'Camera2D', 'Marker2D', 'Path2D', 'CanvasGroup', 'ParallaxBackground', 'ParallaxLayer',
   'Area2D', 'CharacterBody2D', 'RigidBody2D', 'StaticBody2D', 'CollisionShape2D',
@@ -36,7 +36,7 @@ export const NODE2D_TYPES = new Set([
 
 export function isControlType(type) { return CONTROL_TYPES.has(type); }
 export function isNode2DType(type) { return NODE2D_TYPES.has(type) || /2D$/.test(type || ''); }
-export function is3dType(type) { return /3D$/.test(type || ''); }
+function is3dType(type) { return /3D$/.test(type || ''); }
 
 // CanvasLayer holds 2D children but is itself neither Control nor Node2D.
 const NEUTRAL_2D = new Set(['CanvasLayer', 'CanvasModulate']);

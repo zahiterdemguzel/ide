@@ -18,8 +18,6 @@ let startPromise = null;
 let proxyPort = 0;
 let msgSeq = 0;
 
-function getProxyPort() { return proxyPort; }
-
 function readBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -154,4 +152,4 @@ async function runBuffered(engine, ollamaBody, res, seed) {
   }
 }
 
-module.exports = { startProxyServer, stopProxyServer, getProxyPort };
+module.exports = { startProxyServer, stopProxyServer };

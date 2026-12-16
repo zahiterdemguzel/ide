@@ -27,7 +27,7 @@ export const EDITOR_DEFAULTS = {
   smoothScrolling: true,
 };
 
-export const DEFAULT_FONT_STACK = "'JetBrains Mono', 'SF Mono', Menlo, 'Cascadia Code', Consolas, 'DejaVu Sans Mono', monospace";
+const DEFAULT_FONT_STACK = "'JetBrains Mono', 'SF Mono', Menlo, 'Cascadia Code', Consolas, 'DejaVu Sans Mono', monospace";
 
 const CHOICES = {
   lineNumbers: ['on', 'relative', 'off'],

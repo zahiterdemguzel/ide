@@ -12,8 +12,6 @@
 let webrtc: any = null;
 try { webrtc = require('react-native-webrtc'); } catch { /* relay only */ }
 
-export const directLinksSupported = () => !!webrtc;
-
 const ICE_SERVERS = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] }];
 
 // Shorter than the desktop's 20s: by then the user has long been on the relay and a

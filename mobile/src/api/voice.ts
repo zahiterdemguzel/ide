@@ -11,7 +11,7 @@ export type VoiceSource = 'widget' | 'hold';
 // release: the mic opens unseen on the press so the first word isn't lost to the
 // recognizer's start-up, shows itself once it's a hold, and is dropped on a tap.
 export type VoiceRequest =
-  | { kind: 'start'; source: VoiceSource } | { kind: 'toggle' } | { kind: 'finish' } | { kind: 'cancel' }
+  | { kind: 'toggle' } | { kind: 'finish' } | { kind: 'cancel' }
   | { kind: 'arm' } | { kind: 'reveal' } | { kind: 'disarm' }
   // The held finger's horizontal travel since the press, for the slide-to-cancel hint.
   | { kind: 'slide'; dx: number };
@@ -24,7 +24,6 @@ export function onVoiceRequest(fn: (r: VoiceRequest) => void): () => void {
 }
 
 const request = (r: VoiceRequest) => listeners.forEach((fn) => fn(r));
-export const startVoice = (source: VoiceSource) => request({ kind: 'start', source });
 export const toggleVoice = () => request({ kind: 'toggle' });
 export const finishVoice = () => request({ kind: 'finish' });
 export const cancelVoice = () => request({ kind: 'cancel' });

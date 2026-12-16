@@ -30,4 +30,4 @@ function modelEnv(selection = {}) {
   return env;
 }
 
-module.exports = { DEFAULT, AUTO, modelEnv };
+module.exports = { AUTO, modelEnv };

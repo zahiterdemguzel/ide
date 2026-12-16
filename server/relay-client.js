@@ -299,4 +299,4 @@ function startRelayClient({ relayUrl, room, instance, hub, tunnel, log = () => {
   };
 }
 
-module.exports = { startRelayClient, relayWsUrl, MAX_BACKOFF_MS };
+module.exports = { startRelayClient, relayWsUrl};

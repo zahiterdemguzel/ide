@@ -84,7 +84,7 @@ export function splitAttachments(text: string): { said: string; files: number; p
 const sentPhotos = new Map<string, string>();
 const MAX_REMEMBERED_PHOTOS = 200;
 
-export function rememberSentPhoto(desktopPath: string, localUri: string) {
+function rememberSentPhoto(desktopPath: string, localUri: string) {
   sentPhotos.set(desktopPath, localUri);
   if (sentPhotos.size > MAX_REMEMBERED_PHOTOS) sentPhotos.delete(sentPhotos.keys().next().value as string);
 }

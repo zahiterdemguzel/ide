@@ -181,4 +181,4 @@ function registerIpc() {
 // `process.versions.electron`), so smoke tests can require this module directly.
 if (process.versions.electron && process.type === 'browser') registerIpc();
 
-module.exports = { completeCode, editCode, status, callWithModelFallback };
+module.exports = { status};

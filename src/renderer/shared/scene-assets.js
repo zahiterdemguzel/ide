@@ -28,7 +28,7 @@ export function godotRootOf(sceneFile, files) {
 // null), and the `res://` path Godot will load it by. Models outside the
 // project root are excluded (Godot can't reference them); with no
 // project.godot the repo root stands in as the res:// root, best-effort.
-export function assetEntries(sceneFile, files, extSet) {
+function assetEntries(sceneFile, files, extSet) {
   const set = new Set(files);
   const root = godotRootOf(sceneFile, files) ?? '';
   const prefix = root ? root + '/' : '';

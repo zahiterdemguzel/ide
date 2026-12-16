@@ -823,4 +823,4 @@ async function unionMergeFile(file) {
 // (conflict resolution, or a merge git refused to start) to a Claude session.
 bridge.handle('git-pull', () => pullFromUpstream());
 
-module.exports = { git, gitStatus, isRepo, repoWrite, cleanupGitTemps };
+module.exports = { git, gitStatus, repoWrite, cleanupGitTemps };

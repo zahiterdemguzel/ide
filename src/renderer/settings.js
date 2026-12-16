@@ -72,7 +72,7 @@ const CODEX_MODELS = [
 // Google's Antigravity CLI (`agy`). An `agy:` id spawns the `agy` binary. Each row is a base
 // model; its effort level rides separately (the effort badge) and main joins the two into
 // the id `agy models` lists (see agyModelWithEffort in src/main/agy-lib.js).
-export const AGY_MODELS = [
+const AGY_MODELS = [
   { id: 'agy:gemini-4-neon', name: 'Gemini 4 Neon (Antigravity)' },
   { id: 'agy:gemini-4-hydrogen', name: 'Gemini 4 Hydrogen (Antigravity)' },
   // Orchestrator mode: Neon plans, Hydrogen executes. Its stops are baked into the one id.
@@ -80,13 +80,13 @@ export const AGY_MODELS = [
 ];
 // SSB's Evren LLM platform, run through the `claude` CLI (see provider-accounts-lib.js).
 // Frozen for life like a local model: the endpoint and model names are baked into the spawn env.
-export const EVREN_MODELS = [
+const EVREN_MODELS = [
   { id: 'evren:glm-5.3', name: 'GLM 5.3 (Evren)' },
   { id: 'evren:deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash (Evren)' },
 ];
 // DeepSeek's own API (Anthropic-compatible), run through the `claude` CLI and billed to
 // the DeepSeek key active in the account menu. Frozen for life like an Evren model.
-export const DEEPSEEK_MODELS = [
+const DEEPSEEK_MODELS = [
   { id: 'deepseek:deepseek-v4-pro', name: 'DeepSeek V4 Pro' },
   { id: 'deepseek:deepseek-flash', name: 'DeepSeek V4.1 Flash' },
 ];
@@ -114,7 +114,7 @@ const DEFAULT_THEME = 'dark';
 // The per-session token/cost meter (Claude statusLine). Default on; stored here
 // but *applied in main* at spawn time, so the value is pushed over IPC. A live
 // session keeps the meter it spawned with — the toggle affects the next session.
-export function isStatusLineEnabled() {
+function isStatusLineEnabled() {
   return localStorage.getItem(STORE.statusLine) !== '0';
 }
 export function setStatusLineEnabled(on) {
@@ -125,7 +125,7 @@ export function setStatusLineEnabled(on) {
 // Whether spawned sessions hook every tool call (default) or only the few tools
 // that drive status, asks and edit tracking — the light mode for sessions that
 // run many subagents. Applied in main at spawn time, like the token meter.
-export function isToolHooksEnabled() {
+function isToolHooksEnabled() {
   return localStorage.getItem(STORE.toolHooks) !== '0';
 }
 export function setToolHooksEnabled(on) {
@@ -179,7 +179,7 @@ export function effortName(id, modelId) {
 // push; consumers re-render off the `ollama-models-updated` window event.
 let ollamaModels = [];
 export function getOllamaModels() { return ollamaModels; }
-export async function refreshOllamaModels() {
+async function refreshOllamaModels() {
   try { ollamaModels = (await window.api?.ollamaList?.()) || []; }
   catch { ollamaModels = []; }
   return ollamaModels;
@@ -190,7 +190,7 @@ export async function refreshOllamaModels() {
 export function isGptViaClaudeCode() {
   return localStorage.getItem(STORE.gptViaClaudeCode) === '1';
 }
-export function setGptViaClaudeCode(on) {
+function setGptViaClaudeCode(on) {
   localStorage.setItem(STORE.gptViaClaudeCode, on ? '1' : '0');
 }
 // The GPT rows new-session menus offer: one family list, on the chosen route.

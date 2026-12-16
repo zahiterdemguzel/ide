@@ -223,8 +223,7 @@ export default function VoiceSheet(
 
   useEffect(() => onVoiceRequest((r) => {
     const h = handlers.current;
-    if (r.kind === 'start') h.start(r.source);
-    else if (r.kind === 'arm') h.arm();
+    if (r.kind === 'arm') h.arm();
     else if (r.kind === 'reveal') h.reveal();
     else if (r.kind === 'disarm') h.disarm();
     // Straight onto the Animated value: ~60 moves a second must not re-render.

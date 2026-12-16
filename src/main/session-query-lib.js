@@ -92,4 +92,4 @@ function interruptedSessionIds(rows, repo) {
   return rows.filter((s) => !s.archived && s.state === 'interrupted' && s.repo === repo).map((s) => s.id);
 }
 
-module.exports = { compileQuery, matchesTerms, sessionHaystack, querySessions, isSessionBusy, idleSessionIds, archivedSessionIds, interruptedSessionIds, DEFAULT_LIMIT, MAX_LIMIT };
+module.exports = { compileQuery, matchesTerms, querySessions, isSessionBusy, idleSessionIds, archivedSessionIds, interruptedSessionIds, DEFAULT_LIMIT, MAX_LIMIT };

@@ -114,10 +114,6 @@ export function lspNotifySaved(model) {
   if (doc && doc.connection) doc.connection.documentSaved(doc);
 }
 
-export function lspStatus(languageId) {
-  return statusByLanguage.get(languageId) || null;
-}
-
 export async function lspDocumentSymbols(model) {
   const doc = model && trackedDocs.get(model.uri.toString());
   if (!doc) return null;

@@ -50,4 +50,4 @@ function formatReq(model) {
   return parts.join(' · ');
 }
 
-module.exports = { HEADROOM, modelFit, formatReq };
+module.exports = { modelFit, formatReq };

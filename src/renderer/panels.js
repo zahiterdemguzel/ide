@@ -13,7 +13,7 @@ const STORE = 'ide.panels';
 
 // id → settings checkbox + i18n label key. The order here is the order shown in
 // the settings dialog. `sessions` is intentionally absent.
-export const PANELS = [
+const PANELS = [
   { id: 'explorer', labelKey: 'settings.panel.explorer' },
   { id: 'git', labelKey: 'settings.panel.git' },
   { id: 'terminal', labelKey: 'settings.panel.terminal' },
@@ -58,7 +58,7 @@ function showEl(el, visible) {
   if (el) el.classList.toggle('is-hidden', !visible);
 }
 
-export function applyPanels() {
+function applyPanels() {
   const explorer = isPanelEnabled('explorer');
   const git = isPanelEnabled('git');
   const terminal = isPanelEnabled('terminal');

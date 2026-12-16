@@ -37,7 +37,6 @@ import { promptTypingDelay, promptSubmitDelay, TUI_READY_MS } from './shared/pro
 const sessions = new Map(); // id -> session state, terminal, and sidebar row
 let activeId = null;
 let pendingDictation = null;
-export const getActiveId = () => activeId;
 
 // Double session: [leftId, rightId] when two terminals share the center (Shift+click
 // a second row), else null. activeId is always one of the pair -- the focused pane
@@ -304,7 +303,7 @@ function requestRepoFocus(id) {
   }, 150);
 }
 
-export function selectSession(id) {
+function selectSession(id) {
   const s = sessions.get(id);
   if (!s || !hideAllOverlays()) return;
   requestRepoFocus(id);
@@ -1780,7 +1779,7 @@ let diffDialogId = null;
 let diffMode = 'unified';   // 'unified' (single column) | 'split' (side-by-side); persists across opens
 let diffPatchText = null;   // the open dialog's patch, kept so the mode toggle re-renders without re-fetching
 
-export function closeDiffDialog() {
+function closeDiffDialog() {
   if (diffDialogId === null) return;
   diffDialogId = null;
   diffPatchText = null;

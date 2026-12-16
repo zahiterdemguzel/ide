@@ -20,7 +20,7 @@ const fontOf = (node, size) => `${size || fontSizeOf(node)}px ${FONT_STACK}`;
 const stripBBCode = (s) => s.replace(/\[\/?[a-zA-Z][^\]]*\]/g, '');
 
 // Greedy word wrap, falling back to character breaks for a single long word.
-export function wrapText(ctx, text, maxWidth) {
+function wrapText(ctx, text, maxWidth) {
   const out = [];
   for (const paragraph of String(text).split('\n')) {
     if (!paragraph) { out.push(''); continue; }

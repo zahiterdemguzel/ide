@@ -291,12 +291,12 @@ function recoverAccounts(store, folders) {
 }
 
 module.exports = {
-  ACCOUNT_KIND_CLAUDE, ACCOUNT_KIND_API_KEY, API_KEY_FILE, APPROVED_KEY_SUFFIX_LENGTH,
+  ACCOUNT_KIND_API_KEY, API_KEY_FILE, APPROVED_KEY_SUFFIX_LENGTH,
   isApiKeyAccount, cleanAccountKind, cleanApiKey, maskApiKey, approveApiKeyInConfig,
   encodeStoredApiKey, decodeStoredApiKey,
   discoveredAccountName, recoverAccounts,
   classifyLogin,
-  DEFAULT_ACCOUNT_ID, KEYCHAIN_BASE_SERVICE, SHARED_CONFIG_ENTRIES, SEEDED_CONFIG_KEYS,
+  DEFAULT_ACCOUNT_ID,
   normalizeAccountStore, serializeAccountStore, resolveActiveAccount, accountFolderName,
   keychainServiceFor, credentialsPathFor, claudeJsonPathFor, accountEnv,
   sharedEntriesToLink, seedAccountConfig, planAccountMove, shouldMoveAfterState,

@@ -54,4 +54,4 @@ function pickOauthCreds(rawBlobs, now) {
   return fallback;
 }
 
-module.exports = { pickOauthToken, pickOauthCreds, tokenFromCredsJson };
+module.exports = { pickOauthToken, pickOauthCreds};

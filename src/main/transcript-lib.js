@@ -556,4 +556,4 @@ function extractTranscriptContext(text, family, fallbackModel) {
   return null;
 }
 
-module.exports = { createState, feed, applyEntry, parseTranscript, toolTitle, userText, hasTranscriptInterrupt, isAgyTurnCanceled, isTranscriptTurnInterrupted, extractAgyFirstPrompt, extractAgyContextUsage, extractCodexContextUsage, extractTranscriptContext, MAX_MESSAGES };
+module.exports = { createState, feed, parseTranscript, toolTitle, userText, hasTranscriptInterrupt, isAgyTurnCanceled, isTranscriptTurnInterrupted, extractAgyFirstPrompt, extractAgyContextUsage, extractCodexContextUsage, extractTranscriptContext, MAX_MESSAGES };

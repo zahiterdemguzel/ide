@@ -9,8 +9,6 @@ import {
 // edit does not touch keeps its original raw string, which is what makes a
 // hand-written scene survive an edit with a one-line diff.
 
-export function readRaw(node, key) { return getProp(node, key); }
-
 // A property's current value, falling back to the schema default.
 export function readProp(node, spec) {
   const raw = getProp(node, spec.key);

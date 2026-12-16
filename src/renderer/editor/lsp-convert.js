@@ -111,7 +111,7 @@ const LSP_TAG_DEPRECATED = 1; // CompletionItemTag / SymbolTag
 
 // ── Markup ──────────────────────────────────────────────────────────────────
 
-export function escapeMarkdown(text) {
+function escapeMarkdown(text) {
   return String(text).replace(/[\\`*_{}[\]()#+\-.!|<>~]/g, '\\$&');
 }
 
@@ -522,7 +522,7 @@ export function configurationSection(settings, section) {
 // `client/registerCapability` method → the ServerCapabilities key it stands for,
 // so a dynamically registered feature can be folded into the static capabilities
 // and providers registered from one merged view.
-export const CAPABILITY_FOR_METHOD = {
+const CAPABILITY_FOR_METHOD = {
   'textDocument/completion': 'completionProvider',
   'textDocument/hover': 'hoverProvider',
   'textDocument/signatureHelp': 'signatureHelpProvider',

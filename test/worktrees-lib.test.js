@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const path = require('path');
 const {
   WORKTREES_REL, worktreeName, branchNameFor, worktreesRoot, worktreePath,
-  branchSlug, titledBranchFor, parseWorktreeList,
+  branchSlug, titledBranchFor,
   isUnder, copyRoots, applySkipList, prescanRows, isMergeConflict, removeVerdict,
 } = require('../src/main/worktrees-lib');
 
@@ -71,49 +71,6 @@ test('titledBranchFor: keeps an id suffix so identical titles cannot collide', (
 
 test('titledBranchFor: empty when the title yields no slug, so the id name stays', () => {
   assert.equal(titledBranchFor(ID, '***'), '');
-});
-
-// --- git worktree list --porcelain ---
-
-test('parseWorktreeList: main tree plus linked worktrees', () => {
-  const out = parseWorktreeList([
-    'worktree /proj',
-    'HEAD abc123',
-    'branch refs/heads/main',
-    '',
-    'worktree /proj/.claude/worktrees/sess-9f1c2b3a',
-    'HEAD def456',
-    'branch refs/heads/ide/sess-9f1c2b3a',
-    '',
-  ].join('\n'));
-  assert.equal(out.length, 2);
-  assert.deepEqual(out.map((w) => w.branch), ['main', 'ide/sess-9f1c2b3a']);
-  assert.equal(out[1].path, '/proj/.claude/worktrees/sess-9f1c2b3a');
-});
-
-test('parseWorktreeList: detached, locked and prunable flags', () => {
-  const out = parseWorktreeList([
-    'worktree /a', 'HEAD abc', 'detached', '',
-    'worktree /b', 'HEAD def', 'branch refs/heads/x', 'locked', '',
-    'worktree /c', 'HEAD ghi', 'prunable gitdir file points to non-existent location', '',
-  ].join('\n'));
-  assert.equal(out[0].detached, true);
-  assert.equal(out[0].branch, '');
-  assert.equal(out[1].locked, true);
-  assert.equal(out[2].prunable, true);
-});
-
-test('parseWorktreeList: tolerates CRLF, a missing trailing blank line and junk', () => {
-  const out = parseWorktreeList('worktree /a\r\nHEAD abc\r\nbranch refs/heads/main\r\n');
-  assert.equal(out.length, 1);
-  assert.equal(out[0].branch, 'main');
-  assert.deepEqual(parseWorktreeList(''), []);
-  assert.deepEqual(parseWorktreeList('HEAD abc\nbranch refs/heads/x'), []);
-});
-
-test('parseWorktreeList: keeps paths containing spaces intact', () => {
-  const out = parseWorktreeList('worktree /My Projects/app\nHEAD abc\n');
-  assert.equal(out[0].path, '/My Projects/app');
 });
 
 // --- what the seeding copy carries ---

@@ -459,5 +459,5 @@ function ensureFolderTrusted(dir, accountConfigDir = null) {
 module.exports = {
   resolveClaude, ensureFolderTrusted, runHaiku, claudeAvailable, readUsage,
   // General-purpose access for other features (inline AI assist in the editor).
-  callMessages, runCli, readOauthToken, readOauthTokenAsync, readOauthCreds, readOauthCredsAsync, probeOauthToken, activeConfigDir, HAIKU_MODEL, CC_IDENTITY,
+  callMessages, runCli, readOauthTokenAsync, readOauthCreds, readOauthCredsAsync, probeOauthToken, activeConfigDir, CC_IDENTITY,
 };

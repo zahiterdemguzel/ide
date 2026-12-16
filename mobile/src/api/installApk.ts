@@ -355,7 +355,7 @@ export async function installApk(conn: InstallConn, rel: string, name: string) {
 
 // Any other binary the phone can't view as text: download it the same way, then
 // hand it to whichever app on the phone opens that type.
-export async function openBinaryFile(conn: InstallConn, rel: string, name: string) {
+async function openBinaryFile(conn: InstallConn, rel: string, name: string) {
   const dest = await fetchToCache(conn, rel, name);
   await openInOtherApp(dest, name);
 }

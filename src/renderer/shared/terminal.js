@@ -100,7 +100,7 @@ export function attachRenderer(term) {
 // the active theme into an xterm theme object by reading the --term-* custom
 // properties off <html> (defined per theme in styles/themes.css). New terminals
 // pick these up at construction; live ones are refreshed via refreshTermThemes.
-export function termTheme() {
+function termTheme() {
   const cs = getComputedStyle(document.documentElement);
   const v = (name, fallback) => cs.getPropertyValue(name).trim() || fallback;
   return {

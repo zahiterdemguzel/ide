@@ -6,7 +6,7 @@ import { getProp, attrStr, parseNums, parseRef, unquote } from '../../shared/tsc
 // preview aims to look like the game, not to be pixel-exact.
 
 export const FONT_STACK = "'Segoe UI', system-ui, -apple-system, sans-serif";
-export const DEFAULT_FONT_SIZE = 16;
+const DEFAULT_FONT_SIZE = 16;
 
 // Godot's Color(r, g, b, a) is float 0..1; a missing alpha means opaque.
 export function colorOf(raw, fallback = null) {
@@ -84,7 +84,7 @@ const cornerNums = (sec, def) => ['top_left', 'top_right', 'bottom_right', 'bott
 // A `SubResource("StyleBoxFlat_x")` reference resolved into a paintable box.
 // StyleBoxEmpty draws nothing; StyleBoxTexture and StyleBoxLine fall back to a
 // flat approximation, which is enough to keep the layout readable.
-export function styleBoxOf(doc, raw, fallback = null) {
+function styleBoxOf(doc, raw, fallback = null) {
   const sec = subResourceOf(doc, raw);
   if (!sec) return fallback;
   const type = attrStr(sec, 'type');
@@ -104,17 +104,6 @@ export function styleBoxOf(doc, raw, fallback = null) {
     return box({ fill: colorOf(getProp(sec, 'color'), 'rgba(120, 120, 128, 1)'), contentMargin });
   }
   return box({ fill: 'rgba(60, 60, 68, 0.6)', contentMargin });
-}
-
-// theme_override_* buckets for a node, as plain maps keyed by the name after
-// the slash (`theme_override_colors/font_color` → colors.font_color).
-export function themeOverridesOf(node) {
-  const out = { colors: {}, fonts: {}, font_sizes: {}, constants: {}, styles: {} };
-  for (const p of node.props) {
-    const m = /^theme_override_(colors|fonts|font_sizes|constants|styles)\/(.+)$/.exec(p.key);
-    if (m) out[m[1]][m[2]] = p.value;
-  }
-  return out;
 }
 
 // The font colour a control paints text in: its override, else the default.

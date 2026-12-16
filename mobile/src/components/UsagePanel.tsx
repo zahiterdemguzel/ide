@@ -32,7 +32,7 @@ const WINDOWS: Array<{ key: string; label: string; caption: string }> = [
 const TICK_MS = 30000;
 
 // "2h 14m", "14m", "under a minute", or "" when the window carries no reset time.
-export function formatResetLong(resetAt: number | null, nowMs: number): string {
+function formatResetLong(resetAt: number | null, nowMs: number): string {
   if (resetAt == null) return '';
   const mins = Math.round((resetAt - nowMs) / 60000);
   if (mins <= 0) return 'any moment';

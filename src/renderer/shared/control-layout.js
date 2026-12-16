@@ -40,7 +40,7 @@ export function buildControlTree(doc) {
 
 // --- containers -------------------------------------------------------------
 
-export const CONTAINER_TYPES = new Set([
+const CONTAINER_TYPES = new Set([
   'BoxContainer', 'HBoxContainer', 'VBoxContainer', 'GridContainer',
   'CenterContainer', 'MarginContainer', 'PanelContainer', 'AspectRatioContainer',
   'ScrollContainer', 'SplitContainer', 'HSplitContainer', 'VSplitContainer',

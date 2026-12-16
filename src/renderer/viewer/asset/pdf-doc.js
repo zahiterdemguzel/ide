@@ -9,7 +9,7 @@ import { base64ToArrayBuffer } from '../../shared/base64.js';
 // so pdf.js treats its own (same-folder) worker as cross-origin and wraps it
 // in a blob: worker, which the app CSP blocks — the document then never opens.
 let pdfjsPromise = null;
-export function loadPdfjs() {
+function loadPdfjs() {
   if (!pdfjsPromise) {
     pdfjsPromise = Promise.all([
       import('pdfjs-dist'),

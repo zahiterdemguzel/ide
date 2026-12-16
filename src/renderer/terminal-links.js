@@ -22,7 +22,7 @@ subscribeLinkMod((down) => {
   hoveredLink.link.decorations.pointerCursor = down;
 });
 
-export function clearHoveredLinkFor(term) {
+function clearHoveredLinkFor(term) {
   if (hoveredLink && hoveredLink.term === term) hoveredLink = null;
 }
 

@@ -49,4 +49,4 @@ function installCrashLogging() {
   });
 }
 
-module.exports = { installCrashLogging, writeCrashLog, crashDir };
+module.exports = { installCrashLogging};

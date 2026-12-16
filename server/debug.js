@@ -98,7 +98,7 @@ const shared = createDebug();
 
 module.exports = {
   DEBUG_ENV,
-  parseScopes, scopeEnabled, redact, formatFields, formatLine, createDebug,
+  parseScopes, scopeEnabled, redact, formatLine, createDebug,
   debugFor: shared.debugFor,
   debugEnabled: shared.enabled,
 };

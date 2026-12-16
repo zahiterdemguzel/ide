@@ -156,7 +156,6 @@ module.exports = {
   rewriteResponseHeaders,
   normalizeForwardPath,
   COOKIE,
-  TOKEN_PARAM,
   TOKEN_TTL_MS,
   HOP,
 };

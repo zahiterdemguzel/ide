@@ -184,6 +184,6 @@ function fromElk(laidOut, view, edgeMeta = []) {
 }
 
 module.exports = {
-  CHAR_W, PAD_X, HEADER_H, ROW_H, MIN_W, MAX_W, MAX_ROWS, LAYOUT, COMMON,
-  sizeOf, subLabel, memberLabel, visibleMembers, toElk, fromElk,
+  CHAR_W, PAD_X, HEADER_H, ROW_H, MIN_W, MAX_W, MAX_ROWS,
+  sizeOf, memberLabel, toElk, fromElk,
 };

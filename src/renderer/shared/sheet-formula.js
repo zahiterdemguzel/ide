@@ -10,7 +10,7 @@ import { parseA1, parseRange } from './sheet-model.js';
 
 // Excel-style error values are plain strings beginning with '#'. We throw them
 // as exceptions during evaluation and surface the code as the cell result.
-export class FormulaError extends Error {
+class FormulaError extends Error {
   constructor(code) { super(code); this.code = code; }
 }
 const ERR = (code) => { throw new FormulaError(code); };

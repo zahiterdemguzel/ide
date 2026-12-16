@@ -308,7 +308,7 @@ const isStreamEvent = (ch) => STREAM_EVENTS.has(ch);
 const MAX_RES_BYTES = 12 * 1024 * 1024;
 
 module.exports = {
-  PROTO_VERSION, REMOTE_CHANNELS, REMOTE_EVENTS, STREAM_EVENTS, ERR, MAX_RES_BYTES,
+  PROTO_VERSION, STREAM_EVENTS, ERR, MAX_RES_BYTES,
   parseMessage, hello, paired, authOk, authErr, resOk, resErr, ev, fwdOk, fwdErr,
   rtcAnswer, rtcIce, rtcUnavailable,
   canCall, isRemoteEvent, isStreamEvent,

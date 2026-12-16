@@ -12,13 +12,6 @@ const LAST_SEEN_SAVE_INTERVAL_MS = 60 * 1000;
 const newToken = () => crypto.randomBytes(32).toString('base64url');
 const hashToken = (token) => crypto.createHash('sha256').update(token).digest('hex');
 
-// timingSafeEqual requires equal lengths; sha256 hex always is.
-function hashMatches(token, tokenHash) {
-  const a = Buffer.from(hashToken(token));
-  const b = Buffer.from(tokenHash);
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
-}
-
 // One live pairing token at a time. Single-use, TTL-bound, invalidated after
 // repeated failures so the QR can't be brute-forced while displayed.
 function createPairingState(now = Date.now) {
@@ -84,6 +77,6 @@ const listDevices = (store) => store.load().map(({ id, name, createdAt, lastSeen
 
 module.exports = {
   PAIR_TOKEN_TTL_MS, MAX_PAIR_FAILURES,
-  newToken, hashToken, hashMatches,
+  hashToken,
   createPairingState, createDevice, verifyDevice, revokeDevice, listDevices,
 };

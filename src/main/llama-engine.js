@@ -24,7 +24,6 @@ const {
 const LLAMA_DIR = path.join(sharedDataDir, 'llama');
 const MODELS_DIR = path.join(LLAMA_DIR, 'models');
 
-function getModelsDir() { return MODELS_DIR; }
 function modelPathFor(name) { return path.join(MODELS_DIR, `${name}.gguf`); }
 
 // --- lazy node-llama-cpp handle ----------------------------------------------
@@ -268,35 +267,50 @@ async function listInstalled() {
 }
 
 const activeDownloads = new Map(); // name -> downloader
+const cancelledPulls = new Set(); // names whose in-flight pull the user cancelled
 
 // Download a GGUF for `name` from the node-llama-cpp `source` URI, reporting the
 // same { phase, pct, done, error } progress shape the renderer already handles
-// (via parsePullProgress). Cancelable through cancelPull(name).
+// (via parsePullProgress). Cancelable through cancelPull(name); resolves to
+// { cancelled } so callers can tell a user cancel from a finished download.
 async function pull(source, name, onProgress) {
+  cancelledPulls.delete(name);
   fs.mkdirSync(MODELS_DIR, { recursive: true });
-  const { createModelDownloader } = await nlc();
   const report = (status) => { if (onProgress) onProgress(parsePullProgress(status)); };
-  const downloader = await createModelDownloader({
-    modelUri: source,
-    dirPath: MODELS_DIR,
-    fileName: `${name}.gguf`,
-    deleteTempFileOnCancel: true,
-    onProgress({ totalSize, downloadedSize }) {
-      report({ status: 'downloading', total: totalSize, completed: downloadedSize });
-    },
-  });
-  activeDownloads.set(name, downloader);
   try {
-    await downloader.download();
-    report({ status: 'success' });
+    const { createModelDownloader } = await nlc();
+    const downloader = await createModelDownloader({
+      modelUri: source,
+      dirPath: MODELS_DIR,
+      fileName: `${name}.gguf`,
+      deleteTempFileOnCancel: true,
+      onProgress({ totalSize, downloadedSize }) {
+        report({ status: 'downloading', total: totalSize, completed: downloadedSize });
+      },
+    });
+    activeDownloads.set(name, downloader);
+    // A cancel that landed while the downloader was still being created.
+    if (cancelledPulls.has(name)) await downloader.cancel();
+    else await downloader.download();
+  } catch (err) {
+    // A cancelled ipull download may either resolve early or reject with a stream
+    // error depending on timing; either way the user asked for it, so it's not an error.
+    if (!cancelledPulls.has(name)) throw err;
   } finally {
     activeDownloads.delete(name);
   }
+  if (cancelledPulls.delete(name)) return { cancelled: true };
+  report({ status: 'success' });
+  return { cancelled: false };
 }
 
 function cancelPull(name) {
-  const d = activeDownloads.get(name);
-  if (d) { try { d.cancel(); } catch { /* already gone */ } activeDownloads.delete(name); }
+  cancelledPulls.add(name);
+  const downloader = activeDownloads.get(name);
+  if (downloader) {
+    downloader.cancel().catch(() => { /* already gone */ });
+    activeDownloads.delete(name);
+  }
 }
 
 async function remove(name) {
@@ -344,5 +358,4 @@ module.exports = {
   removeAll,
   stop,
   detectSystem,
-  getModelsDir,
 };

@@ -401,7 +401,7 @@ export function addSubResource(doc, type, props = []) {
 
 // load_steps = every ext/sub resource + the scene itself; Godot omits it when
 // the scene alone loads. Kept as the first descriptor attribute, Godot's slot.
-export function updateLoadSteps(doc) {
+function updateLoadSteps(doc) {
   const count = doc.sections.filter((s) => s.tag === 'ext_resource' || s.tag === 'sub_resource').length;
   const i = doc.header.attrs.findIndex((a) => a.key === 'load_steps');
   if (count === 0) { if (i >= 0) doc.header.attrs.splice(i, 1); return; }

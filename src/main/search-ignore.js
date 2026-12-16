@@ -48,5 +48,5 @@ function shouldSkipDir(name) {
 const GREP_EXCLUDE_PATHSPECS = [...IGNORED_DIRS].map((d) => `:(exclude,glob)**/${d}/**`);
 
 module.exports = {
-  IGNORED_DIRS, IGNORED_DIR_GROUPS, DOT_DIR_ALLOWLIST, shouldSkipDir, GREP_EXCLUDE_PATHSPECS,
+  IGNORED_DIRS, shouldSkipDir, GREP_EXCLUDE_PATHSPECS,
 };

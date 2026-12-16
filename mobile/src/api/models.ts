@@ -98,7 +98,7 @@ export function effortsFor(modelId: string | null | undefined): Effort[] {
 // but not install them — management is desktop-only.
 export type OllamaModel = { id: string; name: string; size?: number | null; fit?: { level: string } };
 export const isOllamaId = (v: string | null | undefined): boolean => typeof v === 'string' && v.startsWith('ollama:');
-export const ollamaLabel = (id: string): string => (isOllamaId(id) ? id.slice('ollama:'.length) : id);
+const ollamaLabel = (id: string): string => (isOllamaId(id) ? id.slice('ollama:'.length) : id);
 
 // How hard the model thinks before it answers. Like the model, the level picked in the
 // chat's badge is remembered (setSessionEffort) and becomes the default for the next

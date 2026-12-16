@@ -660,7 +660,7 @@ historySearch.oninput = () => {
   historySearchTimer = setTimeout(renderHistory, 100);
 };
 
-export async function refreshHistory() {
+async function refreshHistory() {
   const r = await window.api.gitLog();
   allCommits = r.ok ? r.commits : [];
   incomingCommits = r.ok ? (r.incoming || []) : [];

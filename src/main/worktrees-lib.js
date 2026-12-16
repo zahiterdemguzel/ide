@@ -55,30 +55,6 @@ function titledBranchFor(id, title) {
   return slug ? `ide/${slug}-${worktreeName(id).slice(-4)}` : '';
 }
 
-// `git worktree list --porcelain`: stanzas separated by blank lines, each a set
-// of `key value` (or bare-key) lines. We care about the path, the checked-out
-// branch (absent when detached), and whether git considers it stale/locked.
-function parseWorktreeList(stdout) {
-  const out = [];
-  let cur = null;
-  for (const raw of String(stdout || '').split('\n')) {
-    const line = raw.replace(/\r$/, '');
-    if (!line.trim()) { if (cur) { out.push(cur); cur = null; } continue; }
-    const sp = line.indexOf(' ');
-    const key = sp === -1 ? line : line.slice(0, sp);
-    const value = sp === -1 ? '' : line.slice(sp + 1);
-    if (key === 'worktree') { if (cur) out.push(cur); cur = { path: value, head: '', branch: '', detached: false, locked: false, prunable: false }; continue; }
-    if (!cur) continue;
-    if (key === 'HEAD') cur.head = value;
-    else if (key === 'branch') cur.branch = value.replace(/^refs\/heads\//, '');
-    else if (key === 'detached') cur.detached = true;
-    else if (key === 'locked') cur.locked = true;
-    else if (key === 'prunable') cur.prunable = true;
-  }
-  if (cur) out.push(cur);
-  return out.filter((w) => w.path);
-}
-
 // Paths that must never be copied into a new worktree, whatever git reports:
 // the repo's own metadata, and the worktrees directory itself (copying it would
 // recurse into every sibling worktree — potentially gigabytes, and nonsense).
@@ -163,8 +139,8 @@ function removeVerdict({ live = false, dirty = false, unmerged = 0, unpushed = 0
 }
 
 module.exports = {
-  WORKTREES_REL, WORKTREES_GITIGNORE, NEVER_COPY,
+  WORKTREES_REL, WORKTREES_GITIGNORE,
   worktreeName, branchNameFor, worktreesRoot, worktreePath,
-  branchSlug, titledBranchFor, parseWorktreeList,
+  branchSlug, titledBranchFor,
   isUnder, copyRoots, applySkipList, prescanRows, isMergeConflict, removeVerdict,
 };

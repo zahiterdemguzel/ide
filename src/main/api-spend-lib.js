@@ -245,7 +245,7 @@ function overBudgetError(limitUsd) {
 }
 
 module.exports = {
-  MODEL_PRICES, priceKeyFor, costOfUsage, createUsageReader,
+  priceKeyFor, costOfUsage, createUsageReader,
   normalizeBudget, currentBudget, addSpend, withLimit, resetSpend, isOverBudget,
   budgetUsageView, overBudgetError,
 };

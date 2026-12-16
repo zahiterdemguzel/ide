@@ -118,7 +118,6 @@ function catalogFilter(catalog, query) {
 }
 
 module.exports = {
-  OLLAMA_PREFIX,
   isOllamaId,
   toOllamaId,
   ollamaName,

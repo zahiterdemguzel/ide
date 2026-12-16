@@ -48,7 +48,7 @@ let lastRenderedRow = null;
 const MIN_HEIGHT = 90;
 const MAX_HEIGHT_RATIO = 0.8;
 
-export const isConsoleOpen = () => !rootEl.classList.contains('collapsed');
+const isConsoleOpen = () => !rootEl.classList.contains('collapsed');
 const isConsoleVisible = () => isConsoleOpen() && (!webViewEl || webViewEl.style.display !== 'none');
 
 export function setConsoleOpen(open) {

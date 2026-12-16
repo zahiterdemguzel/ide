@@ -225,7 +225,7 @@ const PASSTHROUGH_REQUESTS = new Set([
 ]);
 
 module.exports = {
-  encodeDapMessage, createDapReader, adapterFor, substDeep, findPlaceholders,
+  encodeDapMessage, createDapReader, adapterFor, findPlaceholders,
   adapterArguments, fileDebugTarget, attachSocketTarget, pythonCommand, newestBundledDebugpy,
   shellCommandLine, terminalEnv, sourceBreakpoints, defaultExceptionFilters,
   repoRelative, PASSTHROUGH_REQUESTS,

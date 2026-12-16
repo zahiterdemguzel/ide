@@ -123,7 +123,7 @@ export async function showWeb(url) { if (clearCenter()) return showLazy('web', '
 // Toolbar browser button: toggle the (persistent) browser overlay. If it's
 // already showing, close it (back to the active session); the page keeps running
 // in the background — closing is not terminating. Otherwise reveal it.
-export async function toggleWeb() {
+async function toggleWeb() {
   if (mod.web && mod.web.isWebOpen()) { closeOverlay(); return; }
   if (clearCenter()) return showLazy('web', 'openWeb');
 }
@@ -131,7 +131,7 @@ export async function toggleWeb() {
 // Toolbar diagram button: toggle the project-structure overlay. Unlike the
 // browser, reopening always re-indexes (openDiagram does the refresh) — a
 // diagram that describes an older version of the project is worse than none.
-export async function toggleDiagram() {
+async function toggleDiagram() {
   if (mod.diagram && mod.diagram.isDiagramOpen()) { closeOverlay(); return; }
   if (clearCenter()) return showLazy('diagram', 'openDiagram');
 }

@@ -49,7 +49,6 @@ let repoPath = cliFolder();
 let activeWorktree = null;
 const getMainRepoPath = () => repoPath;
 const getRepoPath = () => activeWorktree || repoPath;
-const getActiveWorktree = () => activeWorktree;
 
 // Seed the OS-native recent menus (Windows Jump List / macOS Dock menu). The
 // refresh is ready-gated, so this pre-`ready` call is safely deferred.
@@ -174,4 +173,4 @@ async function openRecentInPlace(dir) {
 // title is not where the active tree belongs (the pane-header tint is).
 ipcMain.handle('set-window-title', () => setWindowTitle(repoPath));
 
-module.exports = { getRepoPath, getMainRepoPath, getActiveWorktree, setActiveWorktree, getRecentFolders, setRepoPath, repoRoot, onRepoChange };
+module.exports = { getRepoPath, getMainRepoPath, setActiveWorktree, getRecentFolders, repoRoot, onRepoChange };

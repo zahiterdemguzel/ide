@@ -28,9 +28,6 @@ const LANG_BY_EXT = {
   gd: 'gdscript',
 };
 
-// Languages served by a tree-sitter wasm grammar (everything except GDScript).
-const WASM_LANGS = ['javascript', 'typescript', 'tsx', 'python', 'java', 'c_sharp', 'cpp'];
-
 const langForPath = (file) => LANG_BY_EXT[(file.split('.').pop() || '').toLowerCase()] || null;
 
 // --- tree-sitter queries ---------------------------------------------------
@@ -472,8 +469,8 @@ const GD_KEYWORDS = new Set([
 ]);
 
 module.exports = {
-  LANG_BY_EXT, WASM_LANGS, QUERIES, langForPath,
+  QUERIES, langForPath,
   flattenCaptures, fromCaptures, extractGdscript,
-  splitQualified, nestDefinitions, enclosingDef, signatureOf, visibilityOf,
-  packageOf, cleanTypeName, cleanImport,
+  splitQualified, signatureOf, visibilityOf,
+  packageOf, cleanTypeName,
 };

@@ -1,4 +1,4 @@
-import { edgePath, memberLabel, fitLabel, transformAttr } from '../../shared/diagram-view.js';
+import { edgePath, memberLabel, fitLabel } from '../../shared/diagram-view.js';
 
 // --- diagram painter ---
 // Turns the positioned graph the main process sent into SVG. Nothing here
@@ -53,10 +53,6 @@ export function createSvg() {
   root.appendChild(el('g', { class: 'dg-nodes' }));
   svg.appendChild(root);
   return svg;
-}
-
-export function applyTransform(svg, t) {
-  svg.querySelector('#diagram-root').setAttribute('transform', transformAttr(t));
 }
 
 // Paint a whole diagram. Folders are drawn first so their children land on top
