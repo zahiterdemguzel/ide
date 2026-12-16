@@ -105,6 +105,17 @@ function agySpawnEnv(baseEnv, ideId, port) {
   return { ...baseEnv, [ENV_SESSION_ID]: ideId, [ENV_HOOK_PORT]: String(port) };
 }
 
+// Context window sizes in tokens for Antigravity models.
+const GEMINI_CONTEXT_TOKENS = 1_000_000;
+const CLAUDE_CONTEXT_TOKENS = 200_000;
+function agyContextWindow(model) {
+  const name = agyModelName(model);
+  if (!name) return null;
+  if (name.startsWith('gemini-')) return GEMINI_CONTEXT_TOKENS;
+  if (name.startsWith('claude-')) return CLAUDE_CONTEXT_TOKENS;
+  return null;
+}
+
 // Antigravity (`agy`) has no Ctrl+S draft-stash, so move to end-of-line (Ctrl+E),
 // kill the current draft to its kill ring (Ctrl+U), run the slash command, and
 // yank the draft back (Ctrl+Y).
@@ -154,6 +165,6 @@ function normalizeAgyPayload(p) {
 
 module.exports = {
   AGY_PREFIX, isAgyId, agyModelName, agyHookCommand, mergeAgyHooks, withExcludeLine,
-  agySpawnArgs, agySpawnEnv, agyModelWithEffort, agySlashCommand, normalizeAgyPayload,
+  agySpawnArgs, agySpawnEnv, agyModelWithEffort, agyContextWindow, agySlashCommand, normalizeAgyPayload,
   HOOKS_DIR, HOOKS_FILE, ENV_SESSION_ID, ENV_HOOK_PORT,
 };

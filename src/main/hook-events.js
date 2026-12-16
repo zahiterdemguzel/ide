@@ -194,15 +194,15 @@ function deriveStatus(payload, tracking = {}, opts = {}) {
       agents = [...agents.filter((a) => a.id !== id), { id, at }];
     }
     agentContext = !started;
-  } else if (ev === 'UserPromptSubmit') {
+  } else if (ev === 'UserPromptSubmit' || ev === 'PreInvocation') {
     // An unmatched legacy spawn may never have started (e.g. a denied tool).
     // An identified agent can still be working across several main turns.
-    if (!active.length && !agents.length && origin === MAIN_ORIGIN) {
+    if (ev === 'UserPromptSubmit' && !active.length && !agents.length && origin === MAIN_ORIGIN) {
       subagents = 0; stoppedIds = []; stopped = false;
     }
     if (origin === MAIN_ORIGIN || (!active.length && !agents.length && !subagents)) interrupted = false;
     touchOrigin();
-  } else if (ev === 'PreToolUse' || ev === 'PostToolUse' || ev === 'PreInvocation') {
+  } else if (ev === 'PreToolUse' || ev === 'PostToolUse') {
     // Tool activity means this conversation is running (again) — e.g. a main
     // agent re-invoked to process a finished background task — so a stop
     // arriving mid-work must not settle the session out from under it.
@@ -368,7 +368,18 @@ function hookOriginId(family, agentSessionId) {
   return family === 'codex' || family === 'agy' ? '' : agentSessionId;
 }
 
+const isInterruptKey = (data) => data === '\x1b' || data === '\x03';
+const canStartInterruptCheck = (family, state, hasTarget, hasPty) => (
+  Boolean(hasPty && (hasTarget || family === 'agy') && ['working', 'needs-input'].includes(state))
+);
+const shouldKeepInterruptCheck = (family, state) => (
+  ['working', 'needs-input', 'bg-agents'].includes(state)
+  || ((family === 'agy' || family === 'codex') && state === 'completed')
+);
+const shouldSettleInterrupt = (family, state) => family === 'agy' && state === 'working';
+
 module.exports = {
   eventToState, deriveStatus, shouldApplyState,
   hooksSettings, normalizeHookPayload, hookOriginId, isUsageLimitStop, ORIGIN_STALE_MS,
+  isInterruptKey, canStartInterruptCheck, shouldKeepInterruptCheck, shouldSettleInterrupt,
 };

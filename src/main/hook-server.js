@@ -6,14 +6,14 @@ const { setTimeout: delay } = require('timers/promises');
 const { sendToRenderer } = require('./window');
 // Pure event->state mapping, resume-downgrade rule, and settings JSON live in the
 // Electron-free sibling so they stay unit-tested (see test/hook-events.test.js).
-const { deriveStatus, shouldApplyState, hooksSettings: buildHooksSettings, normalizeHookPayload, hookOriginId } = require('./hook-events');
+const { deriveStatus, shouldApplyState, hooksSettings: buildHooksSettings, normalizeHookPayload, hookOriginId, isInterruptKey, canStartInterruptCheck, shouldKeepInterruptCheck, shouldSettleInterrupt } = require('./hook-events');
 const { statusLineCommand } = require('./statusline');
 const { sanitizeContextReport } = require('./statusline-lib');
 const { seenImagesFromPayload } = require('./seen-images-lib');
 const { recordSeenImage } = require('./seen-images');
 const { modelFamily } = require('./agent-providers');
 const { normalizeAgyPayload } = require('./agy-lib');
-const { hasTranscriptInterrupt } = require('./transcript-lib');
+const { hasTranscriptInterrupt, isTranscriptTurnInterrupted, extractTranscriptContext } = require('./transcript-lib');
 const { processListCommand, parseProcessList, hasClaudeToolShell } = require('./background-work-lib');
 // Runtime-only seam: the request handler calls into sessions, and sessions calls
 // hooksSettings()/getHookPort() here — both happen well after module load, so the
@@ -132,66 +132,86 @@ function handleStatus(payload, originId) {
   if (state) applyHookState(id, state);
 }
 
-function noteInterruptTarget(payload, originId) {
+function noteInterruptTarget(payload, originId, family) {
   const { session_id: id, hook_event_name: event, transcript_path: file, agent_id: agentId } = payload;
   if (agentId || event === 'SubagentStart' || event === 'SubagentStop') return;
   const target = interruptTargets.get(id);
-  if (event === 'SessionStart' || event === 'UserPromptSubmit') {
+  if (event === 'SessionStart' || event === 'UserPromptSubmit' || event === 'PreInvocation') {
     interruptChecks.delete(id);
     if (file) interruptTargets.set(id, { file, originId });
   } else if (!target && file) {
     interruptTargets.set(id, { file, originId });
-  } else if (target?.originId === originId && (event === 'Stop' || event === 'StopFailure')) {
+  } else if (target?.originId === originId && (event === 'Stop' || event === 'StopFailure') && family !== 'agy' && family !== 'codex') {
     interruptChecks.delete(id);
   }
 }
 
 const INTERRUPT_CHECK_MS = 4000;
+const AGY_INTERRUPT_SETTLE_MS = 600;
 const INTERRUPT_POLL_MS = 200;
 const INTERRUPT_TAIL_BYTES = 128 * 1024;
+const CONTEXT_TAIL_BYTES = 512 * 1024;
 
-async function readTranscriptTail(file) {
+async function readTranscriptTail(file, maxBytes = INTERRUPT_TAIL_BYTES) {
   const handle = await open(file, 'r');
   try {
     const { size } = await handle.stat();
-    const buffer = Buffer.alloc(Math.min(size, INTERRUPT_TAIL_BYTES));
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, size - buffer.length);
-    return buffer.toString('utf8', 0, bytesRead);
+    const start = Math.max(0, size - maxBytes);
+    const len = size - start;
+    if (len <= 0) return '';
+    const buffer = Buffer.allocUnsafe(len);
+    const { bytesRead } = await handle.read(buffer, 0, len, start);
+    const text = buffer.toString('utf8', 0, bytesRead);
+    if (start > 0) {
+      const nl = text.indexOf('\n');
+      return nl >= 0 ? text.slice(nl + 1) : '';
+    }
+    return text;
   } finally {
     await handle.close();
   }
 }
 
+async function emitTurnInterrupted(id, originId) {
+  const payload = { session_id: id, hook_event_name: 'TurnInterrupted' };
+  handleStatus(payload, originId || '');
+  const meta = await sessions.recordSessionActivity(payload);
+  if (meta) sendToRenderer('session-meta', meta);
+}
+
 // Only poll briefly after a cancellation keystroke. This keeps transcript I/O
 // off the normal desktop typing path and lets the CLI take time to log the abort.
 async function checkInterruptInput(id, data) {
-  if (data !== '\x1b' && data !== '\x03') return;
+  if (!isInterruptKey(data)) return;
   const session = sessions.sessions.get(id);
+  const family = modelFamily(session?.model);
   const target = interruptTargets.get(id);
-  if (!target || !session?.pty || !['working', 'needs-input'].includes(session.state)) return;
+  if (!canStartInterruptCheck(family, session?.state, Boolean(target), Boolean(session?.pty))) return;
   const { pty } = session;
   const existing = interruptChecks.get(id);
   const since = Date.now();
+  const checkMs = family === 'agy' ? AGY_INTERRUPT_SETTLE_MS : INTERRUPT_CHECK_MS;
   if (existing?.pty === pty) {
-    existing.until = since + INTERRUPT_CHECK_MS;
+    existing.until = since + checkMs;
     return;
   }
-  const check = { pty, until: since + INTERRUPT_CHECK_MS };
+  const check = { pty, until: since + checkMs };
   interruptChecks.set(id, check);
   const isCurrent = () => interruptChecks.get(id) === check && session.pty === pty
-    && ['working', 'needs-input', 'bg-agents'].includes(session.state);
+    && shouldKeepInterruptCheck(family, session.state);
   try {
     while (isCurrent() && Date.now() < check.until) {
       await delay(INTERRUPT_POLL_MS);
       if (!isCurrent()) return;
-      const text = await readTranscriptTail(target.file).catch(() => '');
+      const text = target?.file ? await readTranscriptTail(target.file).catch(() => '') : '';
       if (!isCurrent()) return;
-      if (!hasTranscriptInterrupt(text, modelFamily(session.model), since)) continue;
-      const payload = { session_id: id, hook_event_name: 'TurnInterrupted' };
-      handleStatus(payload, target.originId);
-      const meta = await sessions.recordSessionActivity(payload);
-      if (meta) sendToRenderer('session-meta', meta);
+      if (!hasTranscriptInterrupt(text, family, since)) continue;
+      await emitTurnInterrupted(id, target?.originId);
       return;
+    }
+    // agy writes no transcript entry and fires no Stop hook when canceled mid-response.
+    if (isCurrent() && shouldSettleInterrupt(family, session.state)) {
+      await emitTurnInterrupted(id, target?.originId);
     }
   } catch (err) {
     sessions.reportSessionError('tracking a session interruption', err);
@@ -243,16 +263,21 @@ async function forwardSeenImages(payload) {
 // only costs an IPC message when the number actually moved.
 const lastContextReport = new Map();
 
-// A session's statusLine script reporting its live context-window fill (see
-// statusline-script.js reportContext). Forwarded to the session bar's badge.
-function handleContextReport(ideId, body) {
-  let report;
-  try { report = sanitizeContextReport(JSON.parse(body)); } catch { return; }
+// A session's statusLine script (or agy transcript reader) reporting its live
+// context-window fill. Deduplicated and forwarded to the session bar's badge.
+function emitContextReport(ideId, rawReport) {
+  const report = sanitizeContextReport(rawReport);
   if (!ideId || !report) return;
   const key = JSON.stringify(report);
   if (lastContextReport.get(ideId) === key) return;
   lastContextReport.set(ideId, key);
   sendToRenderer('session-context', { id: ideId, ...report });
+}
+
+function handleContextReport(ideId, body) {
+  let parsed;
+  try { parsed = JSON.parse(body); } catch { return; }
+  emitContextReport(ideId, parsed);
 }
 
 function startHookServer() {
@@ -285,8 +310,16 @@ function startHookServer() {
           // Codex generates its own ID even for the main conversation. It must
           // represent the main origin, not a Claude-style fork.
           const session = sessions.sessions.get(payload.session_id);
-          const originId = hookOriginId(modelFamily(session?.model), normalized.agentSessionId);
-          if (session) noteInterruptTarget(payload, originId);
+          const family = modelFamily(session?.model);
+          const originId = hookOriginId(family, normalized.agentSessionId);
+          if ((family === 'agy' || family === 'codex') && payload.hook_event_name === 'Stop') {
+            const file = payload.transcript_path || session?.transcript;
+            if (file) {
+              const tail = await readTranscriptTail(file, CONTEXT_TAIL_BYTES).catch(() => '');
+              if (isTranscriptTurnInterrupted(tail, family)) payload = { ...payload, hook_event_name: 'TurnInterrupted' };
+            }
+          }
+          if (session) noteInterruptTarget(payload, originId, family);
           handleStatus(payload, originId);
         }
         // Await before answering the hook: on PreToolUse this snapshots the
@@ -299,6 +332,17 @@ function startHookServer() {
         if (meta) sendToRenderer('session-meta', meta);
         // Not awaited: showing the image must never hold up the tool's hook reply.
         if (payload.session_id) forwardSeenImages(payload).catch((err) => console.error('[seen images]', err.message));
+        // agy and codex have no statusLine script; read their latest token counts from the transcript.
+        const ctxSession = payload.session_id && sessions.sessions.get(payload.session_id);
+        const ctxFamily = ctxSession && modelFamily(ctxSession.model);
+        if ((ctxFamily === 'agy' || ctxFamily === 'codex') && (payload.transcript_path || ctxSession.transcript)) {
+          readTranscriptTail(payload.transcript_path || ctxSession.transcript, CONTEXT_TAIL_BYTES)
+            .then((text) => {
+              const report = extractTranscriptContext(text, ctxFamily, ctxSession.model);
+              if (report) emitContextReport(payload.session_id, report);
+            })
+            .catch(() => {});
+        }
       } catch (err) {
         // Tracking this session's activity failed — surface it instead of silently
         // losing the session's edit/commit state (and never crash the hook server).

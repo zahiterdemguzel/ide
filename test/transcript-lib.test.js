@@ -241,3 +241,36 @@ test('user lines the person did not type are not drawn as their messages', () =>
   const changed = feed(st, machine + user('hello', { uuid: 'h1', ...typed }));
   assert.deepEqual(changed.map((m) => m.uuid), ['h1']);
 });
+
+test('extractCodexContextUsage and extractTranscriptContext read Codex token_count events', () => {
+  const { extractCodexContextUsage, extractTranscriptContext } = require('../src/main/transcript-lib');
+  const lines = [
+    JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 10000 }, model_context_window: 475000 } } }),
+    JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: null } }),
+    '{broken',
+    JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 24947, cached_input_tokens: 23936 }, model_context_window: 475000 } } }),
+  ].join('\n');
+  assert.deepEqual(extractCodexContextUsage(lines), { usedTokens: 24947, windowSize: 475000 });
+  const ctx = extractTranscriptContext(lines, 'codex', 'codex:gpt-6.2-sol');
+  assert.equal(ctx.usedTokens, 24947);
+  assert.equal(ctx.windowSize, 475000);
+  assert.ok(Math.abs(ctx.percent - (24947 / 475000) * 100) < 1e-9);
+  assert.equal(extractCodexContextUsage(JSON.stringify({ type: 'event_msg', payload: { type: 'token_count' } })), null);
+});
+
+test('isTranscriptTurnInterrupted detects Codex turn_aborted in the current turn only', () => {
+  const { isTranscriptTurnInterrupted } = require('../src/main/transcript-lib');
+  const aborted = [
+    JSON.stringify({ type: 'event_msg', payload: { type: 'task_started' } }),
+    JSON.stringify({ type: 'event_msg', payload: { type: 'turn_aborted', reason: 'interrupted' } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'assistant' } }),
+  ].join('\n');
+  assert.equal(isTranscriptTurnInterrupted(aborted, 'codex'), true);
+
+  const nextTurnDone = [
+    aborted,
+    JSON.stringify({ type: 'event_msg', payload: { type: 'task_started' } }),
+    JSON.stringify({ type: 'event_msg', payload: { type: 'task_complete' } }),
+  ].join('\n');
+  assert.equal(isTranscriptTurnInterrupted(nextTurnDone, 'codex'), false);
+});

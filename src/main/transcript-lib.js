@@ -15,6 +15,8 @@
 //
 // Unit-tested in test/transcript-lib.test.js.
 
+const { agyContextWindow } = require('./agy-lib');
+
 // Rendered conversation kept in memory per session. Enough to scroll back through a
 // long session on a phone; the whole file (which can be tens of MB) never is.
 const MAX_MESSAGES = 400;
@@ -198,9 +200,50 @@ const createState = () => ({ msgs: [], tools: new Map(), partial: '' });
 const CODEX_LINE_TYPES = new Set(['session_meta', 'response_item', 'event_msg', 'turn_context', 'compacted']);
 const isCodexEntry = (e) => Boolean(e && CODEX_LINE_TYPES.has(e.type) && (e.payload === undefined || typeof e.payload === 'object'));
 
+// Whether an Antigravity (`agy`) transcript's current turn (since the last USER_INPUT)
+// contains a CANCELED step.
+function isAgyTurnCanceled(text) {
+  if (!text) return false;
+  const lines = String(text).split('\n');
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    let e;
+    try { e = JSON.parse(line); } catch { continue; }
+    if (!e || typeof e !== 'object') continue;
+    if (e.type === 'USER_INPUT') return false;
+    if (e.status === 'CANCELED') return true;
+  }
+  return false;
+}
+
+// Whether a Codex transcript's current turn (since the last task_started /
+// task_complete / user_message) ended with an interrupted turn_aborted event.
+function isCodexTurnInterrupted(text) {
+  if (!text) return false;
+  const lines = String(text).split('\n');
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    let e;
+    try { e = JSON.parse(line); } catch { continue; }
+    if (!e || e.type !== 'event_msg') continue;
+    const t = e.payload?.type;
+    if (t === 'task_started' || t === 'task_complete' || t === 'user_message') return false;
+    if (t === 'turn_aborted' && e.payload?.reason === 'interrupted') return true;
+  }
+  return false;
+}
+
+function isTranscriptTurnInterrupted(text, family) {
+  if (family === 'agy') return isAgyTurnCanceled(text);
+  if (family === 'codex') return isCodexTurnInterrupted(text);
+  return false;
+}
 // Only consider complete records written since the interrupt key was sent.
 // Tool output and assistant text can quote these markers.
 function hasTranscriptInterrupt(text, family, since) {
+  if (family === 'agy') return isAgyTurnCanceled(text);
   const lines = text.split('\n');
   lines.pop();
   const marker = family === 'codex' ? '"turn_aborted"' : '[Request interrupted by user';
@@ -450,4 +493,67 @@ function extractAgyFirstPrompt(text) {
   return '';
 }
 
-module.exports = { createState, feed, applyEntry, parseTranscript, toolTitle, userText, hasTranscriptInterrupt, extractAgyFirstPrompt, MAX_MESSAGES };
+// Extract the latest context-window fill from an Antigravity (`agy`) transcript JSONL.
+// Each PLANNER_RESPONSE carries `input_tokens`, `cache_read_tokens`, `output_tokens`,
+// and `model`. Context fill is `input_tokens + cache_read_tokens` (output only joins
+// context when re-sent as input on the next step).
+function extractAgyContextUsage(text, fallbackModel) {
+  if (!text) return null;
+  const lines = String(text).split('\n');
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    let e;
+    try { e = JSON.parse(line); } catch { continue; }
+    if (!e || e.type !== 'PLANNER_RESPONSE') continue;
+    const hasInput = typeof e.input_tokens === 'number' && Number.isFinite(e.input_tokens);
+    const hasCache = typeof e.cache_read_tokens === 'number' && Number.isFinite(e.cache_read_tokens);
+    if (!hasInput && !hasCache) continue;
+    const usedTokens = (hasInput ? e.input_tokens : 0) + (hasCache ? e.cache_read_tokens : 0);
+    return { usedTokens, model: e.model || fallbackModel || '' };
+  }
+  return null;
+}
+
+// Extract the latest context-window fill from a Codex transcript JSONL.
+// `token_count` events carry `info.last_token_usage.input_tokens` (which already
+// includes `cached_input_tokens`) and `info.model_context_window`.
+function extractCodexContextUsage(text) {
+  if (!text) return null;
+  const lines = String(text).split('\n');
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    let e;
+    try { e = JSON.parse(line); } catch { continue; }
+    if (!e || e.type !== 'event_msg' || e.payload?.type !== 'token_count') continue;
+    const info = e.payload.info;
+    const input = info?.last_token_usage?.input_tokens;
+    if (typeof input !== 'number' || !Number.isFinite(input)) continue;
+    const win = info.model_context_window;
+    const windowSize = typeof win === 'number' && Number.isFinite(win) && win > 0 ? win : null;
+    return { usedTokens: input, windowSize };
+  }
+  return null;
+}
+
+// Unified context-window extraction for CLI providers without a statusLine script
+// (`agy` and `codex`). Returns `{ usedTokens, windowSize, percent }` or null.
+function extractTranscriptContext(text, family, fallbackModel) {
+  if (family === 'agy') {
+    const usage = extractAgyContextUsage(text, fallbackModel);
+    if (!usage) return null;
+    const windowSize = agyContextWindow(usage.model);
+    const percent = windowSize ? (usage.usedTokens / windowSize) * 100 : null;
+    return { usedTokens: usage.usedTokens, windowSize, percent };
+  }
+  if (family === 'codex') {
+    const usage = extractCodexContextUsage(text);
+    if (!usage) return null;
+    const percent = usage.windowSize ? (usage.usedTokens / usage.windowSize) * 100 : null;
+    return { usedTokens: usage.usedTokens, windowSize: usage.windowSize, percent };
+  }
+  return null;
+}
+
+module.exports = { createState, feed, applyEntry, parseTranscript, toolTitle, userText, hasTranscriptInterrupt, isAgyTurnCanceled, isTranscriptTurnInterrupted, extractAgyFirstPrompt, extractAgyContextUsage, extractCodexContextUsage, extractTranscriptContext, MAX_MESSAGES };
