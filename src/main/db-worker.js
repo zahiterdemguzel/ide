@@ -20,6 +20,8 @@ const {
 // the worker has no access to main's repo module.
 
 const PAGE_SIZE = 200; // rows fetched per page (offset paging in the renderer)
+const MAX_DB_FILE_BYTES = 100 * 1024 * 1024; // 100 MB cap before loading into sql.js WASM
+const MAX_QUERY_ROWS = 2000; // cap arbitrary SQL query output to prevent IPC/renderer OOM
 
 let SQL = null;          // the sql.js namespace, initialized once on first open
 const open = new Map();  // absPath -> { db, dirty, meta: Map<table, tableMeta> }
@@ -39,6 +41,17 @@ function resolveInRepo(file) {
   const inside = path.relative(repoPath, abs);
   if (!inside || inside.startsWith('..') || path.isAbsolute(inside)) return null;
   return abs;
+}
+
+function closeDb(file) {
+  const abs = resolveInRepo(file);
+  if (!abs) return { ok: true };
+  const st = open.get(abs);
+  if (st) {
+    try { st.db.close(); } catch { /* already freed */ }
+    open.delete(abs);
+  }
+  return { ok: true };
 }
 
 function closeAll() {
@@ -109,8 +122,13 @@ async function openDb(file) {
 
   if (!st) {
     let bytes;
-    try { bytes = fs.readFileSync(abs); }
-    catch (e) { return { ok: false, error: e.message }; }
+    try {
+      const stat = fs.statSync(abs);
+      if (stat.size > MAX_DB_FILE_BYTES) {
+        return { ok: false, error: `Database file is too large (${Math.round(stat.size / (1024 * 1024))} MB; limit is ${MAX_DB_FILE_BYTES / (1024 * 1024)} MB)` };
+      }
+      bytes = fs.readFileSync(abs);
+    } catch (e) { return { ok: false, error: e.message }; }
     if (!isSqliteBuffer(bytes)) {
       // Recognized non-SQLite engine → name it; otherwise a generic rejection.
       if (engine && !engine.editable) return { ok: false, editable: false, engine: { id: engine.id, label: engine.label } };
@@ -208,8 +226,12 @@ function runQuery(file, sql) {
     const res = st.db.exec(sql);
     const readonly = isReadOnlySql(sql);
     if (!readonly) { st.dirty = true; st.meta.clear(); }
-    const results = res.map((r) => ({ columns: r.columns, rows: r.values.map((row) => row.map(cellOut)) }));
-    return { ok: true, results, rowsModified: st.db.getRowsModified(), readonly, schema: readSchema(st) };
+    let truncated = false;
+    const results = res.map((r) => {
+      const slice = r.values.length > MAX_QUERY_ROWS ? (truncated = true, r.values.slice(0, MAX_QUERY_ROWS)) : r.values;
+      return { columns: r.columns, rows: slice.map((row) => row.map(cellOut)) };
+    });
+    return { ok: true, results, truncated, rowsModified: st.db.getRowsModified(), readonly, schema: readSchema(st) };
   } catch (e) { return { ok: false, error: e.message }; }
 }
 
@@ -217,7 +239,8 @@ function saveDb(file) {
   const { abs, st, error } = getState(file);
   if (error) return { ok: false, error };
   try {
-    fs.writeFileSync(abs, Buffer.from(st.db.export()));
+    const u8 = st.db.export();
+    fs.writeFileSync(abs, Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength));
     st.dirty = false;
     return { ok: true };
   } catch (e) { return { ok: false, error: e.message }; }
@@ -225,6 +248,7 @@ function saveDb(file) {
 
 const methods = {
   'db-open': ({ file }) => openDb(file),
+  'db-close': ({ file }) => closeDb(file),
   'db-table': ({ file, table, page }) => loadTable(file, table, page),
   'db-update-cell': ({ file, table, rowid, originalRow, column, value }) =>
     updateCell(file, table, rowid, originalRow, column, value),
@@ -240,5 +264,5 @@ parentPort.on('message', async ({ id, method, repo, args }) => {
   let result;
   try { result = await methods[method](args || {}); }
   catch (e) { result = { ok: false, error: e && e.message ? e.message : String(e) }; }
-  parentPort.postMessage({ id, result });
+  parentPort.postMessage({ id, result, openCount: open.size });
 });

@@ -7,6 +7,7 @@ const crypto = require('crypto');
 
 const PAIR_TOKEN_TTL_MS = 5 * 60 * 1000;
 const MAX_PAIR_FAILURES = 3;
+const LAST_SEEN_SAVE_INTERVAL_MS = 60 * 1000;
 
 const newToken = () => crypto.randomBytes(32).toString('base64url');
 const hashToken = (token) => crypto.createHash('sha256').update(token).digest('hex');
@@ -58,10 +59,17 @@ function createDevice(store, name, now = Date.now) {
 
 function verifyDevice(store, token, now = Date.now) {
   const devices = store.load();
-  const device = devices.find((d) => hashMatches(token, d.tokenHash));
+  const candidate = Buffer.from(hashToken(token));
+  const device = devices.find((d) => {
+    const stored = Buffer.from(d.tokenHash);
+    return candidate.length === stored.length && crypto.timingSafeEqual(candidate, stored);
+  });
   if (!device) return null;
-  device.lastSeen = now();
-  store.save(devices);
+  const ts = now();
+  if (!device.lastSeen || ts - device.lastSeen > LAST_SEEN_SAVE_INTERVAL_MS) {
+    device.lastSeen = ts;
+    store.save(devices);
+  }
   return device;
 }
 

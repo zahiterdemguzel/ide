@@ -27,14 +27,15 @@ function createHub(opts) {
     const client = { deviceId: null, send, open: true, no: nextClientNo++, watches: null };
     const trace = (msg, fields) => debug(msg, { c: client.no, ...fields });
 
-    const reply = (msg) => { if (client.open) send(msg); };
+    const reply = (msg, json) => { if (client.open) send(msg, json); };
     trace('connect → hello');
     reply(proto.hello());
 
     async function handle(raw) {
-      const msg = proto.parseMessage(String(raw));
+      const isObj = !!raw && typeof raw === 'object' && !Buffer.isBuffer(raw);
+      const msg = proto.parseMessage(isObj ? raw : String(raw));
       if (!msg) {
-        trace('rx bad-message', { bytes: String(raw).length });
+        trace('rx bad-message', { bytes: isObj ? 0 : String(raw).length });
         return reply(proto.authErr(proto.ERR.BAD_MESSAGE));
       }
       trace('rx', { t: msg.t, ch: msg.ch, id: msg.id, port: msg.port });
@@ -116,12 +117,13 @@ function createHub(opts) {
           // would be rejected by the relay's ws receiver — and an unpatched relay
           // *crashes* on it, taking every room down. Never let one leave the desktop;
           // the caller gets a real error telling it to fetch in ranges instead.
-          const bytes = JSON.stringify(frame).length;
+          const json = JSON.stringify(frame);
+          const bytes = Buffer.byteLength(json);
           if (bytes > proto.MAX_RES_BYTES) {
             trace('req oversized', { ch: msg.ch, id: msg.id, bytes });
             return reply(proto.resErr(msg.id, `Response too large for the relay — fetch it in chunks (read-asset-chunk). Channel: ${msg.ch}`));
           }
-          reply(frame);
+          reply(frame, json);
         } catch (err) {
           const error = String((err && err.message) || err);
           trace('req failed', { ch: msg.ch, id: msg.id, ms: Date.now() - started, error });
@@ -220,9 +222,11 @@ function createHub(opts) {
     // The hub is transport-agnostic: one client's `send` throwing (a dead or
     // backpressured socket in some transport) must not skip every client after it in
     // the Set, nor propagate out of whatever emitted the event.
+    let json;
     for (const c of clients) {
       if (streamKey && c.watches && !c.watches.has(streamKey)) continue;
-      try { c.send(msg); } catch (err) { debug('broadcast send failed', { ch, error: String((err && err.message) || err) }); }
+      if (json === undefined) json = JSON.stringify(msg);
+      try { c.send(msg, json); } catch (err) { debug('broadcast send failed', { ch, error: String((err && err.message) || err) }); }
     }
   }
 

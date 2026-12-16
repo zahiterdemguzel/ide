@@ -28,7 +28,7 @@ import {
 import { t } from '../i18n/index.js';
 import { isWorktreeMode, prepareWorktree } from './worktrees.js';
 import { initHoldToTalk, startRowDictation, toggleSessionDictation, stopSessionDictation } from './voice.js';
-import { showSeenImagesFor } from './seen-images.js';
+import { showSeenImagesFor, clearSeenImages } from './seen-images.js';
 import { showQuickPromptsFor } from './quick-prompts.js';
 import { promptTypingDelay, promptSubmitDelay, TUI_READY_MS } from './shared/prompt-timing.js';
 
@@ -44,11 +44,19 @@ export const getActiveId = () => activeId;
 // that the session bar, model badge and keyboard act on.
 let splitIds = null;
 const isSplittableId = (id) => canSplitSession(sessions.get(id));
-const isOnScreen = (id) => id === activeId || (!!splitIds && splitIds.includes(id));
+const isOnScreen = (id) => (id === activeId || (!!splitIds && splitIds.includes(id))) && !isOverlayOpen();
 
 // Anything else taking over the center (a file, the browser, the diagram) ends
 // the double session; closing it comes back to the focused session alone.
 export function endSplit() { splitIds = null; }
+
+// Release GPU renderers (WebGL/Canvas) for all sessions when terminals are hidden
+// behind a center overlay or when no sessions are visible.
+export function detachVisibleRenderers() {
+  for (const [, o] of sessions) {
+    if (o.renderer) { o.renderer.dispose(); o.renderer = null; }
+  }
+}
 
 // Double session can be switched off in settings (on by default); off, a
 // Shift+click on a row is just a click. Persists in localStorage.
@@ -416,6 +424,7 @@ function selectFirstVisible() {
   splitIds = null;
   hostEl.classList.remove('split');
   for (const [, o] of sessions) o.container.style.display = 'none';
+  detachVisibleRenderers();
   // A file (or other overlay) opened over the session stays on screen; the
   // welcome only fills an otherwise empty center, or it draws on top of it.
   // Closing that overlay later falls through to the welcome (closeOverlay).
@@ -938,7 +947,11 @@ export function fit(s) {
   if (!s || !s.fit || !s.term) return; // suspended sessions have no terminal
   try {
     s.fit.fit();
-    window.api.resize(s.id, s.term.cols, s.term.rows);
+    const { cols, rows } = s.term;
+    if (cols === s.lastCols && rows === s.lastRows) return;
+    s.lastCols = cols;
+    s.lastRows = rows;
+    window.api.resize(s.id, cols, rows);
   } catch { /* container hidden / closing */ }
 }
 
@@ -1090,6 +1103,10 @@ function suspendSessionUI(s, { notifyMain = true } = {}) {
   stopSessionDictation(s.id);
   s.suspended = true;
   if (notifyMain) window.api.suspendSession(s.id);
+  s.pendingOut = null;
+  s.pendingChars = 0;
+  s.pendingOverflow = false;
+  idleFlushIds.delete(s.id);
   if (s.term) {
     if (s.renderer) { s.renderer.dispose(); s.renderer = null; }
     untrackTermTheme(s.term);
@@ -1114,6 +1131,8 @@ function rebuildTerminalUI(s) {
   const { term, fit } = attachTerminal(s.id, s.container, s.repo);
   s.term = term;
   s.fit = fit;
+  s.lastCols = 0;
+  s.lastRows = 0;
   s.renderer = null; // re-attached by selectSession when this session is shown
   return term;
 }
@@ -1456,6 +1475,12 @@ function removeSessionUI(id) {
   if (pendingDictation?.id === id) pendingDictation = null;
   stopSessionDictation(id);
   collapseSplitWithout(id);
+  clearTimeout(s.finishAnim);
+  if (diffStatTimers.has(id)) { clearTimeout(diffStatTimers.get(id)); diffStatTimers.delete(id); }
+  s.pendingOut = null;
+  s.pendingChars = 0;
+  idleFlushIds.delete(id);
+  clearSeenImages(id);
   if (s.term) { if (s.renderer) s.renderer.dispose(); untrackTermTheme(s.term); s.term.dispose(); }
   s.container.remove();
   s.li.remove();
@@ -1623,6 +1648,28 @@ document.getElementById('sessions-clear').onclick = async (e) => {
   updateSessionHeadButtons();
 };
 
+// Sidebar "delete archived": permanently removes every archived session of the open
+// project, but only after the user approves a confirm dialog that names the count.
+// Main keeps worktree sessions that still hold unmerged work; syncSessions mirrors
+// the removals from its single push.
+document.getElementById('sessions-delete-archived').onclick = async (e) => {
+  const count = [...sessions.values()].filter((s) => s.archived && s.repo === currentRepo).length;
+  if (!count) return;
+  const approved = await openDialog({
+    title: t('sessions.deleteArchivedTitle'),
+    body: t('sessions.deleteArchivedBody').replace('{n}', String(count)),
+    cancelValue: false,
+    buttons: [
+      { label: t('sessions.cancel'), value: false, variant: 'secondary' },
+      { label: t('sessions.deleteArchivedConfirm').replace('{n}', String(count)), value: true, variant: 'danger' },
+    ],
+  });
+  if (!approved) return;
+  e.currentTarget.disabled = true;
+  await window.api.deleteArchivedSessions().catch(() => null);
+  updateSessionHeadButtons();
+};
+
 // Sidebar "continue": main types "continue" into every interrupted (red) session
 // of the open project, resuming the ones restored from disk first.
 document.getElementById('sessions-continue').onclick = async (e) => {
@@ -1710,8 +1757,10 @@ function updateSessionHeadButtons() {
   let anyActive = false;
   let anyIdle = false;
   let anyInterrupted = false;
+  let anyArchived = false;
   for (const [, s] of sessions) {
-    if (s.archived || (currentRepo !== undefined && s.repo !== currentRepo)) continue;
+    if (currentRepo !== undefined && s.repo !== currentRepo) continue;
+    if (s.archived) { anyArchived = true; continue; }
     anyActive = true;
     if (!CLEAN_SKIPS_STATES.has(s.state)) anyIdle = true;
     if (s.state === 'interrupted') anyInterrupted = true;
@@ -1719,6 +1768,7 @@ function updateSessionHeadButtons() {
   document.getElementById('sessions-broadcast').disabled = !anyActive;
   document.getElementById('sessions-clear').disabled = !anyIdle;
   document.getElementById('sessions-continue').disabled = !anyInterrupted;
+  document.getElementById('sessions-delete-archived').disabled = !anyArchived;
 }
 
 // --- per-session Diff dialog: floats over the live terminal (kept alive behind

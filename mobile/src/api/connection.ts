@@ -41,6 +41,7 @@ export class Connection {
   private direct: DirectAttempt | null = null;
   // The relay socket the direct link replaced, open only until it has answered.
   private retiredRelay: WebSocket | null = null;
+  private retiredRelayTimer: ReturnType<typeof setTimeout> | null = null;
   private nextId = 1;
   private pending = new Map<number, Pending>();
   private listeners = new Map<string, Set<(payload: unknown) => void>>();
@@ -83,6 +84,7 @@ export class Connection {
     this.suspended = false;
     if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
     this.dropDirect();
+    this.dropRetiredRelay();
     this.setState('connecting');
     const ws = new WebSocket(this.url);
     this.ws = ws;
@@ -193,14 +195,12 @@ export class Connection {
         return;
       case 'fwd-ok': {
         const w = this.fwdWaiters.get(msg.port);
-        this.fwdWaiters.delete(msg.port);
-        w?.resolve(msg.url);
+        if (w) { clearTimeout(w.timer); this.fwdWaiters.delete(msg.port); w.resolve(msg.url); }
         return;
       }
       case 'fwd-err': {
         const w = this.fwdWaiters.get(msg.port);
-        this.fwdWaiters.delete(msg.port);
-        w?.reject(new Error(msg.error));
+        if (w) { clearTimeout(w.timer); this.fwdWaiters.delete(msg.port); w.reject(new Error(msg.error)); }
         return;
       }
     }
@@ -209,7 +209,7 @@ export class Connection {
   private failPending() {
     for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(new Error('connection closed')); }
     this.pending.clear();
-    for (const w of this.fwdWaiters.values()) w.reject(new Error('connection closed'));
+    for (const w of this.fwdWaiters.values()) { clearTimeout(w.timer); w.reject(new Error('connection closed')); }
     this.fwdWaiters.clear();
   }
 
@@ -251,8 +251,13 @@ export class Connection {
     const relay = this.ws;
     this.ws = null; // from here its close is no longer a disconnect
     if (!relay) return;
+    this.dropRetiredRelay();
     this.retiredRelay = relay;
-    setTimeout(() => relay.close(), REQ_TIMEOUT_MS);
+    this.retiredRelayTimer = setTimeout(() => {
+      this.retiredRelayTimer = null;
+      if (this.retiredRelay === relay) this.retiredRelay = null;
+      relay.close();
+    }, REQ_TIMEOUT_MS);
     this.closeRetiredRelayWhenDrained();
   }
 
@@ -260,8 +265,16 @@ export class Connection {
   // it closes once nothing is outstanding — or after a request's timeout at the latest.
   private closeRetiredRelayWhenDrained() {
     if (!this.retiredRelay || this.pending.size > 0 || this.fwdWaiters.size > 0) return;
-    this.retiredRelay.close();
-    this.retiredRelay = null;
+    this.dropRetiredRelay();
+  }
+
+  private dropRetiredRelay() {
+    if (this.retiredRelayTimer) { clearTimeout(this.retiredRelayTimer); this.retiredRelayTimer = null; }
+    if (this.retiredRelay) {
+      const relay = this.retiredRelay;
+      this.retiredRelay = null;
+      relay.close();
+    }
   }
 
   private onDirectClosed(attempt: DirectAttempt) {
@@ -295,6 +308,7 @@ export class Connection {
     this.closedByUser = true;
     if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
     this.dropDirect();
+    this.dropRetiredRelay();
     this.failPending();
     this.ws?.close();
     this.setState('closed');
@@ -309,6 +323,7 @@ export class Connection {
     if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
     if (this.direct) { this.failPending(); this.setState('closed'); }
     this.dropDirect();
+    this.dropRetiredRelay();
     this.ws?.close();
   }
 
@@ -346,15 +361,31 @@ export class Connection {
     });
   }
 
-  private fwdWaiters = new Map<number, { resolve: (url: string) => void; reject: (e: Error) => void }>();
+  private fwdWaiters = new Map<number, {
+    resolve: (url: string) => void;
+    reject: (e: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }>();
 
   // Forward desktop localhost:<port> to this phone; resolves to the URL to open
   // in its browser. `path` ('/admin') is the page to land on — the whole site is
   // forwarded either way, so from there the browser can walk to any other path.
   forwardPort(port: number, path?: string): Promise<string> {
     if (!this.live) return Promise.reject(new Error('not connected'));
+    const prev = this.fwdWaiters.get(port);
+    if (prev) {
+      clearTimeout(prev.timer);
+      this.fwdWaiters.delete(port);
+      prev.reject(new Error(`port forward superseded: ${port}`));
+    }
     this.sendFrame(JSON.stringify({ t: 'fwd-open', port, path }));
-    return new Promise((resolve, reject) => this.fwdWaiters.set(port, { resolve, reject }));
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.fwdWaiters.get(port)?.timer === timer) this.fwdWaiters.delete(port);
+        reject(new Error(`port forward timed out: ${port}`));
+      }, REQ_TIMEOUT_MS);
+      this.fwdWaiters.set(port, { resolve, reject, timer });
+    });
   }
 
   closeForward(port: number) {

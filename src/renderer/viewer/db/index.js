@@ -30,8 +30,12 @@ const sqlResult = document.getElementById('db-sql-result');
 const LAST_PAGE = 1e6; // sentinel page number; openTable clamps it to the real last page
 
 let state = null; // { file, engine, current: {table, meta, rows, page, total}, editing, keydown }
+let tableToken = 0;
 
 export function hideDb() {
+  tableToken++;
+  if (statusTimer) { clearTimeout(statusTimer); statusTimer = null; }
+  const currentRel = state && state.file;
   if (state && state.keydown) document.removeEventListener('keydown', state.keydown, true);
   hideContextMenu();
   view.style.display = 'none';
@@ -40,9 +44,14 @@ export function hideDb() {
   footerEl.innerHTML = '';
   sqlResult.innerHTML = '';
   state = null;
+  if (currentRel) window.api.dbClose?.(currentRel);
 }
 
 export async function showDb(file) {
+  tableToken++;
+  if (statusTimer) { clearTimeout(statusTimer); statusTimer = null; }
+  const prevRel = state && state.file;
+  if (prevRel && prevRel !== file) window.api.dbClose?.(prevRel);
   view.style.display = 'flex';
   fileLabel.textContent = file;
   engineLabel.textContent = '';
@@ -141,8 +150,9 @@ function selectObject(name) {
 // ── table grid ───────────────────────────────────────────────────────────────
 async function openTable(name, page) {
   commitEdit();
+  const token = ++tableToken;
   const res = await window.api.dbTable(state.file, name, page);
-  if (!state || res == null) return;
+  if (!state || token !== tableToken || res == null) return;
   if (!res.ok) { gridEl.innerHTML = `<div class="db-error">${esc(res.error || t('db.readFailed'))}</div>`; footerEl.innerHTML = ''; return; }
 
   const maxPage = res.total > 0 ? Math.floor((res.total - 1) / res.pageSize) : 0;

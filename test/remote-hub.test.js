@@ -330,3 +330,26 @@ test('single-use pairing: second pair with same token fails', async () => {
   assert.equal((await c2.next()).t, 'auth-err');
   assert.equal(auth.listDevices(deviceStore).length, 1);
 });
+
+test('hub accepts already-parsed objects in handle() and passes pre-serialized json to send()', async () => {
+  const { hub } = makeHub(async () => ({ value: 42 }));
+  const seen1 = [];
+  const seen2 = [];
+  const c1 = hub.connect((msg, json) => seen1.push({ msg, json }));
+  const c2 = hub.connect((msg, json) => seen2.push({ msg, json }));
+
+  await c1.handle({ t: 'pair', pairToken: hub.pairing.issue(), deviceName: 'A' });
+  await c2.handle({ t: 'pair', pairToken: hub.pairing.issue(), deviceName: 'B' });
+  await c1.handle({ t: 'req', id: 1, ch: 'get-repo-path' });
+
+  const res = seen1.at(-1);
+  assert.equal(res.msg.t, 'res');
+  assert.equal(res.json, JSON.stringify(res.msg));
+
+  hub.broadcast('folder-changed', { repo: '/tmp/x' });
+  const ev1 = seen1.at(-1);
+  const ev2 = seen2.at(-1);
+  assert.equal(ev1.msg.t, 'ev');
+  assert.equal(ev1.json, JSON.stringify(ev1.msg));
+  assert.strictEqual(ev1.json, ev2.json);
+});

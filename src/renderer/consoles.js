@@ -6,9 +6,68 @@ import { sessionNameForWorktree, worktreeRootForPath } from './sessions.js';
 // Each tab owns one xterm + PTY. Manual tabs are named after their shell (cmd/ps);
 // tabs opened by a launch config / task take the config name. Relaunching a config
 // reuses its existing tab (matched by name AND tree) with a fresh shell.
-const consoles = new Map(); // id -> { term, fit, host, tab, label, name, kind, cwd }
+const consoles = new Map(); // id -> { id, term, fit, host, tab, label, name, kind, cwd }
 let activeConsole = null;
+let consoleVisible = true;
 let shellList = [];
+
+const CONSOLE_BUFFER_CHARS = 200_000;
+const consoleIdleFlushIds = new Set();
+let consoleIdleFlushScheduled = false;
+
+function queueConsoleOutput(id, c, data) {
+  if (!c.pendingOut) { c.pendingOut = []; c.pendingChars = 0; }
+  c.pendingOut.push(data);
+  c.pendingChars += data.length;
+  while (c.pendingChars > CONSOLE_BUFFER_CHARS && c.pendingOut.length > 1) {
+    c.pendingChars -= c.pendingOut.shift().length;
+    c.pendingOverflow = true;
+  }
+  consoleIdleFlushIds.add(id);
+  scheduleConsoleIdleFlush();
+}
+
+function flushConsolePending(c) {
+  consoleIdleFlushIds.delete(c.id);
+  if (!c.pendingOut || !c.pendingOut.length) return;
+  const data = c.pendingOut.join('');
+  c.pendingOut = [];
+  c.pendingChars = 0;
+  const overflowed = c.pendingOverflow;
+  c.pendingOverflow = false;
+  if (overflowed) c.term.reset();
+  c.term.write(data);
+}
+
+function scheduleConsoleIdleFlush() {
+  if (consoleIdleFlushScheduled) return;
+  consoleIdleFlushScheduled = true;
+  requestIdleCallback((deadline) => {
+    consoleIdleFlushScheduled = false;
+    for (const id of [...consoleIdleFlushIds]) {
+      const c = consoles.get(id);
+      if (c) flushConsolePending(c); else consoleIdleFlushIds.delete(id);
+      if (deadline.timeRemaining() < 4) break;
+    }
+    if (consoleIdleFlushIds.size) scheduleConsoleIdleFlush();
+  }, { timeout: 1000 });
+}
+
+export function setConsoleVisible(visible) {
+  const next = !!visible;
+  if (next === consoleVisible) return;
+  consoleVisible = next;
+  const c = activeConsole && consoles.get(activeConsole);
+  if (!c) return;
+  if (!consoleVisible) {
+    if (c.renderer) { c.renderer.dispose(); c.renderer = null; }
+  } else {
+    flushConsolePending(c);
+    if (!c.renderer) c.renderer = attachRenderer(c.term);
+    fitConsole();
+    c.term.scrollToBottom();
+  }
+}
 
 // Listeners notified whenever a console is opened or closed, so the run toolbar
 // can flip a launch button between play (idle) and restart (its terminal alive).
@@ -64,11 +123,16 @@ function truncName(s, n = 16) { return s.length > n ? s.slice(0, n - 1) + '…' 
 function baseName(p) { const parts = p.split('\\').join('/').split('/').filter(Boolean); return parts[parts.length - 1] || p; }
 
 export function fitConsole() {
+  if (!consoleVisible) return;
   const c = activeConsole && consoles.get(activeConsole);
   if (!c) return;
   try {
     c.fit.fit();
-    window.api.termResize(activeConsole, c.term.cols, c.term.rows);
+    const { cols, rows } = c.term;
+    if (cols === c.lastCols && rows === c.lastRows) return;
+    c.lastCols = cols;
+    c.lastRows = rows;
+    window.api.termResize(activeConsole, cols, rows);
   } catch { /* host hidden / zero-size */ }
 }
 
@@ -81,8 +145,13 @@ function selectConsole(id) {
     const on = cid === id;
     cc.host.style.display = on ? 'block' : 'none';
     cc.tab.classList.toggle('active', on);
-    if (on) { if (!cc.renderer) cc.renderer = attachRenderer(cc.term); }
-    else if (cc.renderer) { cc.renderer.dispose(); cc.renderer = null; }
+    if (on) {
+      flushConsolePending(cc);
+      if (consoleVisible && !cc.renderer) cc.renderer = attachRenderer(cc.term);
+    } else if (cc.renderer) {
+      cc.renderer.dispose();
+      cc.renderer = null;
+    }
   }
   fitConsole();
   // A hidden xterm keeps a stale scroll position until new output forces a
@@ -98,6 +167,9 @@ function selectConsole(id) {
 // tab-selection follow-up — the shared teardown for closeConsole/resetConsoles.
 function disposeConsole(id, c) {
   window.api.termKill(id);
+  consoleIdleFlushIds.delete(id);
+  c.pendingOut = null;
+  c.pendingChars = 0;
   if (c.renderer) c.renderer.dispose();
   untrackTermTheme(c.term);
   c.term.dispose();
@@ -190,7 +262,7 @@ async function createConsole(opts = {}) {
   tab.onauxclick = (e) => { if (e.button === 1) { e.preventDefault(); closeConsole(id); } };
   termTabs.appendChild(tab);
 
-  consoles.set(id, { term, fit, host, tab, label, name, kind, cwd: opts.cwd || '', treeRoot, renderer: null });
+  consoles.set(id, { id, term, fit, host, tab, label, name, kind, cwd: opts.cwd || '', treeRoot, renderer: null, lastCols: term.cols, lastRows: term.rows });
   notifyConsolesChanged();
   selectConsole(id); // attaches the GPU renderer to this now-visible console
   return id;
@@ -218,6 +290,12 @@ export async function runSpecInConsole(spec) {
       // restart the project's "dev" in place -- running both at once is the whole
       // point of a worktree session.
       if (c.kind === kind && c.name === spec.name && c.treeRoot === worktreeRootForPath(spec.cwd || '')) {
+        consoleIdleFlushIds.delete(id);
+        c.pendingOut = null;
+        c.pendingChars = 0;
+        c.pendingOverflow = false;
+        c.lastCols = 0;
+        c.lastRows = 0;
         c.term.reset();
         c.serverReady = serverReadyWatcher(spec);
         c.readyTail = '';
@@ -279,7 +357,8 @@ function openShellMenu(anchor) {
 window.api.onTermData(({ id, data }) => {
   const c = consoles.get(id);
   if (!c) return;
-  c.term.write(data);
+  if (consoleVisible && id === activeConsole) c.term.write(data);
+  else queueConsoleOutput(id, c, data);
   checkServerReady(c, data);
 });
 

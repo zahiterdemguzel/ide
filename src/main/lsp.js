@@ -5,6 +5,7 @@ const os = require('os');
 const net = require('net');
 const { spawn } = require('child_process');
 const { sendToRenderer } = require('./window');
+const { getMainRepoPath, onRepoChange } = require('./repo');
 const {
   encodeMessage, createMessageReader, serverKey, resolveLaunch,
   extraSearchDirs, searchDirs, findExecutable,
@@ -29,6 +30,8 @@ const servers = new Map(); // key -> live connection { key, serverId, write, kil
 const starting = new Map(); // key -> Promise of the ensure result, while spawning
 
 const STOP_GRACE_MS = 1500; // time for a server to exit on its own after `exit`
+const FORCE_KILL_MS = 2000; // SIGKILL / taskkill escalation after SIGTERM
+const PROGRESS_COALESCE_MS = 12; // batch rapid $/progress report bursts per token
 const STDERR_LOG_LIMIT = 64 * 1024; // per server; a chatty server mustn't flood the console
 const STDERR_TAIL = 4 * 1024; // kept for the exit report
 const TCP_CONNECT_TIMEOUT_MS = 1500;
@@ -94,12 +97,47 @@ function isCurrent(connection) {
 }
 
 function forwardFrom(connection) {
+  let progressTimer = null;
+  const pendingProgress = new Map(); // tokenKey -> raw JSON message
+
+  const flushProgress = () => {
+    progressTimer = null;
+    if (!isCurrent(connection)) { pendingProgress.clear(); return; }
+    for (const msg of pendingProgress.values()) {
+      sendToRenderer('lsp-message', { key: connection.key, message: msg });
+    }
+    pendingProgress.clear();
+  };
+
+  connection.clearProgress = () => {
+    if (progressTimer) { clearTimeout(progressTimer); progressTimer = null; }
+    pendingProgress.clear();
+  };
+
   return createMessageReader((message) => {
-    if (isCurrent(connection)) sendToRenderer('lsp-message', { key: connection.key, message });
+    if (!isCurrent(connection)) return;
+    if (message.includes('"$/progress"')) {
+      try {
+        const parsed = JSON.parse(message);
+        if (parsed && parsed.method === '$/progress' && parsed.params && parsed.params.token !== undefined) {
+          const tokenKey = String(parsed.params.token);
+          const kind = parsed.params.value && parsed.params.value.kind;
+          if (kind === 'report') {
+            pendingProgress.set(tokenKey, message);
+            if (!progressTimer) progressTimer = setTimeout(flushProgress, PROGRESS_COALESCE_MS);
+            return;
+          }
+          // 'begin' / 'end': drop any superseded report for this token before forwarding immediately.
+          pendingProgress.delete(tokenKey);
+        }
+      } catch { /* fall through to direct forward */ }
+    }
+    sendToRenderer('lsp-message', { key: connection.key, message });
   });
 }
 
 function reportExit(connection, code, signal, error) {
+  if (connection.clearProgress) connection.clearProgress();
   if (!isCurrent(connection)) return;
   servers.delete(connection.key);
   const tail = connection.stderrTail.trim();
@@ -116,7 +154,25 @@ function logStderr(connection, text) {
 }
 
 function newConnection(key, serverId) {
-  return { key, serverId, stderrTail: '', stderrLogged: 0, write: null, kill: null };
+  return { key, serverId, stderrTail: '', stderrLogged: 0, write: null, kill: null, clearProgress: null };
+}
+
+function forceKillProc(proc) {
+  if (proc.exitCode !== null || proc.signalCode !== null) return;
+  if (process.platform === 'win32' && proc.pid) {
+    try { spawn('taskkill', ['/pid', String(proc.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); } catch { /* gone */ }
+  } else {
+    try { proc.kill('SIGKILL'); } catch { /* gone */ }
+  }
+}
+
+function terminateProc(proc) {
+  if (proc.exitCode !== null || proc.signalCode !== null) return;
+  if (process.platform === 'win32') { forceKillProc(proc); return; }
+  try { proc.kill('SIGTERM'); } catch { /* gone */ }
+  const killTimer = setTimeout(() => forceKillProc(proc), FORCE_KILL_MS);
+  if (killTimer.unref) killTimer.unref();
+  proc.once('exit', () => clearTimeout(killTimer));
 }
 
 function spawnStdio(key, plan, root, dirs) {
@@ -136,10 +192,12 @@ function spawnStdio(key, plan, root, dirs) {
     const connection = newConnection(key, plan.serverId);
     connection.write = (buf) => { if (proc.stdin.writable) proc.stdin.write(buf); };
     connection.kill = (graceMs) => {
+      if (connection.clearProgress) connection.clearProgress();
       try { proc.stdin.end(); } catch { /* already closed */ }
       if (proc.exitCode !== null || proc.signalCode !== null) return;
-      if (!graceMs) { proc.kill(); return; }
-      const timer = setTimeout(() => { try { proc.kill(); } catch { /* gone */ } }, graceMs);
+      if (!graceMs) { terminateProc(proc); return; }
+      const timer = setTimeout(() => terminateProc(proc), graceMs);
+      if (timer.unref) timer.unref();
       proc.once('exit', () => clearTimeout(timer));
     };
     const reader = forwardFrom(connection);
@@ -238,5 +296,14 @@ ipcMain.on('lsp-send', (_e, { key, message } = {}) => {
 
 ipcMain.handle('lsp-stop', (_e, { key } = {}) => stopServer(key));
 ipcMain.handle('lsp-stop-all', () => { stopAllLanguageServers(); return true; });
+
+// Switching projects stops language servers for the old project so they don't
+// linger in memory (selecting a worktree within the same main repo keeps them).
+let lspProject = getMainRepoPath();
+onRepoChange(() => {
+  if (getMainRepoPath() === lspProject) return;
+  lspProject = getMainRepoPath();
+  for (const key of [...servers.keys()]) stopServer(key);
+});
 
 module.exports = { stopAllLanguageServers };

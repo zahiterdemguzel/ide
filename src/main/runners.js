@@ -27,10 +27,16 @@ function saveInterpreters(map) {
   } catch (e) { console.error('[runners] save failed:', e); }
 }
 
+// Short TTL cache for resolved binaries so repeated clicks on Run don't re-stat
+// every directory on PATH. Cleared immediately when the user registers or clears
+// an interpreter for that language.
+const RESOLVE_TTL_MS = 30_000;
+const binCache = new Map(); // langId -> { bin, at }
+
 // Look up an executable on PATH without running anything. On Windows, honour
 // PATHEXT so a bare `python` matches `python.exe`/`.cmd`/`.bat`. A name that
 // already carries a path separator is checked as-is. Returns true if found.
-function existsOnPath(bin) {
+async function existsOnPath(bin) {
   if (!bin) return false;
   if (bin.includes('/') || bin.includes('\\')) return fileExists(bin);
   const dirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
@@ -38,21 +44,32 @@ function existsOnPath(bin) {
     ? (process.env.PATHEXT || '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean)
     : [''];
   for (const dir of dirs) {
-    for (const ext of exts) if (fileExists(path.join(dir, bin + ext))) return true;
+    for (const ext of exts) if (await fileExists(path.join(dir, bin + ext))) return true;
   }
   return false;
 }
-function fileExists(p) { try { return fs.statSync(p).isFile(); } catch { return false; } }
+function fileExists(p) {
+  return fs.promises.stat(p).then((st) => st.isFile(), () => false);
+}
 
 // Resolve the interpreter to run `lang` with: a registered path if it still
 // exists, otherwise the first candidate binary present on PATH. Returns the
 // command-line token to invoke (registered absolute path, or the bare PATH
 // name), or null when nothing is available.
-function resolveBinary(lang) {
+async function resolveBinary(lang) {
+  const cached = binCache.get(lang.id);
+  if (cached && Date.now() - cached.at < RESOLVE_TTL_MS) return cached.bin;
   const saved = loadInterpreters()[lang.id];
-  if (saved && fileExists(saved)) return saved;
-  for (const cand of lang.bins) if (existsOnPath(cand)) return cand;
-  return null;
+  let bin = null;
+  if (saved && await fileExists(saved)) {
+    bin = saved;
+  } else {
+    for (const cand of lang.bins) {
+      if (await existsOnPath(cand)) { bin = cand; break; }
+    }
+  }
+  binCache.set(lang.id, { bin, at: Date.now() });
+  return bin;
 }
 
 // The languages the renderer can run, plus each one's registered interpreter (if
@@ -65,10 +82,10 @@ ipcMain.handle('get-runner-langs', () => {
 });
 
 // Resolve the open file into a run spec, or report why it can't run.
-ipcMain.handle('resolve-runner', (_e, { file, args } = {}) => {
+ipcMain.handle('resolve-runner', async (_e, { file, args } = {}) => {
   const lang = langForFile(file);
   if (!lang) return { ok: false, unsupported: true };
-  const bin = resolveBinary(lang);
+  const bin = await resolveBinary(lang);
   if (!bin) return { ok: false, needsInterpreter: true, lang: { id: lang.id, name: lang.name }, bins: lang.bins };
   const command = buildRunCommand(lang, bin, file, args || '');
   return {
@@ -97,6 +114,7 @@ ipcMain.handle('pick-interpreter', async (_e, { langId } = {}) => {
   const map = loadInterpreters();
   map[langId] = chosen;
   saveInterpreters(map);
+  binCache.delete(langId);
   return { ok: true, path: chosen };
 });
 
@@ -105,6 +123,7 @@ ipcMain.handle('clear-interpreter', (_e, { langId } = {}) => {
   const map = loadInterpreters();
   delete map[langId];
   saveInterpreters(map);
+  binCache.delete(langId);
   return { ok: true };
 });
 

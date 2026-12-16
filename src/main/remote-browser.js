@@ -31,16 +31,20 @@ let quality = DEFAULT_QUALITY;
 let gate = createFrameGate({ maxFps: 8 });
 let trailing = null; // timer holding the last frame of a paint burst
 let lastImage = null;
+let lastJpeg = null;
 let currentMode = 'desktop';
 
 const alive = () => win && !win.isDestroyed();
 
 function emitFrame(image) {
   if (!broadcast || !alive()) return;
+  const jpeg = image.toJPEG(quality);
+  if (lastJpeg && jpeg.equals(lastJpeg)) return;
+  lastJpeg = jpeg;
   const size = image.getSize();
   seq += 1;
   broadcast('browser-frame', {
-    id: 'main', seq, w: size.width, h: size.height, b64: image.toJPEG(quality).toString('base64'),
+    id: 'main', seq, w: size.width, h: size.height, b64: jpeg.toString('base64'),
   });
 }
 
@@ -77,6 +81,7 @@ function emitState() {
 function destroy() {
   if (trailing) { clearTimeout(trailing); trailing = null; }
   lastImage = null;
+  lastJpeg = null;
   if (alive()) win.destroy();
   win = null;
 }
@@ -131,8 +136,8 @@ function create({ width, height, maxFps, mode }) {
   // wheel events from the phone's drags, never by the bar. insertCSS lasts only
   // for the current document, so re-inject per navigation (frames included —
   // an embedded scroller's bar is just as wasted).
-  win.webContents.on('did-frame-finish-load', () => {
-    if (alive()) win.webContents.insertCSS('::-webkit-scrollbar { display: none !important; }').catch(() => {});
+  win.webContents.on('did-frame-finish-load', (_e, isMainFrame) => {
+    if (isMainFrame && alive()) win.webContents.insertCSS('::-webkit-scrollbar { display: none !important; }').catch(() => {});
   });
   // A page must not open real desktop windows; navigate the same view instead.
   win.webContents.setWindowOpenHandler(({ url }) => {
@@ -175,6 +180,7 @@ on('browser-resize', (_event, args = {}) => {
   if (!alive()) return;
   const { width, height } = clampViewport(args);
   if (typeof args.quality === 'number') quality = Math.min(90, Math.max(20, Math.round(args.quality)));
+  lastJpeg = null;
   win.setContentSize(width, height);
   win.webContents.invalidate();
 });

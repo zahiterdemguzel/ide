@@ -1,4 +1,5 @@
 import { openGitFile, openCommit, openStash } from './viewer/center.js';
+import { invalidateGitBaselines } from './editor/gutter.js';
 import { statusLabel, normalizeBranchName } from './shared/git-status.js';
 import { showArmHint, hideArmHint } from './shared/arm-hint.js';
 import { confirmDialog } from './shared/confirm.js';
@@ -156,8 +157,10 @@ async function refreshGitOnce() {
     stagedEl.innerHTML = '';
     unstagedEl.innerHTML = '';
     conflictsEl.innerHTML = '';
-    conflictsSection.hidden = true; cleanEl.hidden = true; lastGitSig = null; return;
+    conflictsSection.hidden = true; cleanEl.hidden = true; lastGitSig = null; lastHead = null; return;
   }
+  if (lastHead !== null && r.head !== lastHead) invalidateGitBaselines();
+  lastHead = r.head;
   // Nothing changed since the last render: skip the full list rebuild — with
   // many changed files, tearing down and recreating every row on each 3s poll
   // is what made the pane lag.
@@ -208,6 +211,7 @@ async function refreshGitOnce() {
 // always move `ahead` (no upstream → always 0) and needn't change the porcelain
 // lists, yet it invalidates every row's staged/untracked flag.
 let lastGitSig = null;
+let lastHead = null;
 function gitStateSignature(r) {
   const files = (list) => (list || []).map((it) => it.status + it.file).join(',');
   return [r.branch, r.head, r.ahead, r.behind, files(r.staged), files(r.unstaged), files(r.conflicts)].join('|');
@@ -642,13 +646,19 @@ function renderHistory() {
     return terms.every((term) => hay.includes(term));
   };
   historyEl.innerHTML = '';
+  const frag = document.createDocumentFragment();
   // Incoming commits (what a pull will bring in) sit above the local log so the
   // user can preview them — and their diffs — before syncing.
-  for (const c of incomingCommits) if (matches(c)) historyEl.appendChild(commitItem(c));
-  for (const c of allCommits) if (matches(c)) historyEl.appendChild(commitItem(c));
+  for (const c of incomingCommits) if (matches(c)) frag.appendChild(commitItem(c));
+  for (const c of allCommits) if (matches(c)) frag.appendChild(commitItem(c));
+  historyEl.appendChild(frag);
 }
 
-historySearch.oninput = renderHistory;
+let historySearchTimer = null;
+historySearch.oninput = () => {
+  clearTimeout(historySearchTimer);
+  historySearchTimer = setTimeout(renderHistory, 100);
+};
 
 export async function refreshHistory() {
   const r = await window.api.gitLog();
@@ -797,13 +807,14 @@ function renderBranchList() {
   const newName = normalizeBranchName(raw);
   const canCreate = newName && !allBranches.some((b) => b.name === newName);
   branchEmptyEl.hidden = matches.length > 0 || canCreate;
+  const frag = document.createDocumentFragment();
   if (canCreate) {
     const li = document.createElement('li');
     li.className = 'branch-item branch-create';
     li.textContent = `${t('git.createBranch')} “${newName}”`;
     li.title = li.textContent;
     li.onclick = () => createBranch(newName);
-    branchListEl.appendChild(li);
+    frag.appendChild(li);
   }
   for (const b of matches) {
     const li = document.createElement('li');
@@ -837,8 +848,9 @@ function renderBranchList() {
       };
       li.appendChild(del);
     }
-    branchListEl.appendChild(li);
+    frag.appendChild(li);
   }
+  branchListEl.appendChild(frag);
 }
 
 async function createBranch(branch) {
@@ -894,13 +906,22 @@ async function openBranchMenu() {
   renderBranchList();
 }
 
-function closeBranchMenu() { branchMenu.hidden = true; }
+function closeBranchMenu() {
+  clearTimeout(branchSearchTimer);
+  branchMenu.hidden = true;
+  allBranches = [];
+  branchListEl.innerHTML = '';
+}
 
 branchBtn.onclick = (e) => {
   e.stopPropagation();
   if (branchMenu.hidden) openBranchMenu(); else closeBranchMenu();
 };
-branchSearch.oninput = renderBranchList;
+let branchSearchTimer = null;
+branchSearch.oninput = () => {
+  clearTimeout(branchSearchTimer);
+  branchSearchTimer = setTimeout(renderBranchList, 100);
+};
 branchSearch.onkeydown = (e) => {
   if (e.key === 'Escape') { closeBranchMenu(); branchBtn.focus(); return; }
   if (e.key === 'Enter') {

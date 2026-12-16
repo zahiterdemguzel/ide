@@ -1,4 +1,5 @@
 const { ipcRenderer } = require('electron');
+const { on } = require('./on');
 
 // Custom models (Ollama): status/setup, catalog search, install/uninstall, and
 // the installed list that feeds the model dropdowns. Management is desktop-only;
@@ -13,6 +14,6 @@ module.exports = {
   ollamaCancelPull: (name) => ipcRenderer.send('ollama-cancel-pull', name),
   ollamaRemove: (name) => ipcRenderer.invoke('ollama-remove', name),
   ollamaRemoveAll: () => ipcRenderer.invoke('ollama-remove-all'),
-  onOllamaPullProgress: (cb) => ipcRenderer.on('ollama-pull-progress', (_e, msg) => cb(msg)),
-  onOllamaModelsChanged: (cb) => ipcRenderer.on('ollama-models-changed', (_e, msg) => cb(msg)),
+  onOllamaPullProgress: (cb) => on('ollama-pull-progress', cb),
+  onOllamaModelsChanged: (cb) => on('ollama-models-changed', cb),
 };

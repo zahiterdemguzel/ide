@@ -54,3 +54,23 @@ test('device name is truncated', () => {
   const { device } = auth.createDevice(store, 'x'.repeat(200));
   assert.equal(device.name.length, 64);
 });
+
+test('verifyDevice throttles lastSeen saves to once per 60s', () => {
+  let saves = 0;
+  let list = [];
+  const store = {
+    load: () => list.map((d) => ({ ...d })),
+    save: (next) => { saves += 1; list = next; },
+  };
+  let t = 1000;
+  const { token } = auth.createDevice(store, 'Phone', () => t);
+  assert.equal(saves, 1);
+
+  t += 30_000;
+  assert.ok(auth.verifyDevice(store, token, () => t));
+  assert.equal(saves, 1); // within 60s: no redundant disk write
+
+  t += 30_001;
+  assert.ok(auth.verifyDevice(store, token, () => t));
+  assert.equal(saves, 2); // >60s elapsed: lastSeen persisted
+});

@@ -20,10 +20,14 @@ const {
 
 let broadcast = null; // injected by remote.js while remote access is enabled
 let timer = null;
+let running = false;
+let activeFps = 8;
+let idleStreak = 0;
 let seq = 0;
 let capSize = { width: 480, height: 300 };
 let quality = 50;
 let capturing = false; // a slow getSources call must not stack the next tick on itself
+let lastBitmap = null;
 let lastJpeg = null;
 let lastCursorKey = '';
 let screenPx = { w: 0, h: 0 }; // physical px of the selected display (capture)
@@ -35,7 +39,36 @@ let injectOrigin = { x: 0, y: 0 }; // selected display's top-left in nut-js's in
 
 let nut = null; // { mouse, keyboard, screen, Key, Button } once loaded
 let nutError = null;
-let queue = Promise.resolve(); // input is order-sensitive: one op at a time
+const MAX_PENDING_OPS = 64;
+const pendingOps = []; // input is order-sensitive: one op at a time, bounded depth
+let drainingOps = false;
+
+async function drainOps() {
+  if (drainingOps) return;
+  drainingOps = true;
+  try {
+    while (pendingOps.length) {
+      const op = pendingOps.shift();
+      try { await runOp(op); } catch { /* ignore individual injection failure */ }
+    }
+  } finally {
+    drainingOps = false;
+  }
+}
+
+function enqueueOp(op) {
+  if (op.op === 'move' && pendingOps.length && pendingOps[pendingOps.length - 1].op === 'move') {
+    pendingOps[pendingOps.length - 1] = op;
+  } else {
+    if (pendingOps.length >= MAX_PENDING_OPS) {
+      const moveIdx = pendingOps.findIndex((o) => o.op === 'move');
+      if (moveIdx >= 0) pendingOps.splice(moveIdx, 1);
+      else pendingOps.shift();
+    }
+    pendingOps.push(op);
+  }
+  drainOps();
+}
 
 function loadNut() {
   if (nut || nutError) return;
@@ -196,7 +229,7 @@ function selectTarget(id) {
 }
 
 async function captureFrame() {
-  if (!current) return;
+  if (!current) return false;
   let image;
   const activeRegion = region;
   if (current.kind === 'libnut') {
@@ -212,46 +245,82 @@ async function captureFrame() {
     // the phone would see one screen while taps land on another.
     const source = sources.find((s) => s.id === current.sourceId)
       || sources.find((s) => s.display_id && s.display_id === String(current.display.id));
-    if (!source) return;
+    if (!source) return false;
     image = source.thumbnail;
     if (srcSize && !image.isEmpty()) {
       const ts = image.getSize();
       image = image.crop(cropRect(activeRegion, ts.width, ts.height));
     }
   }
-  if (!image || image.isEmpty()) return;
-  const jpeg = image.toJPEG(quality);
+  if (!image || image.isEmpty()) return false;
   const cursor = normalizeCursor(screen.getCursorScreenPoint(), current.display.bounds);
   // A still screen must not re-send the same bytes every tick — but the cursor
   // moves between identical frames, so "same" covers both image and cursor.
   const cursorKey = cursor ? `${cursor.cx.toFixed(3)},${cursor.cy.toFixed(3)}` : 'off';
+  const bitmap = image.toBitmap();
+  if (lastBitmap && bitmap.equals(lastBitmap) && cursorKey === lastCursorKey) return false;
+  lastBitmap = bitmap;
+  const jpeg = image.toJPEG(quality);
   const same = lastJpeg && jpeg.equals(lastJpeg) && cursorKey === lastCursorKey;
   lastJpeg = jpeg;
   lastCursorKey = cursorKey;
-  if (same) return;
+  if (same) return false;
   const size = image.getSize();
   seq += 1;
-  if (!broadcast) return;
+  if (!broadcast) return false;
   broadcast('screen-frame', {
     id: 'main', seq, w: size.width, h: size.height, region: activeRegion, cursor, b64: jpeg.toString('base64'),
   });
+  return true;
+}
+
+function nextFrameDelayMs() {
+  const base = Math.floor(1000 / activeFps);
+  if (idleStreak < 3) return base;
+  if (idleStreak < 8) return Math.max(base, 500); // 2 FPS when idle
+  return Math.max(base, 1000); // 1 FPS when deeply idle
+}
+
+function scheduleNext(delayMs = nextFrameDelayMs()) {
+  if (!running) return;
+  if (timer) { clearTimeout(timer); timer = null; }
+  timer = setTimeout(() => {
+    timer = null;
+    if (!running || !broadcast) return;
+    if (capturing) { scheduleNext(); return; }
+    capturing = true;
+    captureFrame()
+      .then((changed) => { idleStreak = changed ? 0 : idleStreak + 1; })
+      .catch(() => {})
+      .finally(() => {
+        capturing = false;
+        if (running) scheduleNext();
+      });
+  }, delayMs);
+}
+
+function wakeCapture() {
+  idleStreak = 0;
+  if (running && !capturing) scheduleNext(0);
 }
 
 function stop() {
-  if (timer) { clearInterval(timer); timer = null; }
+  running = false;
+  if (timer) { clearTimeout(timer); timer = null; }
+  idleStreak = 0;
+  lastBitmap = null;
   lastJpeg = null;
   lastCursorKey = '';
   capturing = false;
+  pendingOps.length = 0;
 }
 
 function start(fps) {
   stop();
   seq = 0;
-  timer = setInterval(() => {
-    if (!broadcast || capturing) return;
-    capturing = true;
-    captureFrame().catch(() => {}).finally(() => { capturing = false; });
-  }, Math.floor(1000 / fps));
+  activeFps = fps;
+  running = true;
+  scheduleNext(Math.floor(1000 / activeFps));
 }
 
 // macOS gates both halves behind system permissions; say so up front instead of
@@ -294,9 +363,10 @@ handle('control-open', async (_event, args = {}) => {
 
 on('control-input', (_event, { events } = {}) => {
   if (!nut || !Array.isArray(events) || !injectSize.w) return;
+  wakeCapture();
   for (const item of events) {
     for (const op of toControlOps(item, injectSize.w, injectSize.h)) {
-      queue = queue.then(() => runOp(op)).catch(() => {});
+      enqueueOp(op);
     }
   }
 });
@@ -308,7 +378,9 @@ on('control-input', (_event, { events } = {}) => {
 on('control-region', (_event, args = {}) => {
   region = clampRegion(args);
   if (args && Number.isFinite(Number(args.width))) capSize = clampCaptureSize(args);
+  lastBitmap = null;
   lastJpeg = null;
+  wakeCapture();
 });
 
 on('control-close', () => stop());

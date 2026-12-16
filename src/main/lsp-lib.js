@@ -19,6 +19,7 @@ function encodeMessage(body) {
 }
 
 const HEADER_END = Buffer.from('\r\n\r\n', 'ascii');
+const MAX_HEADER_BYTES = 64 * 1024;
 
 // Incremental parser for a byte stream that may split or batch messages anywhere,
 // including inside a header or a multi-byte UTF-8 character. A big completion list
@@ -33,8 +34,11 @@ function createMessageReader(onBody) {
     const all = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, buffered);
     const head = all.subarray(0, n);
     const rest = all.subarray(n);
-    chunks = rest.length ? [rest] : [];
-    buffered = rest.length;
+    const saved = rest.length && all.buffer.byteLength > rest.length * 4 && all.buffer.byteLength > 65536
+      ? Buffer.from(rest)
+      : rest;
+    chunks = saved.length ? [saved] : [];
+    buffered = saved.length;
     return head;
   }
 
@@ -52,7 +56,10 @@ function createMessageReader(onBody) {
       for (;;) {
         if (bodyLength < 0) {
           const headerEnd = peekAll().indexOf(HEADER_END);
-          if (headerEnd < 0) return;
+          if (headerEnd < 0) {
+            if (buffered > MAX_HEADER_BYTES) { chunks = []; buffered = 0; }
+            return;
+          }
           const header = take(headerEnd + HEADER_END.length).toString('ascii');
           const match = /Content-Length:\s*(\d+)/i.exec(header);
           if (!match) continue; // junk header (e.g. a stray log line): skip it

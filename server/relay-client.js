@@ -92,15 +92,19 @@ function startRelayClient({ relayUrl, room, instance, hub, tunnel, log = () => {
       // socket it already has, so replace any stale client rather than keeping it.
       const stale = clients.get(msg.c);
       stale?.close();
-      clients.set(msg.c, hub.connect((out) => {
+      clients.set(msg.c, hub.connect((out, json) => {
         debug('→ client', { client: msg.c, t: out.t, ch: out.ch, id: out.id });
-        send(F.clientFrame(msg.c, out));
+        if (json !== undefined) {
+          if (ws && ws.readyState === WebSocket.OPEN) ws.send(`{"c":${JSON.stringify(msg.c)},"d":${json}}`);
+        } else {
+          send(F.clientFrame(msg.c, out));
+        }
       }));
       debug('client joined', { client: msg.c, clients: clients.size, replaced: !!stale });
       return;
     }
     debug('← client', { client: msg.c, t: msg.d && msg.d.t, ch: msg.d && msg.d.ch, id: msg.d && msg.d.id });
-    clients.get(msg.c)?.handle(JSON.stringify(msg.d));
+    clients.get(msg.c)?.handle(msg.d);
   }
 
   // A forwarded-port stream. The relay sends `open` immediately followed by the

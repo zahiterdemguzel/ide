@@ -11,6 +11,11 @@ const { sendToRenderer } = require('./window');
 const { isCadFile } = require('./cad-files');
 const { withClipboardRetry } = require('./clipboard-lib');
 const { publishApk } = require('./apk-server');
+const { subscribeRepo } = require('./fs-watch');
+
+const MAX_TEXT_BYTES = 20 * 1024 * 1024;
+const MAX_ASSET_BYTES = 64 * 1024 * 1024;
+const PASTE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 // Extension â†’ MIME for the asset viewer (image preview / pixel editor / audio /
 // 3D model). The model MIMEs are only used to label the bytes; the three.js
@@ -51,7 +56,7 @@ bridge.handle('list-dir', async (_e, rel) => {
 // Create an empty file at a repo-relative path for the explorer's "New file"
 // action. Parent folders are created as needed; refuses to clobber an existing
 // file and guards against paths escaping the repo.
-bridge.handle('create-file', (_e, rel) => {
+bridge.handle('create-file', async (_e, rel) => {
   try {
     const repoPath = getRepoPath();
     const abs = path.join(repoPath, rel || '');
@@ -59,8 +64,8 @@ bridge.handle('create-file', (_e, rel) => {
     if (!inside || inside.startsWith('..') || path.isAbsolute(inside)) {
       return { ok: false, error: 'Invalid path' };
     }
-    fs.mkdirSync(path.dirname(abs), { recursive: true });
-    fs.writeFileSync(abs, '', { flag: 'wx' }); // wx: fail if it already exists
+    await fs.promises.mkdir(path.dirname(abs), { recursive: true });
+    await fs.promises.writeFile(abs, '', { flag: 'wx' }); // wx: fail if it already exists
     return { ok: true, rel: inside.split(path.sep).join('/') };
   } catch (e) {
     return { ok: false, error: e.code === 'EEXIST' ? 'A file with that name already exists' : e.message };
@@ -70,7 +75,7 @@ bridge.handle('create-file', (_e, rel) => {
 // Create an empty folder at a repo-relative path for the explorer's "New folder"
 // action. Refuses to clobber an existing entry and guards against paths escaping
 // the repo.
-bridge.handle('create-folder', (_e, rel) => {
+bridge.handle('create-folder', async (_e, rel) => {
   try {
     const repoPath = getRepoPath();
     const abs = path.join(repoPath, rel || '');
@@ -78,10 +83,11 @@ bridge.handle('create-folder', (_e, rel) => {
     if (!inside || inside.startsWith('..') || path.isAbsolute(inside)) {
       return { ok: false, error: 'Invalid path' };
     }
-    if (fs.existsSync(abs)) {
+    const exists = await fs.promises.access(abs).then(() => true, () => false);
+    if (exists) {
       return { ok: false, error: 'An item with that name already exists' };
     }
-    fs.mkdirSync(abs, { recursive: true });
+    await fs.promises.mkdir(abs, { recursive: true });
     return { ok: true, rel: inside.split(path.sep).join('/') };
   } catch (e) {
     return { ok: false, error: e.message };
@@ -169,8 +175,12 @@ bridge.handle('search-refs', async (_e, q) => {
 
 // Read a repo-relative text file for the explorer's file editor.
 bridge.handle('read-text', async (_e, file) => {
-  try { return { ok: true, text: await fs.promises.readFile(path.join(getRepoPath(), file), 'utf8') }; }
-  catch (e) { return { ok: false, error: e.message }; }
+  try {
+    const abs = path.join(getRepoPath(), file);
+    const { size } = await fs.promises.stat(abs);
+    if (size > MAX_TEXT_BYTES) return { ok: false, error: 'File is too large to open as text (exceeds 20 MB limit)' };
+    return { ok: true, text: await fs.promises.readFile(abs, 'utf8') };
+  } catch (e) { return { ok: false, error: e.message }; }
 });
 
 // Read a text file by ABSOLUTE path, read-only. The editor needs this when a
@@ -180,6 +190,8 @@ bridge.handle('read-text', async (_e, file) => {
 ipcMain.handle('read-text-abs', async (_e, abs) => {
   try {
     if (!path.isAbsolute(abs)) return { ok: false, error: 'Not an absolute path' };
+    const { size } = await fs.promises.stat(abs);
+    if (size > MAX_TEXT_BYTES) return { ok: false, error: 'File is too large to open as text (exceeds 20 MB limit)' };
     return { ok: true, text: await fs.promises.readFile(abs, 'utf8') };
   } catch (e) { return { ok: false, error: e.message }; }
 });
@@ -306,7 +318,7 @@ bridge.handle('clear-web-data', async () => {
 });
 
 // Rename a file or folder within the repo.
-bridge.handle('rename-file', (_e, oldRel, newRel) => {
+bridge.handle('rename-file', async (_e, oldRel, newRel) => {
   // A remote (phone) call carries one argument, so it sends { from, to }; the desktop
   // renderer passes the two paths positionally.
   if (oldRel && typeof oldRel === 'object') ({ from: oldRel, to: newRel } = oldRel);
@@ -318,8 +330,9 @@ bridge.handle('rename-file', (_e, oldRel, newRel) => {
     const newInside = path.relative(repoPath, newAbs);
     if (!oldInside || oldInside.startsWith('..') || path.isAbsolute(oldInside)) return { ok: false, error: 'Invalid path' };
     if (!newInside || newInside.startsWith('..') || path.isAbsolute(newInside)) return { ok: false, error: 'Invalid path' };
-    if (fs.existsSync(newAbs)) return { ok: false, error: 'A file with that name already exists' };
-    fs.renameSync(oldAbs, newAbs);
+    const exists = await fs.promises.access(newAbs).then(() => true, () => false);
+    if (exists) return { ok: false, error: 'A file with that name already exists' };
+    await fs.promises.rename(oldAbs, newAbs);
     return { ok: true };
   } catch (e) { return { ok: false, error: e.message }; }
 });
@@ -370,6 +383,8 @@ bridge.handle('reveal-in-folder', (_e, rel) => {
 bridge.handle('read-asset', async (_e, file) => {
   try {
     const abs = path.join(getRepoPath(), file);
+    const { size } = await fs.promises.stat(abs);
+    if (size > MAX_ASSET_BYTES) return { ok: false, error: 'Asset is too large to load in memory (exceeds 64 MB limit)' };
     const ext = path.extname(abs).slice(1).toLowerCase();
     return { ok: true, base64: (await fs.promises.readFile(abs)).toString('base64'),
       mime: ASSET_MIME[ext] || 'application/octet-stream' };
@@ -419,6 +434,23 @@ bridge.handle('write-asset', async (_e, { file, base64 }) => {
 // that path into the session (as an "@<path>" mention Claude can read). Returns
 // { ok: false } when the clipboard has no image, so the caller falls back to a
 // normal text paste.
+const PASTE_DIR = path.join(os.tmpdir(), 'claude-ide-pastes');
+
+async function pruneStalePastes() {
+  try {
+    const names = await fs.promises.readdir(PASTE_DIR);
+    const cutoff = Date.now() - PASTE_MAX_AGE_MS;
+    for (const name of names) {
+      const full = path.join(PASTE_DIR, name);
+      try {
+        const st = await fs.promises.stat(full);
+        if (st.mtimeMs < cutoff) await fs.promises.unlink(full);
+      } catch { /* vanished or inaccessible */ }
+    }
+  } catch { /* dir does not exist yet */ }
+}
+pruneStalePastes();
+
 bridge.handle('paste-image', async () => {
   try {
     // Only the read can throw transiently (clipboard lock); an empty clipboard is
@@ -429,10 +461,9 @@ bridge.handle('paste-image', async () => {
       return i.isEmpty() ? null : i;
     }, { fallback: null });
     if (!img) return { ok: false };
-    const dir = path.join(os.tmpdir(), 'claude-ide-pastes');
-    fs.mkdirSync(dir, { recursive: true });
-    const file = path.join(dir, `paste-${Date.now()}.png`);
-    fs.writeFileSync(file, img.toPNG());
+    await fs.promises.mkdir(PASTE_DIR, { recursive: true });
+    const file = path.join(PASTE_DIR, `paste-${Date.now()}.png`);
+    await fs.promises.writeFile(file, img.toPNG());
     return { ok: true, path: file };
   } catch (e) { return { ok: false, error: e.message }; }
 });
@@ -463,8 +494,11 @@ bridge.handle('clipboard-read', () =>
 //      one renderer rebuild. A trailing-edge timer means the last event in a
 //      burst always fires, so nothing is missed.
 const TREE_DEBOUNCE_MS = 250;
-let watcher = null;
+const TREE_MAX_WAIT_MS = 2000;
+const MAX_CHANGED_PATHS = 1000;
+let unwatch = null;
 let debounce = null;
+let firstEventAt = 0;
 
 function firstSegment(rel) {
   if (!rel) return '';
@@ -475,36 +509,47 @@ function firstSegment(rel) {
 
 // Repo-relative paths ('/'-separated) changed since the last tree-changed, sent
 // along so the editor can reload just the open files that changed on disk.
-// `null` means "unknown" (the watcher gave no filename) — listeners then treat
-// every open file as possibly changed.
+// `null` means "unknown" (the watcher gave no filename or too many files changed)
+// — listeners then treat every open file as possibly changed.
 let changedPaths = new Set();
 
+function flushTreeChanged() {
+  if (debounce) { clearTimeout(debounce); debounce = null; }
+  firstEventAt = 0;
+  const paths = changedPaths ? [...changedPaths] : null;
+  changedPaths = new Set();
+  sendToRenderer('tree-changed', paths);
+}
+
 function scheduleTreeChanged(filename) {
-  if (changedPaths && filename) changedPaths.add(filename.split(path.sep).join('/'));
-  else changedPaths = null;
+  if (changedPaths && filename) {
+    changedPaths.add(String(filename).split(path.sep).join('/'));
+    if (changedPaths.size > MAX_CHANGED_PATHS) changedPaths = null;
+  } else {
+    changedPaths = null;
+  }
+  const now = Date.now();
+  if (!firstEventAt) firstEventAt = now;
+  const remainingMax = TREE_MAX_WAIT_MS - (now - firstEventAt);
+  if (remainingMax <= 0) {
+    flushTreeChanged();
+    return;
+  }
   if (debounce) clearTimeout(debounce);
-  debounce = setTimeout(() => {
-    debounce = null;
-    const paths = changedPaths ? [...changedPaths] : null;
-    changedPaths = new Set();
-    sendToRenderer('tree-changed', paths);
-  }, TREE_DEBOUNCE_MS);
+  debounce = setTimeout(flushTreeChanged, Math.min(TREE_DEBOUNCE_MS, remainingMax));
 }
 
 function watchRepo() {
-  if (watcher) { watcher.close(); watcher = null; }
+  if (unwatch) { unwatch(); unwatch = null; }
   if (debounce) { clearTimeout(debounce); debounce = null; }
-  if (!getRepoPath()) return; // nothing to watch until a folder is opened
-  try {
-    watcher = fs.watch(getRepoPath(), { recursive: true }, (_event, filename) => {
-      if (filename && shouldSkipDir(firstSegment(filename))) return;
-      scheduleTreeChanged(filename);
-    });
-    // A watcher error (e.g. the folder was deleted) shouldn't crash the app.
-    watcher.on('error', () => { if (watcher) { watcher.close(); watcher = null; } });
-  } catch (e) {
-    console.error('[explorer watch failed]', e.message);
-  }
+  firstEventAt = 0;
+  changedPaths = new Set();
+  const repoPath = getRepoPath();
+  if (!repoPath) return; // nothing to watch until a folder is opened
+  unwatch = subscribeRepo(repoPath, (_event, filename) => {
+    if (filename && shouldSkipDir(firstSegment(String(filename)))) return;
+    scheduleTreeChanged(filename);
+  });
 }
 
 watchRepo();

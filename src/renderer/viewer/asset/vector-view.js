@@ -13,16 +13,31 @@ import { aiInfo } from '../../shared/svg-ops.js';
 export function renderVectorView(file, base64, ext, body, tools, registerSub, onEdit) {
   if (ext === 'ai') { renderAiCard(base64, body); return; }
 
+  let cancelled = false;
+  let zoomCleanup = null;
   const img = new Image();
+  registerSub(() => {
+    cancelled = true;
+    img.onload = img.onerror = null;
+    if (zoomCleanup) { zoomCleanup(); zoomCleanup = null; }
+  });
   img.onload = () => {
-    renderZoom(img, body, tools, registerSub, null);
+    img.onload = img.onerror = null;
+    if (cancelled) return;
+    renderZoom(img, body, tools, (fn) => {
+      if (cancelled) fn(); else zoomCleanup = fn;
+    }, null);
     if (onEdit) {
       const edit = assetBtn('Edit', onEdit);
       edit.title = 'Edit this SVG — draw paths, shapes, booleans, layers…';
       tools.append(edit);
     }
   };
-  img.onerror = () => { body.textContent = 'Could not render SVG preview'; };
+  img.onerror = () => {
+    img.onload = img.onerror = null;
+    if (cancelled) return;
+    body.textContent = 'Could not render SVG preview';
+  };
   img.src = `data:image/svg+xml;base64,${base64}`;
 }
 

@@ -50,7 +50,7 @@ export function createCanvas(paper, body) {
 
   const dispose = () => {
     ro.disconnect();
-    try { scope.project.clear(); scope.view.remove(); } catch { /* already torn down */ }
+    try { scope.project.clear(); scope.view.remove(); scope.remove(); } catch { /* already torn down */ }
     wrap.remove();
   };
 

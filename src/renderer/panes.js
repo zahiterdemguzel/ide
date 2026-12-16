@@ -34,12 +34,14 @@ function resizer(gutter, axis, sign, read, write, min, max) {
     const up = (ev) => {
       if (frame) { cancelAnimationFrame(frame); apply(); }
       gutter.classList.remove('dragging');
-      gutter.releasePointerCapture(ev.pointerId);
+      try { gutter.releasePointerCapture(ev.pointerId); } catch {}
       gutter.removeEventListener('pointermove', move);
       gutter.removeEventListener('pointerup', up);
+      gutter.removeEventListener('pointercancel', up);
     };
     gutter.addEventListener('pointermove', move);
     gutter.addEventListener('pointerup', up);
+    gutter.addEventListener('pointercancel', up);
   };
 }
 
@@ -80,7 +82,14 @@ const fitCommitMsg = () => {
 };
 commitMsg.addEventListener('input', fitCommitMsg);
 
-window.addEventListener('resize', () => { fitActive(); fitConsole(); });
+let resizeFrame = 0;
+window.addEventListener('resize', () => {
+  if (resizeFrame) return;
+  resizeFrame = requestAnimationFrame(() => {
+    resizeFrame = 0;
+    fitConsole();
+  });
+});
 
 // The terminal host also changes size without a window resize (panes and bars
 // appearing or settling after launch); a stale fit leaves the session terminal

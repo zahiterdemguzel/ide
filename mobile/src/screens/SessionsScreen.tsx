@@ -15,7 +15,7 @@
 // lens on what you've scrolled to), not a sync bug.
 import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  View, Text, TextInput, SectionList, Pressable, ActivityIndicator, Modal, ScrollView,
+  AppState, View, Text, TextInput, SectionList, Pressable, ActivityIndicator, Modal, ScrollView,
   Animated, Easing, StyleSheet, RefreshControl, useWindowDimensions, type LayoutRectangle,
 } from 'react-native';
 import { useFocusEffect } from '@react-navigation/native';
@@ -44,7 +44,8 @@ import {
 const PAGE = 30;
 // Safety net behind the sessions-changed push: a dropped socket or a missed event
 // would otherwise leave the list stale until the next manual pull.
-const POLL_MS = 5000;
+const POLL_MS = 30000;
+const TICK_MS = 30000;
 // Typing shouldn't fire a round trip per keystroke; the desktop debounces its own
 // archived search the same way.
 const SEARCH_DEBOUNCE_MS = 200;
@@ -205,17 +206,21 @@ export default function SessionsScreen({ navigation }: any) {
   // refresh, is dropped rather than raced. Whatever it misses, the next tick re-runs.
   const busy = useRef(false);
 
+  // Fetch repo path on mount, project switch, and reconnect rather than on every poll.
+  const fetchRepo = useCallback(() => {
+    if (!conn || conn.state !== 'ready') return;
+    conn.req<string | null>('get-repo-path').then(setRepo).catch(() => {});
+  }, [conn]);
+
+  useEffect(() => { fetchRepo(); }, [fetchRepo]);
+
   // Refetch from the top, keeping however many pages are already open so scrolling
   // back up doesn't hit a hole.
   const refetch = useCallback(async (size: number) => {
     if (!conn || conn.state !== 'ready' || busy.current) return;
     busy.current = true;
     try {
-      const [page, repoPath] = await Promise.all([
-        conn.req<Page>('query-sessions', { tab, query, offset: 0, limit: size }),
-        conn.req<string | null>('get-repo-path'),
-      ]);
-      setRepo(repoPath);
+      const page = await conn.req<Page>('query-sessions', { tab, query, offset: 0, limit: size });
       setItems(page.items);
       setTotal(page.total);
       setCounts(page.counts);
@@ -289,21 +294,37 @@ export default function SessionsScreen({ navigation }: any) {
         refresh();
       }),
       // Switching project (here or on the desktop) re-scopes the list.
-      conn?.on('folder-changed', () => refresh()),
+      conn?.on('folder-changed', ({ repo: nextRepo }: any) => {
+        if (nextRepo !== undefined) setRepo(nextRepo); else fetchRepo();
+        refresh();
+      }),
       // Reconnecting means any change made while the socket was down was missed.
-      conn?.onState((s) => { if (s === 'ready') refresh(); }),
+      conn?.onState((s) => { if (s === 'ready') { fetchRepo(); refresh(); } }),
     ];
     return () => offs.forEach((off) => off?.());
-  }, [conn, refresh]);
+  }, [conn, fetchRepo, refresh]);
 
-  // Refetch whenever the tab is opened, then keep polling while it's on screen. The
-  // tab navigator keeps this screen mounted, so a mount effect alone would never
-  // re-run on a revisit.
+  // Refetch whenever the tab is opened, then keep polling while it's on screen and
+  // the app is active. The tab navigator keeps this screen mounted, so a mount effect
+  // alone would never re-run on a revisit.
   useFocusEffect(
     useCallback(() => {
-      refresh();
-      const timer = setInterval(refresh, POLL_MS);
-      return () => clearInterval(timer);
+      let timer: ReturnType<typeof setInterval> | null = null;
+      const start = () => {
+        if (timer) return;
+        refresh();
+        timer = setInterval(refresh, POLL_MS);
+      };
+      const stop = () => {
+        if (!timer) return;
+        clearInterval(timer);
+        timer = null;
+      };
+      if (AppState.currentState === 'active') start();
+      const sub = AppState.addEventListener('change', (next) => {
+        if (next === 'active') start(); else stop();
+      });
+      return () => { stop(); sub.remove(); };
     }, [refresh]),
   );
 
@@ -328,12 +349,25 @@ export default function SessionsScreen({ navigation }: any) {
   }, [items]);
 
   // The tool line and the relative times are only as fresh as the last render, and
-  // both change on their own — so re-render on the same beat the list polls on.
+  // both change on their own — so re-render on a slow cadence while active.
   const [, tick] = useState(0);
   useFocusEffect(
     useCallback(() => {
-      const timer = setInterval(() => tick((n) => n + 1), POLL_MS);
-      return () => clearInterval(timer);
+      let timer: ReturnType<typeof setInterval> | null = null;
+      const start = () => {
+        if (timer) return;
+        timer = setInterval(() => tick((n) => n + 1), TICK_MS);
+      };
+      const stop = () => {
+        if (!timer) return;
+        clearInterval(timer);
+        timer = null;
+      };
+      if (AppState.currentState === 'active') start();
+      const sub = AppState.addEventListener('change', (next) => {
+        if (next === 'active') { tick((n) => n + 1); start(); } else stop();
+      });
+      return () => { stop(); sub.remove(); };
     }, []),
   );
 
@@ -412,7 +446,7 @@ export default function SessionsScreen({ navigation }: any) {
   const open = async (s: Session) => {
     if (resumingId) return;
     if (s.live || s.archived) {
-      navigation.navigate('Chat', { id: s.id, name: title(s) });
+      navigation.navigate('Chat', { id: s.id, name: title(s), session: s });
       return;
     }
     setResumingId(s.id);
@@ -421,7 +455,7 @@ export default function SessionsScreen({ navigation }: any) {
       if (!r?.ok) {
         showError('Could not resume session', `“${title(s)}” couldn't be restarted on the desktop, so it opens read-only.`);
       }
-      navigation.navigate('Chat', { id: s.id, name: title(s) });
+      navigation.navigate('Chat', { id: s.id, name: title(s), session: s });
     } catch (e: any) {
       showError('Could not open session', e);
     } finally {
@@ -811,7 +845,7 @@ export default function SessionsScreen({ navigation }: any) {
 // One session, drawn as what it's doing. A working session gets the tool line and the
 // orbiting edge; a settled one collapses to a row, because a card each would give a
 // finished session the same weight as one that wants an answer.
-function SessionRow(
+const SessionRow = React.memo(function SessionRow(
   { session: s, group, justFinished, busy, onPress, actions }:
   {
     session: Session; group: string; justFinished: boolean; busy: boolean;
@@ -883,7 +917,7 @@ function SessionRow(
       </Pressable>
     </Card>
   );
-}
+});
 
 // The desktop's `sess-finish-flash`: a green wash over the row that fades out, to pull
 // the eye back to a run that landed while you were looking elsewhere.

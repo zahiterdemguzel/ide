@@ -49,3 +49,26 @@ test('isUnloaded: false for plain Maps', () => {
   assert.equal(isUnloaded(new Map()), false);
   assert.equal(isUnloaded(undefined), false);
 });
+
+test('DiskBackedMap: idleUnloadMs allows read-only re-offload and reloads on demand', async () => {
+  const load = counted([['/a', [1]], ['/b', [2]]]);
+  const map = new DiskBackedMap(['/a', '/b'], load, () => [], { idleUnloadMs: 25 });
+  assert.deepEqual(map.get('/a'), [1]);
+  assert.equal(isUnloaded(map), false);
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(isUnloaded(map), true);
+  assert.equal(map.has('/a'), true);
+  assert.deepEqual(map.get('/b'), [2]);
+  assert.equal(load.calls, 2);
+  map.pin();
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(isUnloaded(map), false);
+});
+
+test('DiskBackedMap: mutations prevent unloading', () => {
+  const load = counted([['/a', [1]]]);
+  const map = new DiskBackedMap(['/a'], load, () => [], { idleUnloadMs: 1000 });
+  map.set('/b', [2]);
+  assert.equal(map.unload(), false);
+  assert.equal(isUnloaded(map), false);
+});

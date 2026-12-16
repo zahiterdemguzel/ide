@@ -1,6 +1,6 @@
 import { base64ToArrayBuffer } from '../../shared/base64.js';
 import {
-  createViewer, loadModel, frameObject,
+  createViewer, loadModel, frameObject, disposeScene,
   applyColliderWireframe, addEmptyMarkers, buildHierarchy,
 } from './model-scene.js';
 import { createAnimationBar } from './model-anim.js';
@@ -21,17 +21,20 @@ export function renderModel(base64, ext, body, tools, registerCleanup, onEdit) {
 
   let framed = null; // remembered camera framing, for the Reset view button
   let anim = null; // animation transport, when the file carries clips
+  let disposed = false;
   const onLoaded = (object) => {
+    if (disposed) { disposeScene(object); return; }
     viewer.scene.add(object);
     applyColliderWireframe(object);
     framed = frameObject(object, viewer.camera, viewer.controls, viewer.grid);
     const markers = addEmptyMarkers(object);
-    buildHierarchy(object, viewer.wrap, viewer.controls, viewer.scene, markers);
-    anim = createAnimationBar(object, viewer.wrap, viewer.addUpdate);
+    buildHierarchy(object, viewer.wrap, viewer.controls, viewer.scene, markers, { onChange: viewer.invalidate });
+    anim = createAnimationBar(object, viewer.wrap, viewer.addUpdate, viewer.setAnimating, viewer.invalidate);
     viewer.resize();
     viewer.start();
   };
   const onError = (e) => {
+    if (disposed) return;
     viewer.wrap.classList.add('model-err');
     viewer.wrap.textContent = 'Could not load model: ' + (e && e.message ? e.message : e);
   };
@@ -40,12 +43,12 @@ export function renderModel(base64, ext, body, tools, registerCleanup, onEdit) {
   // parse) surfaces as a rejection through onError, not an uncaught exception.
   Promise.resolve().then(() => loadModel(ext, buffer)).then(onLoaded).catch(onError);
 
-  tools.append(assetBtn('Reset view', () => { if (framed) framed(); }));
+  tools.append(assetBtn('Reset view', () => { if (framed) { framed(); viewer.invalidate(); } }));
   if (onEdit) {
     const edit = assetBtn('Edit', onEdit);
     edit.title = 'Edit this model — move/scale parts, adjust textures, edit materials';
     tools.append(edit);
   }
 
-  registerCleanup?.(() => { anim?.dispose(); viewer.dispose(); });
+  registerCleanup?.(() => { disposed = true; anim?.dispose(); viewer.dispose(); });
 }

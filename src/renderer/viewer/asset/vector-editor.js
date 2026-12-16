@@ -36,9 +36,10 @@ export function renderVectorEditor(file, base64, ext, body, tools, registerClean
   loading.textContent = 'Loading editor…';
   body.appendChild(loading);
 
-  let core = null, keyHandler = null, disposed = false;
+  let core = null, keyHandler = null, navRaf = 0, disposed = false;
   registerCleanup(() => {
     disposed = true;
+    if (navRaf) { cancelAnimationFrame(navRaf); navRaf = 0; }
     if (keyHandler) document.removeEventListener('keydown', keyHandler, true);
     if (core) core.dispose();
   });
@@ -52,6 +53,7 @@ export function renderVectorEditor(file, base64, ext, body, tools, registerClean
     loading.remove();
     buildEditor(paper);
   }).catch((e) => {
+    if (disposed) return;
     loading.remove();
     body.textContent = 'Could not open vector editor: ' + (e && e.message ? e.message : e);
   });
@@ -293,8 +295,34 @@ export function renderVectorEditor(file, base64, ext, body, tools, registerClean
 
     const contentBounds = () => { const items = ctx.contentItems(); let b = null; for (const it of items) b = b ? b.unite(it.bounds) : it.bounds.clone(); return b ? { bounds: b } : null; };
 
-    // --- pan (middle drag) + zoom (wheel) in screen space ---
+    // --- pan (middle drag) + zoom (wheel) in screen space (rAF-coalesced) ---
     let panning = false, lastPan = null;
+    let pendingPanX = 0, pendingPanY = 0;
+    let pendingWheel = null;
+    const flushNav = () => {
+      navRaf = 0;
+      if (disposed || !core) return;
+      let changed = false;
+      if (pendingPanX || pendingPanY) {
+        view.center = view.center.subtract(new scope.Point(pendingPanX / view.zoom, pendingPanY / view.zoom));
+        pendingPanX = 0; pendingPanY = 0;
+        changed = true;
+      }
+      if (pendingWheel) {
+        const { factor, clientX, clientY } = pendingWheel;
+        pendingWheel = null;
+        const rect = core.canvas.getBoundingClientRect();
+        const projPoint = view.viewToProject(new scope.Point(clientX - rect.left, clientY - rect.top));
+        zoomAt(scope, factor, projPoint);
+        changed = true;
+      }
+      if (changed) {
+        if (active && active.refresh) active.refresh();
+        core.render();
+      }
+    };
+    const scheduleNav = () => { if (!navRaf) navRaf = requestAnimationFrame(flushNav); };
+
     core.canvas.addEventListener('pointerdown', (ev) => {
       if (ev.button !== 1) return;
       ev.preventDefault(); core.canvas.setPointerCapture(ev.pointerId);
@@ -302,11 +330,10 @@ export function renderVectorEditor(file, base64, ext, body, tools, registerClean
     });
     core.canvas.addEventListener('pointermove', (ev) => {
       if (!panning) return;
-      const dx = ev.clientX - lastPan.x, dy = ev.clientY - lastPan.y;
+      pendingPanX += ev.clientX - lastPan.x;
+      pendingPanY += ev.clientY - lastPan.y;
       lastPan = { x: ev.clientX, y: ev.clientY };
-      view.center = view.center.subtract(new scope.Point(dx / view.zoom, dy / view.zoom));
-      if (active && active.refresh) active.refresh();
-      core.render();
+      scheduleNav();
     });
     const endPan = (ev) => { if (ev.button === 1) panning = false; };
     core.canvas.addEventListener('pointerup', endPan);
@@ -315,10 +342,15 @@ export function renderVectorEditor(file, base64, ext, body, tools, registerClean
     core.canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
     core.canvas.addEventListener('wheel', (ev) => {
       ev.preventDefault();
-      const rect = core.canvas.getBoundingClientRect();
-      const projPoint = view.viewToProject(new scope.Point(ev.clientX - rect.left, ev.clientY - rect.top));
-      zoomAt(scope, ev.deltaY < 0 ? 1.1 : 1 / 1.1, projPoint);
-      if (active && active.refresh) active.refresh();
+      const step = ev.deltaY < 0 ? 1.1 : 1 / 1.1;
+      if (pendingWheel) {
+        pendingWheel.factor *= step;
+        pendingWheel.clientX = ev.clientX;
+        pendingWheel.clientY = ev.clientY;
+      } else {
+        pendingWheel = { factor: step, clientX: ev.clientX, clientY: ev.clientY };
+      }
+      scheduleNav();
     }, { passive: false });
 
     // --- double-click → text edit / node entry (paper Tool has no double event) ---

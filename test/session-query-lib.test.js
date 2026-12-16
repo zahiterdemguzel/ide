@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert');
-const { compileQuery, matchesTerms, querySessions, isSessionBusy, idleSessionIds, interruptedSessionIds, DEFAULT_LIMIT, MAX_LIMIT } = require('../src/main/session-query-lib');
+const { compileQuery, matchesTerms, querySessions, isSessionBusy, idleSessionIds, archivedSessionIds, interruptedSessionIds, DEFAULT_LIMIT, MAX_LIMIT } = require('../src/main/session-query-lib');
 
 // Sessions in creation order, the shape `query-sessions` builds them in.
 function rows(...specs) {
@@ -117,6 +117,17 @@ test('clean: only active, non-busy sessions of the open project are archivable',
   ];
   assert.deepEqual(idleSessionIds(list, '/r'), ['done', 'restored']);
   assert.deepEqual(idleSessionIds(list, '/none'), []);
+});
+
+test('delete archived: only archived sessions of the open project are removable', () => {
+  const list = [
+    { id: 'old', repo: '/r', archived: true, state: 'idle' },
+    { id: 'older', repo: '/r', archived: true, state: 'completed' },
+    { id: 'live', repo: '/r', archived: false, state: 'idle' },
+    { id: 'elsewhere', repo: '/other', archived: true, state: 'idle' },
+  ];
+  assert.deepEqual(archivedSessionIds(list, '/r'), ['old', 'older']);
+  assert.deepEqual(archivedSessionIds(list, '/none'), []);
 });
 
 test('continue: only active, interrupted sessions of the open project are nudged', () => {

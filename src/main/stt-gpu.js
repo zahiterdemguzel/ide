@@ -121,7 +121,16 @@ function createGpuEngine({ binary, model }) {
     const proc = child;
     child = null;
     starting = null;
-    if (proc && proc.exitCode === null) proc.kill();
+    if (proc && proc.exitCode === null) {
+      try { proc.kill('SIGTERM'); } catch { /* already gone */ }
+      const killTimer = setTimeout(() => {
+        if (proc.exitCode === null) {
+          try { proc.kill('SIGKILL'); } catch { /* already gone */ }
+        }
+      }, 2000);
+      if (killTimer.unref) killTimer.unref();
+      proc.once('exit', () => clearTimeout(killTimer));
+    }
   }
 
   return { start, decode, stop };

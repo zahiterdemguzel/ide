@@ -6,6 +6,7 @@
 
 const DEFAULT_INTERVAL_MS = 10 * 60 * 1000; // under Render's ~15 min idle window
 const HEALTH_PATH = '/healthz';
+const PING_TIMEOUT_MS = 10000;
 
 function resolveKeepAlive(env = {}) {
   const base = env.KEEPALIVE_URL || env.RENDER_EXTERNAL_URL
@@ -21,8 +22,12 @@ function resolveKeepAlive(env = {}) {
 function startSelfPing({ url, intervalMs, fetchImpl = fetch, log = () => {} }) {
   const ping = async () => {
     try {
-      const res = await fetchImpl(url);
+      const init = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+        ? { signal: AbortSignal.timeout(PING_TIMEOUT_MS) }
+        : undefined;
+      const res = await fetchImpl(url, init);
       log(`keepalive ${url} -> ${res.status}`);
+      await res?.body?.cancel?.();
     } catch (err) {
       log(`keepalive ${url} failed: ${err.message}`);
     }

@@ -38,11 +38,42 @@ const LEGACY_STORE_PATHS = [
 ];
 const DEFAULT_CONFIG_DIR = path.join(os.homedir(), '.claude');
 
-// Read on every call rather than cached: several app instances share this file,
-// and an account one of them adds, renames or removes must reach the others.
+// Cached in memory and invalidated on mtime/size change or write, so repeated
+// lookups don't re-read and re-parse accounts.json while edits made by another
+// app instance are still picked up immediately.
+let cachedStore = null;
+let cachedMtimeMs = -1;
+let cachedSize = -1;
+
+function invalidateStoreCache() {
+  cachedStore = null;
+  cachedMtimeMs = -1;
+  cachedSize = -1;
+}
+
+function cloneStore(store) {
+  return {
+    ...store,
+    accounts: store.accounts.map((a) => ({ ...a })),
+    removedDirs: [...store.removedDirs],
+  };
+}
+
 function loadStore() {
-  try { return lib.normalizeAccountStore(JSON.parse(fs.readFileSync(STORE_PATH, 'utf8'))); }
-  catch { return lib.normalizeAccountStore(null); }
+  try {
+    const st = fs.statSync(STORE_PATH);
+    if (cachedStore && st.mtimeMs === cachedMtimeMs && st.size === cachedSize) {
+      return cloneStore(cachedStore);
+    }
+    const parsed = lib.normalizeAccountStore(JSON.parse(fs.readFileSync(STORE_PATH, 'utf8')));
+    cachedStore = parsed;
+    cachedMtimeMs = st.mtimeMs;
+    cachedSize = st.size;
+    return cloneStore(parsed);
+  } catch {
+    invalidateStoreCache();
+    return lib.normalizeAccountStore(null);
+  }
 }
 
 function saveStore(store) {
@@ -50,7 +81,19 @@ function saveStore(store) {
   const tmpPath = `${STORE_PATH}.${process.pid}.tmp`;
   fs.writeFileSync(tmpPath, JSON.stringify(lib.serializeAccountStore(store), null, 2));
   fs.renameSync(tmpPath, STORE_PATH);
+  invalidateStoreCache();
 }
+
+// Watch the accounts directory so external edits invalidate the cache promptly.
+try {
+  if (fs.existsSync(ACCOUNTS_ROOT)) {
+    const storeWatcher = fs.watch(ACCOUNTS_ROOT, (_ev, name) => {
+      if (!name || name === 'accounts.json') invalidateStoreCache();
+    });
+    storeWatcher.on('error', () => {});
+    storeWatcher.unref();
+  }
+} catch {}
 
 // Which account *this* app instance runs as. Every instance makes its own choice:
 // switching in one window never moves another window's sessions. The store's

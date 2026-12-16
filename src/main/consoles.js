@@ -3,7 +3,8 @@ const path = require('path');
 const fs = require('fs');
 const pty = require('@homebridge/node-pty-prebuilt-multiarch');
 const crypto = require('crypto');
-const { sendToRenderer } = require('./window');
+const { sendToRenderer, onBroadcast } = require('./window');
+const { sharedDataDir } = require('./instance');
 const { getRepoPath } = require('./repo');
 const { cleanEnv } = require('./proc-env');
 const { terminalEnv, PTY_TERM_NAME } = require('./terminal-env');
@@ -41,13 +42,50 @@ function syncKeepAwake() {
 // (`scrollback` in mobile/src/components/XtermWebView.tsx): raising either alone does
 // nothing, since whichever is smaller is what actually truncates the output.
 const SCROLL_MAX = 1_000_000;
+const SCROLL_MAX_LOCAL = 64 * 1024;
+const REMOTE_CHECK_TTL_MS = 30_000;
+const remoteDevicesFile = path.join(sharedDataDir, 'remote-devices.json');
+let remoteClients = 0;
+let hasPairedDevices = false;
+let pairedCheckedAt = 0;
+let pairedCheckInFlight = false;
+
+function refreshPairedDevices() {
+  if (pairedCheckInFlight) return;
+  pairedCheckInFlight = true;
+  pairedCheckedAt = Date.now();
+  fs.promises.readFile(remoteDevicesFile, 'utf8')
+    .then((raw) => {
+      const list = JSON.parse(raw);
+      hasPairedDevices = Array.isArray(list) && list.length > 0;
+    })
+    .catch(() => { hasPairedDevices = false; })
+    .finally(() => { pairedCheckInFlight = false; });
+}
+
+refreshPairedDevices();
+onBroadcast((channel, payload) => {
+  if (channel === 'remote-clients-changed') {
+    remoteClients = Number(payload) || 0;
+    pairedCheckedAt = 0;
+    refreshPairedDevices();
+  }
+});
+
+function scrollLimit() {
+  if (remoteClients > 0) return SCROLL_MAX;
+  if (Date.now() - pairedCheckedAt > REMOTE_CHECK_TTL_MS) refreshPairedDevices();
+  return hasPairedDevices ? SCROLL_MAX : SCROLL_MAX_LOCAL;
+}
+
 const newScroll = () => ({ chunks: [], len: 0, seq: 0 });
 
 function pushScroll(scroll, data) {
   scroll.seq++;
   scroll.chunks.push(data);
   scroll.len += data.length;
-  while (scroll.len > SCROLL_MAX && scroll.chunks.length > 1) scroll.len -= scroll.chunks.shift().length;
+  const limit = scrollLimit();
+  while (scroll.len > limit && scroll.chunks.length > 1) scroll.len -= scroll.chunks.shift().length;
 }
 
 // Coalesced like session PTY output (see pty-batch.js): a chatty build or dev
@@ -239,4 +277,12 @@ bridge.on('term-resize', (_e, { id, cols, rows }) => {
 });
 bridge.on('term-kill', (_e, { id }) => killConsole(id));
 
-module.exports = { stopConfigNamed };
+function killAllConsoles() {
+  for (const c of consoles.values()) {
+    try { c.pty.kill(); } catch { /* already gone */ }
+  }
+  consoles.clear();
+  syncKeepAwake();
+}
+
+module.exports = { stopConfigNamed, killAllConsoles };

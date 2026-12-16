@@ -101,9 +101,11 @@ async function build(repo, { force = false } = {}) {
   const warnings = [];
   const records = [];
   const langWarned = new Set();
+  const seen = new Set();
 
   for (const file of files) {
     const abs = path.join(repo, file.path);
+    seen.add(abs);
     const hit = cache.get(abs);
     if (hit && hit.key === file.key) { if (hit.record) records.push(hit.record); continue; }
     let record = null;
@@ -118,6 +120,10 @@ async function build(repo, { force = false } = {}) {
     }
     cache.set(abs, { key: file.key, record });
     if (record) records.push(record);
+  }
+
+  for (const key of cache.keys()) {
+    if (!seen.has(key)) cache.delete(key);
   }
 
   if (files.length >= MAX_FILES) warnings.push(`Stopped at ${MAX_FILES} files — the project is larger than the diagram indexes.`);
@@ -156,7 +162,17 @@ const methods = {
   async layout(opts) {
     return layout(opts);
   },
-  reset() { cache.clear(); graph = null; graphRepo = null; return { ok: true }; },
+  reset() {
+    for (const { parser, query } of parsers.values()) {
+      try { if (query && typeof query.delete === 'function') query.delete(); } catch { /* ignore */ }
+      try { if (parser && typeof parser.delete === 'function') parser.delete(); } catch { /* ignore */ }
+    }
+    parsers.clear();
+    cache.clear();
+    graph = null;
+    graphRepo = null;
+    return { ok: true };
+  },
 };
 
 parentPort.on('message', async ({ id, method, args }) => {

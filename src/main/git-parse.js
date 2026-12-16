@@ -54,6 +54,67 @@ function parseStatusBranch(stdout) {
   return result;
 }
 
+// Return the substring after `n` single-space-delimited tokens, preserving spaces
+// inside the trailing path field.
+function afterSpaces(line, n) {
+  let idx = -1;
+  for (let i = 0; i < n; i++) {
+    idx = line.indexOf(' ', idx + 1);
+    if (idx < 0) return '';
+  }
+  return line.slice(idx + 1);
+}
+
+// Parse `git status --porcelain=v2 --branch --untracked-files=all` stdout into
+// staged/unstaged/conflicts plus branch, ahead, behind, and HEAD oid — folding
+// what used to require a second `git rev-parse HEAD` spawn into one status call.
+function parsePorcelainV2(stdout) {
+  const staged = [], unstaged = [], conflicts = [];
+  let branch = '', ahead = 0, behind = 0, head = '', unborn = false;
+  for (const line of String(stdout || '').split('\n')) {
+    if (!line) continue;
+    if (line.startsWith('# ')) {
+      if (line.startsWith('# branch.oid ')) {
+        const oid = line.slice('# branch.oid '.length).trim();
+        if (oid === '(initial)') { head = ''; unborn = true; }
+        else head = oid;
+      } else if (line.startsWith('# branch.head ')) {
+        const name = line.slice('# branch.head '.length).trim();
+        branch = name === '(detached)' ? 'HEAD' : name;
+      } else if (line.startsWith('# branch.ab ')) {
+        const m = /\+(\d+)\s+-(\d+)/.exec(line.slice('# branch.ab '.length));
+        if (m) {
+          ahead = parseInt(m[1], 10) || 0;
+          behind = parseInt(m[2], 10) || 0;
+        }
+      }
+      continue;
+    }
+    const kind = line[0];
+    if (kind === '1') {
+      const x = line[2], y = line[3];
+      const file = afterSpaces(line, 8);
+      if (x !== '.') staged.push({ status: x, file });
+      if (y !== '.') unstaged.push({ status: y, file });
+    } else if (kind === '2') {
+      const x = line[2], y = line[3];
+      const rest = afterSpaces(line, 9);
+      const tab = rest.indexOf('\t');
+      const file = tab >= 0 ? rest.slice(0, tab) : rest;
+      if (x !== '.') staged.push({ status: x, file });
+      if (y !== '.') unstaged.push({ status: y, file });
+    } else if (kind === 'u') {
+      const xy = line.slice(2, 4);
+      const file = afterSpaces(line, 10);
+      conflicts.push({ status: xy, file });
+    } else if (kind === '?') {
+      unstaged.push({ status: '?', file: line.slice(2) });
+    }
+  }
+  if (unborn) branch = '';
+  return { staged, unstaged, conflicts, branch, ahead, behind, head };
+}
+
 // Parse `git log --pretty=format:%H%x1f%h%x1f%s%x1f%an%x1f%ar` stdout. Fields are
 // unit-separator (\x1f) delimited, one commit per line — subjects never contain
 // newlines, so splitting on \n is safe.
@@ -333,4 +394,4 @@ function reconcileSmartCommitPlan(rawCommits, files) {
   return commits;
 }
 
-module.exports = { reconcileSmartCommitPlan, parseBlamePorcelain, ignorePattern, appendIgnoreLine, CONFLICT, parsePorcelain, parseStatusBranch, parseLog, markPushed, markIncoming, filterCommits, pageCommits, parseStashList, sumNumstat, pullNeedsMerge, pullBlockedByLocalChanges, isIndexLockError, autoResolveStrategy, pushNeedsMerge, mergeHitConflicts, parseBranches, orderBranchesByUsage, firstUrl };
+module.exports = { reconcileSmartCommitPlan, parseBlamePorcelain, ignorePattern, appendIgnoreLine, CONFLICT, parsePorcelain, parsePorcelainV2, parseStatusBranch, parseLog, markPushed, markIncoming, filterCommits, pageCommits, parseStashList, sumNumstat, pullNeedsMerge, pullBlockedByLocalChanges, isIndexLockError, autoResolveStrategy, pushNeedsMerge, mergeHitConflicts, parseBranches, orderBranchesByUsage, firstUrl };

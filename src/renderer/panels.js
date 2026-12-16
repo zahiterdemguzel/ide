@@ -7,6 +7,8 @@
 // or filters what the toolbar renders (Launch/Tasks). Hiding a panel also hides
 // its drag-gutter and lets the surviving sibling grow to fill the freed space.
 
+import { setConsoleVisible } from './consoles.js';
+
 const STORE = 'ide.panels';
 
 // id → settings checkbox + i18n label key. The order here is the order shown in
@@ -79,6 +81,7 @@ export function applyPanels() {
   showEl(document.getElementById('gutter-console'), git && terminal);
   // With the git pane hidden, the console alone fills the aside.
   gitAside.classList.toggle('solo-console', terminal && !git);
+  setConsoleVisible(terminal);
 
   // Toolbar buttons that open a center-area panel (settings gear stays put).
   showEl(document.getElementById('browser-btn'), isPanelEnabled('browser'));

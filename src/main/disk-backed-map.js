@@ -10,16 +10,39 @@
 // ops once via `loadValues()` (a Map of key -> value), after which this behaves
 // exactly like a plain Map. A key deleted before the load stays deleted.
 class DiskBackedMap extends Map {
-  constructor(keys, loadValues, missingValue = () => []) {
+  constructor(keys, loadValues, missingValue = () => [], { idleUnloadMs = 0 } = {}) {
     super();
     for (const key of keys) super.set(key, undefined);
     this.loadValues = loadValues;
     this.missingValue = missingValue;
+    this.idleUnloadMs = idleUnloadMs;
     this.loaded = false;
+    this._dirty = false;
+    this._unloadTimer = null;
+  }
+
+  _clearUnloadTimer() {
+    if (this._unloadTimer) {
+      clearTimeout(this._unloadTimer);
+      this._unloadTimer = null;
+    }
+  }
+
+  _scheduleUnload() {
+    if (!this.idleUnloadMs || this._dirty || !this.loadValues) return;
+    this._clearUnloadTimer();
+    this._unloadTimer = setTimeout(() => {
+      this._unloadTimer = null;
+      this.unload();
+    }, this.idleUnloadMs);
+    if (this._unloadTimer.unref) this._unloadTimer.unref();
   }
 
   ensureLoaded() {
-    if (this.loaded) return;
+    if (this.loaded) {
+      this._scheduleUnload();
+      return;
+    }
     this.loaded = true;
     let stored = null;
     try { stored = this.loadValues(); } catch { stored = null; }
@@ -27,11 +50,37 @@ class DiskBackedMap extends Map {
       const value = stored ? stored.get(key) : undefined;
       super.set(key, value === undefined ? this.missingValue() : value);
     }
-    this.loadValues = null; // the loader may close over a parsed file — let it go
+    // Keep the loader only when idle re-offloading is enabled and unmodified.
+    if (!this.idleUnloadMs || this._dirty) this.loadValues = null;
+    else this._scheduleUnload();
+  }
+
+  // Drop loaded values back to disk when no mutations occurred since load.
+  unload() {
+    this._clearUnloadTimer();
+    if (!this.loaded || this._dirty || !this.loadValues) return false;
+    for (const key of super.keys()) super.set(key, undefined);
+    this.loaded = false;
+    return true;
+  }
+
+  // Prevent future idle unloading (e.g. when a session is resumed and becomes live).
+  pin() {
+    this._dirty = true;
+    this._clearUnloadTimer();
+    if (this.loaded) this.loadValues = null;
   }
 
   get(key) { this.ensureLoaded(); return super.get(key); }
-  set(key, value) { this.ensureLoaded(); return super.set(key, value); }
+  set(key, value) { this.pin(); this.ensureLoaded(); return super.set(key, value); }
+  delete(key) {
+    if (this.loaded) this.pin();
+    return super.delete(key);
+  }
+  clear() {
+    this.pin();
+    return super.clear();
+  }
   values() { this.ensureLoaded(); return super.values(); }
   entries() { this.ensureLoaded(); return super.entries(); }
   forEach(fn, thisArg) { this.ensureLoaded(); return super.forEach(fn, thisArg); }

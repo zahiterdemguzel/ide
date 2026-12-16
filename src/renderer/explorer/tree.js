@@ -129,28 +129,51 @@ ctxMenu.addEventListener('click', async (e) => {
   }
 });
 
-async function loadDir(rel, container, depth, expandedSet = null) {
+async function fetchDirTree(rel, expandedSet = null) {
   const r = await window.api.listDir(rel);
-  container.innerHTML = '';
-  if (!r.ok) return;
-  const expandedLoads = [];
+  if (!r.ok) return [];
+  const nodes = [];
+  const childLoads = [];
   for (const e of r.entries) {
     const childRel = rel ? rel + '/' + e.name : e.name;
+    const open = !!(e.dir && expandedSet && expandedSet.has(childRel));
+    const node = { name: e.name, dir: e.dir, rel: childRel, open, children: null };
+    nodes.push(node);
+    if (open) {
+      childLoads.push(fetchDirTree(childRel, expandedSet).then((ch) => { node.children = ch; }));
+    }
+  }
+  await Promise.all(childLoads);
+  return nodes;
+}
+
+function dataSignature(nodes, out = []) {
+  for (const n of nodes) {
+    out.push(n.rel + ':' + (n.dir ? (n.open ? '▾' : '▸') : ''));
+    if (n.children) dataSignature(n.children, out);
+  }
+  return out;
+}
+
+function renderDirNodes(nodes, container, depth) {
+  const frag = document.createDocumentFragment();
+  for (const e of nodes) {
+    const childRel = e.rel;
     const row = document.createElement('div');
     row.className = 'tree-row';
     row.dataset.rel = childRel;
     row.style.paddingLeft = (depth * 12 + 8) + 'px';
     const twist = document.createElement('span');
     twist.className = 'tree-twist';
-    twist.textContent = e.dir ? '▸' : '';
-    const icon = e.dir ? folderIcon(false) : fileIcon(e.name);
+    twist.textContent = e.dir ? (e.open ? '▾' : '▸') : '';
+    const icon = e.dir ? folderIcon(e.open) : fileIcon(e.name);
     const name = document.createElement('span');
     name.className = 'tree-name';
     name.textContent = e.name;
     name.title = e.name;
     if (!e.dir) name.style.color = fileColor(e.name);
     row.append(twist, icon, name);
-    container.appendChild(row);
+    frag.appendChild(row);
 
     row.addEventListener('contextmenu', (ev) => {
       ev.preventDefault();
@@ -161,9 +184,9 @@ async function loadDir(rel, container, depth, expandedSet = null) {
 
     if (e.dir) {
       const kids = document.createElement('div');
-      kids.style.display = 'none';
-      container.appendChild(kids);
-      let loaded = false;
+      kids.style.display = e.open ? 'block' : 'none';
+      frag.appendChild(kids);
+      let loaded = e.open;
       row.onclick = async () => {
         select(row, childRel, true);
         const open = kids.style.display === 'none';
@@ -172,15 +195,7 @@ async function loadDir(rel, container, depth, expandedSet = null) {
         setFolderIcon(icon, open);
         if (open && !loaded) { loaded = true; await loadDir(childRel, kids, depth + 1); }
       };
-      // Restore previously-expanded state after a tree rebuild.
-      if (expandedSet && expandedSet.has(childRel)) {
-        kids.style.display = 'block';
-        twist.textContent = '▾';
-        setFolderIcon(icon, true);
-        loaded = true;
-        // Fetched alongside its siblings below rather than one folder at a time.
-        expandedLoads.push(loadDir(childRel, kids, depth + 1, expandedSet));
-      }
+      if (e.open && e.children) renderDirNodes(e.children, kids, depth + 1);
     } else {
       row.draggable = true;
       row.addEventListener('dragstart', (ev) => {
@@ -193,16 +208,35 @@ async function loadDir(rel, container, depth, expandedSet = null) {
       };
     }
   }
-  await Promise.all(expandedLoads);
+  container.replaceChildren(frag);
 }
 
-// Serializes refreshes: a rebuild empties #file-tree, so two overlapping ones
-// would each capture the other's half-built state (and a zeroed scrollTop).
-let refreshChain = Promise.resolve();
+async function loadDir(rel, container, depth, expandedSet = null) {
+  const nodes = await fetchDirTree(rel, expandedSet);
+  renderDirNodes(nodes, container, depth);
+}
+
+// Coalesces refreshes: keep at most one rebuild in flight and fold any requests
+// made meanwhile into a single follow-up run instead of chaining N rebuilds.
+let refreshInFlight = null;
+let refreshQueued = false;
 
 export function refreshTree() {
-  refreshChain = refreshChain.then(rebuildTree, rebuildTree);
-  return refreshChain;
+  if (refreshInFlight) {
+    refreshQueued = true;
+    return refreshInFlight;
+  }
+  refreshInFlight = (async () => {
+    try {
+      do {
+        refreshQueued = false;
+        await rebuildTree();
+      } while (refreshQueued);
+    } finally {
+      refreshInFlight = null;
+    }
+  })();
+  return refreshInFlight;
 }
 
 async function rebuildTree() {
@@ -213,13 +247,13 @@ async function rebuildTree() {
       .map(row => row.dataset.rel)
       .filter(Boolean)
   );
-  // Build the new tree off-screen: loading it in place would paint a wiped,
-  // half-filled tree between each expanded folder's fetch (a visible flicker).
+  // Fetch directory entries as data first; most disk events are content edits that
+  // leave the listing unchanged, so compare signatures before creating any DOM nodes.
+  const data = await fetchDirTree('', expanded.size ? expanded : null);
+  if (dataSignature(data).join('\n') === treeSignature(fileTree)) return;
+  // Build the new tree off-screen so there's no half-filled flicker.
   const nextTree = document.createElement('div');
-  await loadDir('', nextTree, 0, expanded.size ? expanded : null);
-  // Most disk events are content edits that leave the listing unchanged — then
-  // keep the current DOM untouched so nothing repaints at all.
-  if (treeSignature(nextTree) === treeSignature(fileTree)) return;
+  renderDirNodes(data, nextTree, 0);
   // Re-apply the selection highlight on the fresh rows before they go on screen.
   if (selected) {
     for (const row of nextTree.querySelectorAll('.tree-row')) {

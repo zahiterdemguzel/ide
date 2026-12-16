@@ -1,6 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { reconcileSmartCommitPlan, parseBlamePorcelain, parsePorcelain, parseStatusBranch, parseLog, markPushed, markIncoming, filterCommits, pageCommits, parseStashList, sumNumstat, pullNeedsMerge, pullBlockedByLocalChanges, isIndexLockError, autoResolveStrategy, pushNeedsMerge, mergeHitConflicts, parseBranches, orderBranchesByUsage, firstUrl, ignorePattern, appendIgnoreLine, CONFLICT } = require('../src/main/git-parse');
+const { reconcileSmartCommitPlan, parseBlamePorcelain, parsePorcelain, parsePorcelainV2, parseStatusBranch, parseLog, markPushed, markIncoming, filterCommits, pageCommits, parseStashList, sumNumstat, pullNeedsMerge, pullBlockedByLocalChanges, isIndexLockError, autoResolveStrategy, pushNeedsMerge, mergeHitConflicts, parseBranches, orderBranchesByUsage, firstUrl, ignorePattern, appendIgnoreLine, CONFLICT } = require('../src/main/git-parse');
 
 test('parsePorcelain: splits staged, unstaged, and untracked', () => {
   const out = [
@@ -416,4 +416,46 @@ test('autoResolveStrategy: lockfiles and media take theirs, notes union, code st
   assert.equal(autoResolveStrategy('.gitignore'), 'union');
   assert.equal(autoResolveStrategy('src/main/git.js'), null);
   assert.equal(autoResolveStrategy('config.json'), null);
+});
+
+test('parsePorcelainV2: parses headers, ordinary, renamed, unmerged, and untracked entries', () => {
+  const out = [
+    '# branch.oid 0123456789abcdef0123456789abcdef01234567',
+    '# branch.head main',
+    '# branch.upstream origin/main',
+    '# branch.ab +3 -1',
+    '1 M. N... 100644 100644 100644 aaa bbb staged only.js',
+    '1 .M N... 100644 100644 100644 aaa bbb unstaged.js',
+    '1 MM N... 100644 100644 100644 aaa bbb both.js',
+    '2 R. N... 100644 100644 100644 aaa bbb R100 new/path name.js\told/path.js',
+    'u UU N... 100644 100644 100644 100644 aaa bbb ccc conflict.js',
+    '? untracked file.txt',
+  ].join('\n');
+  const r = parsePorcelainV2(out);
+  assert.equal(r.head, '0123456789abcdef0123456789abcdef01234567');
+  assert.equal(r.branch, 'main');
+  assert.equal(r.ahead, 3);
+  assert.equal(r.behind, 1);
+  assert.deepEqual(r.staged, [
+    { status: 'M', file: 'staged only.js' },
+    { status: 'M', file: 'both.js' },
+    { status: 'R', file: 'new/path name.js' },
+  ]);
+  assert.deepEqual(r.unstaged, [
+    { status: 'M', file: 'unstaged.js' },
+    { status: 'M', file: 'both.js' },
+    { status: '?', file: 'untracked file.txt' },
+  ]);
+  assert.deepEqual(r.conflicts, [
+    { status: 'UU', file: 'conflict.js' },
+  ]);
+});
+
+test('parsePorcelainV2: detached HEAD and unborn initial repo match v1 semantics', () => {
+  const detached = parsePorcelainV2('# branch.oid abcdef\n# branch.head (detached)\n');
+  assert.equal(detached.head, 'abcdef');
+  assert.equal(detached.branch, 'HEAD');
+  const unborn = parsePorcelainV2('# branch.oid (initial)\n# branch.head main\n');
+  assert.equal(unborn.head, '');
+  assert.equal(unborn.branch, '');
 });

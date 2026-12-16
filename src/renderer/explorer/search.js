@@ -53,6 +53,8 @@ function searchHeading(label) {
   return h;
 }
 
+const MAX_RENDERED_HITS = 500;
+
 async function runSearch(q) {
   const run = ++searchRun;
   if (!q) { searchResults.hidden = true; searchResults.innerHTML = ''; fileTree.hidden = false; return; }
@@ -62,19 +64,31 @@ async function runSearch(q) {
 
   const nameRes = await window.api.searchNames(q);
   if (run !== searchRun) return;
-  searchResults.appendChild(searchHeading(`Files (${nameRes.files.length})`));
-  if (!nameRes.files.length) searchResults.appendChild(searchHeading('— no matches'));
-  for (const f of nameRes.files) searchResults.appendChild(resultRow(f));
+  const nameFrag = document.createDocumentFragment();
+  nameFrag.appendChild(searchHeading(`Files (${nameRes.files.length})`));
+  if (!nameRes.files.length) nameFrag.appendChild(searchHeading('— no matches'));
+  const shownFiles = nameRes.files.slice(0, MAX_RENDERED_HITS);
+  for (const f of shownFiles) nameFrag.appendChild(resultRow(f));
+  if (nameRes.files.length > MAX_RENDERED_HITS) {
+    nameFrag.appendChild(searchHeading(`Showing first ${MAX_RENDERED_HITS} of ${nameRes.files.length} files`));
+  }
 
   // References run in the background; don't block the filename results on them.
   const refsHeading = searchHeading('References…');
-  searchResults.appendChild(refsHeading);
+  nameFrag.appendChild(refsHeading);
+  searchResults.appendChild(nameFrag);
   window.api.searchRefs(q).then((refRes) => {
     if (run !== searchRun) return;
     const matches = refRes.matches || [];
     refsHeading.textContent = `References (${matches.length})`;
-    if (!matches.length) searchResults.appendChild(searchHeading('— no matches'));
-    for (const m of matches) searchResults.appendChild(resultRow(m.file, m.line, m.text, q));
+    const refFrag = document.createDocumentFragment();
+    if (!matches.length) refFrag.appendChild(searchHeading('— no matches'));
+    const shown = matches.slice(0, MAX_RENDERED_HITS);
+    for (const m of shown) refFrag.appendChild(resultRow(m.file, m.line, m.text, q));
+    if (matches.length > MAX_RENDERED_HITS) {
+      refFrag.appendChild(searchHeading(`Showing first ${MAX_RENDERED_HITS} of ${matches.length} references`));
+    }
+    searchResults.appendChild(refFrag);
   });
 }
 

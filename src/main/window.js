@@ -159,6 +159,7 @@ function createWindow() {
   win.webContents.on('preload-error', (_e, preloadPath, error) => {
     console.error('[preload error]', preloadPath, error);
   });
+  win.once('closed', () => { win = null; });
   return win;
 }
 

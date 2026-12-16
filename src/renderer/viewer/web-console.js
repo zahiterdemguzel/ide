@@ -12,8 +12,9 @@
 // The pure parts (level naming, repeat collapsing, the filter predicate, value
 // formatting) live in shared/web-console-lib.js and are unit-tested.
 import { t } from '../../i18n/index.js';
-import { levelName, makeEntry, appendEntry, matchesFilter, countsByLevel, formatValue } from '../shared/web-console-lib.js';
+import { levelName, makeEntry, appendEntry, matchesFilter, formatValue, MAX_ENTRIES } from '../shared/web-console-lib.js';
 
+const webViewEl = document.getElementById('web-view');
 const rootEl = document.getElementById('web-console');
 const toggleEl = document.getElementById('web-console-toggle');
 const resizeEl = document.getElementById('web-console-resize');
@@ -34,14 +35,30 @@ let frame = null;
 const history = [];
 let histIndex = 0;
 
+let errorCount = 0;
+let warningCount = 0;
+let renderedErrors = -1;
+let renderedWarnings = -1;
+let dirtyFull = true;
+let pendingOps = [];
+let flushRaf = 0;
+let lastRenderedEntry = null;
+let lastRenderedRow = null;
+
 const MIN_HEIGHT = 90;
 const MAX_HEIGHT_RATIO = 0.8;
 
 export const isConsoleOpen = () => !rootEl.classList.contains('collapsed');
+const isConsoleVisible = () => isConsoleOpen() && (!webViewEl || webViewEl.style.display !== 'none');
 
 export function setConsoleOpen(open) {
   rootEl.classList.toggle('collapsed', !open);
-  if (open) { scrollToEnd(); inputEl.focus(); }
+  if (open) {
+    if (flushRaf) { cancelAnimationFrame(flushRaf); flushRaf = 0; }
+    if (dirtyFull || pendingOps.length) flush();
+    scrollToEnd();
+    inputEl.focus();
+  }
 }
 
 toggleEl.onclick = () => setConsoleOpen(!isConsoleOpen());
@@ -59,9 +76,51 @@ function onConsoleMessage(e, level, message, line, sourceId) {
 
 const shortSource = (url) => String(url).split(/[\\/]/).pop() || String(url);
 
+function updateBadges() {
+  if (renderedErrors !== errorCount) {
+    renderedErrors = errorCount;
+    setBadge(errorsEl, errorCount, t('browser.levelError'));
+  }
+  if (renderedWarnings !== warningCount) {
+    renderedWarnings = warningCount;
+    setBadge(warningsEl, warningCount, t('browser.levelWarning'));
+  }
+}
+
+function scheduleFlush() {
+  if (flushRaf) return;
+  flushRaf = requestAnimationFrame(() => {
+    flushRaf = 0;
+    flush();
+  });
+}
+
 function add(entry) {
+  const willDrop = entries.length >= MAX_ENTRIES ? entries[0] : null;
   const { added } = appendEntry(entries, entry);
-  render();
+  if (added) {
+    if (entry.kind === 'log') {
+      if (entry.level === 'error') errorCount++;
+      else if (entry.level === 'warning') warningCount++;
+    }
+    if (willDrop && entries[0] !== willDrop && willDrop.kind === 'log') {
+      if (willDrop.level === 'error') errorCount = Math.max(0, errorCount - 1);
+      else if (willDrop.level === 'warning') warningCount = Math.max(0, warningCount - 1);
+    }
+    updateBadges();
+  }
+  if (!isConsoleVisible()) {
+    dirtyFull = true;
+    pendingOps.length = 0;
+    return added;
+  }
+  if (added && willDrop && entries[0] !== willDrop) {
+    dirtyFull = true;
+    pendingOps.length = 0;
+  } else if (!dirtyFull) {
+    pendingOps.push({ added, entry: entries[entries.length - 1] });
+  }
+  scheduleFlush();
   return added;
 }
 
@@ -69,7 +128,12 @@ function add(entry) {
 // but keeps it across same-document navigations.
 export function clearConsole() {
   entries = [];
-  render();
+  errorCount = 0;
+  warningCount = 0;
+  updateBadges();
+  pendingOps.length = 0;
+  dirtyFull = true;
+  if (isConsoleVisible()) scheduleFlush();
 }
 
 // Point the drawer at a webview and start capturing from it. Called for the
@@ -86,23 +150,89 @@ function filterState() {
   return { level: levelEl.value, text: filterEl.value };
 }
 
-function render() {
+function renderFull() {
   const state = filterState();
   const visible = entries.filter((e) => matchesFilter(e, state));
   const atEnd = logEl.scrollTop + logEl.clientHeight >= logEl.scrollHeight - 24;
   logEl.textContent = '';
+  lastRenderedEntry = null;
+  lastRenderedRow = null;
   if (!visible.length) {
     const empty = document.createElement('div');
     empty.className = 'wc-empty';
     empty.textContent = t(entries.length ? 'browser.consoleNoMatch' : 'browser.consoleEmpty');
     logEl.appendChild(empty);
   } else {
-    for (const entry of visible) logEl.appendChild(rowFor(entry));
+    const frag = document.createDocumentFragment();
+    for (const entry of visible) {
+      const row = rowFor(entry);
+      frag.appendChild(row);
+      lastRenderedEntry = entry;
+      lastRenderedRow = row;
+    }
+    logEl.appendChild(frag);
   }
-  const counts = countsByLevel(entries);
-  setBadge(errorsEl, counts.error, t('browser.levelError'));
-  setBadge(warningsEl, counts.warning, t('browser.levelWarning'));
+  updateBadges();
   if (atEnd) scrollToEnd();
+}
+
+function flush() {
+  if (!isConsoleVisible()) {
+    dirtyFull = true;
+    pendingOps.length = 0;
+    return;
+  }
+  if (dirtyFull) {
+    dirtyFull = false;
+    pendingOps.length = 0;
+    renderFull();
+    return;
+  }
+  if (!pendingOps.length) return;
+  const ops = pendingOps;
+  pendingOps = [];
+
+  const state = filterState();
+  const atEnd = logEl.scrollTop + logEl.clientHeight >= logEl.scrollHeight - 24;
+  const frag = document.createDocumentFragment();
+  let appendedAny = false;
+
+  for (const op of ops) {
+    if (!op.added) {
+      if (op.entry === lastRenderedEntry && lastRenderedRow) {
+        let countEl = lastRenderedRow.querySelector('.wc-count');
+        if (!countEl) {
+          countEl = document.createElement('span');
+          countEl.className = 'wc-count';
+          const srcEl = lastRenderedRow.querySelector('.wc-source');
+          if (srcEl) lastRenderedRow.insertBefore(countEl, srcEl);
+          else lastRenderedRow.appendChild(countEl);
+        }
+        countEl.textContent = String(op.entry.count);
+      }
+      continue;
+    }
+    if (!matchesFilter(op.entry, state)) continue;
+    const row = rowFor(op.entry);
+    frag.appendChild(row);
+    lastRenderedEntry = op.entry;
+    lastRenderedRow = row;
+    appendedAny = true;
+  }
+
+  if (appendedAny) {
+    const empty = logEl.querySelector('.wc-empty');
+    if (empty) empty.remove();
+    logEl.appendChild(frag);
+  }
+  if (atEnd) scrollToEnd();
+}
+
+function render() {
+  dirtyFull = true;
+  pendingOps.length = 0;
+  if (isConsoleVisible()) renderFull();
+  else updateBadges();
 }
 
 const MARKS = { log: '', input: '›', result: '‹' };
@@ -200,10 +330,12 @@ resizeEl.addEventListener('pointerdown', (e) => {
   const onUp = () => {
     resizeEl.removeEventListener('pointermove', onMove);
     resizeEl.removeEventListener('pointerup', onUp);
+    resizeEl.removeEventListener('pointercancel', onUp);
     if (frame) frame.style.pointerEvents = '';
   };
   resizeEl.addEventListener('pointermove', onMove);
   resizeEl.addEventListener('pointerup', onUp);
+  resizeEl.addEventListener('pointercancel', onUp);
 });
 
 render();

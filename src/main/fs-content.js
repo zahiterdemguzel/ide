@@ -94,8 +94,8 @@ function deriveOp(before, after) {
     // emitted. The exception is the whole file (no context left to take), where
     // an empty side is the literal truth.
     const whole = head === 0 && tail === 0;
+    if (oldStr.length + newStr.length > MAX_HUNK_BYTES) break;
     if (oldStr && (newStr || whole) && occursOnce(before, oldStr)) {
-      if (oldStr.length + newStr.length > MAX_HUNK_BYTES) break;
       return { t: 'edit', old: oldStr, new: newStr, all: false };
     }
     if (whole) break; // no context left to take

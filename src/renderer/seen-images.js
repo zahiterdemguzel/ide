@@ -53,6 +53,14 @@ export function showSeenImagesFor(sessionId) {
   render();
 }
 
+export function clearSeenImages(id) {
+  imagesBySession.delete(id);
+  if (shownSessionId === id) {
+    closeLightbox();
+    render();
+  }
+}
+
 function setPanelOpen(open) {
   panelOpen = open;
   localStorage.setItem(PANEL_OPEN_STORE, String(open));
@@ -99,6 +107,8 @@ function openLightbox(image) {
 }
 function closeLightbox() {
   if (lightbox) { lightbox.remove(); lightbox = null; }
+  lightboxImage = null;
+  lightboxCaption = null;
   wheelDelta = 0;
 }
 
@@ -120,11 +130,20 @@ document.getElementById('seen-close').addEventListener('click', () => setPanelOp
 
 window.api.onSessionImage(({ id, src, tool, label, at }) => {
   const images = imagesBySession.get(id) || [];
-  images.push({ src, tool, label, at });
-  if (images.length > MAX_IMAGES_PER_SESSION) images.shift();
+  const entry = { src, tool, label, at };
+  images.push(entry);
+  const trimmed = images.length > MAX_IMAGES_PER_SESSION;
+  if (trimmed) images.shift();
   imagesBySession.set(id, images);
   if (id === shownSessionId) {
-    render();
+    toggleBtn.hidden = false;
+    countEl.textContent = String(images.length);
+    toggleBtn.setAttribute('aria-pressed', String(panelOpen));
+    const visible = panelOpen;
+    panel.hidden = !visible;
+    centerBody.classList.toggle('seen-open', visible);
+    if (trimmed && list.firstElementChild) list.firstElementChild.remove();
+    list.appendChild(entryElement(entry));
     // Oldest first, so the image that just arrived is at the bottom: keep it in view.
     list.scrollTop = list.scrollHeight;
   }

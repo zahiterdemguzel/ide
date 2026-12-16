@@ -1,7 +1,7 @@
 const http = require('http');
 const { execFile } = require('child_process');
 const execFileAsync = require('util').promisify(execFile);
-const { open } = require('fs/promises');
+const { open, stat } = require('fs/promises');
 const { setTimeout: delay } = require('timers/promises');
 const { sendToRenderer } = require('./window');
 // Pure event->state mapping, resume-downgrade rule, and settings JSON live in the
@@ -52,6 +52,8 @@ function clearTracking(id) {
   pendingCompletions.delete(id);
   interruptTargets.delete(id);
   interruptChecks.delete(id);
+  lastContextReport.delete(id);
+  lastContextRead.delete(id);
 }
 
 function publishState(id, state) {
@@ -262,6 +264,29 @@ async function forwardSeenImages(payload) {
 // Last context gauge forwarded per session, so the statusLine's 2-second refresh
 // only costs an IPC message when the number actually moved.
 const lastContextReport = new Map();
+// Throttle agy/codex transcript context reads per session (skip if read <2s ago
+// or if the file's mtimeMs & size haven't changed).
+const CONTEXT_READ_THROTTLE_MS = 2000;
+const lastContextRead = new Map(); // id -> { at, mtimeMs, size }
+
+const MAX_BODY_BYTES = 32 * 1024 * 1024;
+let hookServerInstance = null;
+
+async function readContextReportThrottled(id, file, family, model) {
+  const now = Date.now();
+  const prev = lastContextRead.get(id);
+  if (prev && prev.file === file && now - prev.at < CONTEXT_READ_THROTTLE_MS) return;
+  let st;
+  try { st = await stat(file); } catch { return; }
+  if (prev && prev.file === file && prev.mtimeMs === st.mtimeMs && prev.size === st.size) {
+    prev.at = now;
+    return;
+  }
+  lastContextRead.set(id, { file, at: now, mtimeMs: st.mtimeMs, size: st.size });
+  const text = await readTranscriptTail(file, CONTEXT_TAIL_BYTES);
+  const report = extractTranscriptContext(text, family, model);
+  if (report) emitContextReport(id, report);
+}
 
 // A session's statusLine script (or agy transcript reader) reporting its live
 // context-window fill. Deduplicated and forwarded to the session bar's badge.
@@ -282,12 +307,30 @@ function handleContextReport(ideId, body) {
 
 function startHookServer() {
   const server = http.createServer((req, res) => {
-    let body = '';
-    req.on('data', (d) => (body += d));
+    const chunks = [];
+    let totalBytes = 0;
+    let tooLarge = false;
+    req.on('data', (d) => {
+      if (tooLarge) return;
+      totalBytes += d.length;
+      if (totalBytes > MAX_BODY_BYTES) {
+        tooLarge = true;
+        chunks.length = 0;
+        return;
+      }
+      chunks.push(d);
+    });
     req.on('end', async () => {
+      if (tooLarge) {
+        res.statusCode = 413;
+        res.end('{}');
+        return;
+      }
+      const body = Buffer.concat(chunks, totalBytes).toString('utf8');
       const url = new URL(req.url, 'http://localhost');
+      const ideId = url.searchParams.get('ide');
       if (url.pathname === '/statusline') {
-        handleContextReport(url.searchParams.get('ide'), body);
+        handleContextReport(ideId, body);
         res.end('{}');
         return;
       }
@@ -300,12 +343,13 @@ function startHookServer() {
         // payload to speak it, and remember the id the CLI is really running under
         // — Codex invents one (the handle `codex resume` needs), and Claude mints a
         // new one whenever the conversation forks (see normalizeHookPayload).
-        const ideId = new URL(req.url, 'http://localhost').searchParams.get('ide');
         payload = normalizeAgyPayload(payload);
         if (!payload) { res.end('{}'); return; }
         const normalized = normalizeHookPayload(payload, ideId);
         payload = normalized.payload;
         if (normalized.agentSessionId) sessions.noteAgentSessionId(ideId, normalized.agentSessionId);
+        let stopTail = null;
+        let stopTailFile = '';
         if (payload.session_id) {
           // Codex generates its own ID even for the main conversation. It must
           // represent the main origin, not a Claude-style fork.
@@ -315,8 +359,9 @@ function startHookServer() {
           if ((family === 'agy' || family === 'codex') && payload.hook_event_name === 'Stop') {
             const file = payload.transcript_path || session?.transcript;
             if (file) {
-              const tail = await readTranscriptTail(file, CONTEXT_TAIL_BYTES).catch(() => '');
-              if (isTranscriptTurnInterrupted(tail, family)) payload = { ...payload, hook_event_name: 'TurnInterrupted' };
+              stopTail = await readTranscriptTail(file, CONTEXT_TAIL_BYTES).catch(() => '');
+              stopTailFile = file;
+              if (isTranscriptTurnInterrupted(stopTail, family)) payload = { ...payload, hook_event_name: 'TurnInterrupted' };
             }
           }
           if (session) noteInterruptTarget(payload, originId, family);
@@ -335,13 +380,14 @@ function startHookServer() {
         // agy and codex have no statusLine script; read their latest token counts from the transcript.
         const ctxSession = payload.session_id && sessions.sessions.get(payload.session_id);
         const ctxFamily = ctxSession && modelFamily(ctxSession.model);
-        if ((ctxFamily === 'agy' || ctxFamily === 'codex') && (payload.transcript_path || ctxSession.transcript)) {
-          readTranscriptTail(payload.transcript_path || ctxSession.transcript, CONTEXT_TAIL_BYTES)
-            .then((text) => {
-              const report = extractTranscriptContext(text, ctxFamily, ctxSession.model);
-              if (report) emitContextReport(payload.session_id, report);
-            })
-            .catch(() => {});
+        const ctxFile = ctxSession && (payload.transcript_path || ctxSession.transcript);
+        if ((ctxFamily === 'agy' || ctxFamily === 'codex') && ctxFile) {
+          if (stopTail !== null && stopTailFile === ctxFile) {
+            const report = extractTranscriptContext(stopTail, ctxFamily, ctxSession.model);
+            if (report) emitContextReport(payload.session_id, report);
+          } else {
+            readContextReportThrottled(payload.session_id, ctxFile, ctxFamily, ctxSession.model).catch(() => {});
+          }
         }
       } catch (err) {
         // Tracking this session's activity failed — surface it instead of silently
@@ -355,11 +401,24 @@ function startHookServer() {
       res.end('{}');
     });
   });
+  hookServerInstance = server;
   server.listen(0, '127.0.0.1', () => { hookPort = server.address().port; });
+}
+
+function stopHookServer() {
+  if (shellCheckTimer) {
+    clearTimeout(shellCheckTimer);
+    shellCheckTimer = null;
+  }
+  if (hookServerInstance) {
+    try { hookServerInstance.close(); } catch { /* already closed */ }
+    hookServerInstance = null;
+  }
+  hookPort = 0;
 }
 
 // Attach to the existing exports object instead of replacing it: hook-server is
 // required before sessions (see main/index.js), so sessions captures this object
 // mid-load. Reassigning module.exports here would swap in a new object sessions
 // never sees, leaving hookServer.hooksSettings undefined at spawn time.
-Object.assign(module.exports, { startHookServer, getHookPort, hooksSettings, setDetailedToolHooks, clearTracking, checkInterruptInput });
+Object.assign(module.exports, { startHookServer, stopHookServer, getHookPort, hooksSettings, setDetailedToolHooks, clearTracking, checkInterruptInput });

@@ -45,6 +45,10 @@ export async function renderPageCanvas(page, cssWidth) {
   canvas.width = Math.ceil(viewport.width);
   canvas.height = Math.ceil(viewport.height);
   canvas.style.width = `${Math.ceil(viewport.width / dpr)}px`;
-  await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+  try {
+    await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+  } finally {
+    page.cleanup();
+  }
   return canvas;
 }

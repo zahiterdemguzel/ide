@@ -26,9 +26,40 @@ export function renderAudio(dataUrl, base64, body, registerCleanup) {
   let peaks = [];        // one 0..1 amplitude per visible bar
   let hoverX = -1;       // cursor x within the wave while hovering, else -1
   let raf = 0;
+  let hoverRaf = 0;
+  let disposed = false;
+
+  // Offscreen static bar layers: rendered once per resize/decode so playback and
+  // hover only blit two layers + draw the playhead/cursor lines.
+  const dimCanvas = document.createElement('canvas');
+  const playedCanvas = document.createElement('canvas');
+
+  function rebuildBarLayers(cssW, cssH, dpr) {
+    const pw = Math.round(cssW * dpr), ph = Math.round(cssH * dpr);
+    dimCanvas.width = pw; dimCanvas.height = ph;
+    playedCanvas.width = pw; playedCanvas.height = ph;
+    if (!peaks.length) return;
+    const mid = cssH / 2;
+    const dctx = dimCanvas.getContext('2d');
+    dctx.scale(dpr, dpr);
+    dctx.fillStyle = colors.dim;
+    const pctx = playedCanvas.getContext('2d');
+    pctx.scale(dpr, dpr);
+    const playedGrad = pctx.createLinearGradient(0, 0, 0, cssH);
+    playedGrad.addColorStop(0, colors.accentHi);
+    playedGrad.addColorStop(1, colors.accent);
+    pctx.fillStyle = playedGrad;
+    for (let i = 0; i < peaks.length; i++) {
+      const x = i * (BAR + GAP);
+      const h = Math.max(2, peaks[i] * (cssH - 4));
+      roundBar(dctx, x, mid - h / 2, BAR, h);
+      roundBar(pctx, x, mid - h / 2, BAR, h);
+    }
+  }
 
   // --- waveform geometry & painting ---
   function relayout() {
+    if (disposed) return;
     const cssW = el.waveWrap.clientWidth, cssH = el.waveWrap.clientHeight;
     if (!cssW || !cssH) return;
     const dpr = window.devicePixelRatio || 1;
@@ -40,28 +71,30 @@ export function renderAudio(dataUrl, base64, body, registerCleanup) {
     el.ctx.scale(dpr, dpr);
     el.cssW = cssW; el.cssH = cssH;
     if (buffer) peaks = computePeaks(buffer, Math.floor(cssW / (BAR + GAP)));
+    rebuildBarLayers(cssW, cssH, dpr);
     draw();
   }
 
   // The played fraction colours bars left of the playhead; hovering brightens
   // the column under the cursor so click-to-seek feels physical.
   function draw() {
-    const ctx = el.ctx; if (!ctx) return;
-    const W = el.cssW, H = el.cssH, mid = H / 2;
+    const ctx = el.ctx; if (!ctx || disposed) return;
+    const W = el.cssW, H = el.cssH;
     const dur = el.audio.duration || 0;
     const played = dur ? el.audio.currentTime / dur : 0;
     ctx.clearRect(0, 0, W, H);
 
-    const playedGrad = ctx.createLinearGradient(0, 0, 0, H);
-    playedGrad.addColorStop(0, colors.accentHi);
-    playedGrad.addColorStop(1, colors.accent);
-
-    for (let i = 0; i < peaks.length; i++) {
-      const x = i * (BAR + GAP);
-      const frac = (i + 0.5) / peaks.length;
-      const h = Math.max(2, peaks[i] * (H - 4));
-      ctx.fillStyle = frac <= played ? playedGrad : colors.dim;
-      roundBar(ctx, x, mid - h / 2, BAR, h);
+    if (peaks.length && dimCanvas.width && dimCanvas.height) {
+      ctx.drawImage(dimCanvas, 0, 0, W, H);
+      if (played > 0) {
+        const px = Math.min(W, played * W);
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(0, 0, px, H);
+        ctx.clip();
+        ctx.drawImage(playedCanvas, 0, 0, W, H);
+        ctx.restore();
+      }
     }
 
     if (hoverX >= 0) {            // hover scrubber line
@@ -75,7 +108,16 @@ export function renderAudio(dataUrl, base64, body, registerCleanup) {
     }
   }
 
+  const scheduleDraw = () => {
+    if (hoverRaf || disposed) return;
+    hoverRaf = requestAnimationFrame(() => {
+      hoverRaf = 0;
+      draw();
+    });
+  };
+
   function tick() {
+    if (disposed) return;
     el.cur.textContent = fmt(el.audio.currentTime);
     draw();
     if (!el.audio.paused && !el.audio.ended) raf = requestAnimationFrame(tick);
@@ -88,11 +130,18 @@ export function renderAudio(dataUrl, base64, body, registerCleanup) {
       const bin = atob(base64);
       const bytes = new Uint8Array(bin.length);
       for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-      buffer = await audioCtx.decodeAudioData(bytes.buffer);
+      const decoded = await audioCtx.decodeAudioData(bytes.buffer);
+      if (disposed) return;
+      buffer = decoded;
       relayout();
     } catch (e) {
+      if (disposed) return;
       el.waveWrap.classList.add('ap-wave-err');
       el.waveWrap.textContent = 'Waveform unavailable: ' + e.message;
+    } finally {
+      if (audioCtx && audioCtx.state === 'running') {
+        audioCtx.suspend().catch(() => {});
+      }
     }
   })();
 
@@ -119,10 +168,13 @@ export function renderAudio(dataUrl, base64, body, registerCleanup) {
     el.tip.textContent = fmt(frac * (el.audio.duration || 0));
     el.tip.style.left = hoverX + 'px';
     el.tip.classList.add('on');
-    if (dragging) seek(e.clientX); else draw();
+    if (dragging) {
+      if (el.audio.duration) el.audio.currentTime = frac * el.audio.duration;
+    }
+    scheduleDraw();
   };
   el.canvas.onpointerup = () => { dragging = false; };
-  el.canvas.onpointerleave = () => { hoverX = -1; el.tip.classList.remove('on'); draw(); };
+  el.canvas.onpointerleave = () => { hoverX = -1; el.tip.classList.remove('on'); scheduleDraw(); };
 
   let speedIdx = 0;
   el.speed.onclick = () => {
@@ -143,9 +195,17 @@ export function renderAudio(dataUrl, base64, body, registerCleanup) {
   ro.observe(el.waveWrap);
 
   registerCleanup && registerCleanup(() => {
+    disposed = true;
     cancelAnimationFrame(raf);
+    cancelAnimationFrame(hoverRaf);
     ro.disconnect();
     el.audio.pause();
+    el.audio.removeAttribute('src');
+    el.audio.load();
+    dimCanvas.width = 0; dimCanvas.height = 0;
+    playedCanvas.width = 0; playedCanvas.height = 0;
+    buffer = null;
+    peaks = [];
   });
 }
 

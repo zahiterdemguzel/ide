@@ -4,7 +4,7 @@
 //
 // Rows are virtualised (FlatList) because a commit or a Write can be thousands of
 // lines; mapping them all into a ScrollView froze the JS thread on big patches.
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import { FlatList, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { parseUnifiedDiff, type DiffFile, type DiffRow } from '../lib/diff-parse';
@@ -28,13 +28,13 @@ export default function DiffView(
   const isClosed = (path: string) =>
     closed ? closed.has(path) : files.length > AUTO_COLLAPSE_FILES;
 
-  const toggle = (path: string) => {
+  const toggle = useCallback((path: string) => {
     setClosed((prev) => {
       const next = new Set(prev ?? (files.length > AUTO_COLLAPSE_FILES ? files.map((f) => f.path) : []));
       if (next.has(path)) next.delete(path); else next.add(path);
       return next;
     });
-  };
+  }, [files]);
 
   const items = useMemo(() => {
     const out: Item[] = [];
@@ -48,6 +48,12 @@ export default function DiffView(
     });
     return out;
   }, [files, closed]);
+
+  const renderItem = useCallback(({ item }: { item: Item }) => {
+    if (item.t === 'file') return <FileHead file={item.file} open={item.open} onToggle={toggle} />;
+    if (item.t === 'note') return <Text style={styles.note}>{item.text}</Text>;
+    return <Row row={item.row} />;
+  }, [toggle]);
 
   if (!files.length) {
     return (
@@ -63,25 +69,23 @@ export default function DiffView(
       data={items}
       keyExtractor={(it) => it.key}
       ListHeaderComponent={header}
-      initialNumToRender={60}
-      maxToRenderPerBatch={80}
-      windowSize={11}
+      initialNumToRender={25}
+      maxToRenderPerBatch={30}
+      windowSize={5}
       contentContainerStyle={styles.list}
-      renderItem={({ item }) => {
-        if (item.t === 'file') return <FileHead file={item.file} open={item.open} onPress={() => toggle(item.file.path)} />;
-        if (item.t === 'note') return <Text style={styles.note}>{item.text}</Text>;
-        return <Row row={item.row} />;
-      }}
+      renderItem={renderItem}
     />
   );
 }
 
-function FileHead({ file, open, onPress }: { file: DiffFile; open: boolean; onPress: () => void }) {
+const FileHead = React.memo(function FileHead(
+  { file, open, onToggle }: { file: DiffFile; open: boolean; onToggle: (path: string) => void },
+) {
   const name = file.path.split('/').pop() || file.path;
   const dir = file.path.slice(0, file.path.length - name.length);
   return (
     <Pressable
-      onPress={onPress}
+      onPress={() => onToggle(file.path)}
       style={({ pressed }) => [styles.fileHead, pressed && styles.pressed]}
       accessibilityRole="button"
       accessibilityState={{ expanded: open }}
@@ -97,25 +101,34 @@ function FileHead({ file, open, onPress }: { file: DiffFile; open: boolean; onPr
       {file.deletions > 0 && <Text style={styles.dels}>−{file.deletions}</Text>}
     </Pressable>
   );
-}
+});
 
-function Row({ row }: { row: DiffRow }) {
+const SHORT_LINE_MAX = 60;
+
+const Row = React.memo(function Row({ row }: { row: DiffRow }) {
   if (row.kind === 'hunk') return <Text style={styles.hunk} numberOfLines={1}>{row.text}</Text>;
   const n = row.kind === 'del' ? row.oldLine : row.newLine;
   const sign = row.kind === 'add' ? '+' : row.kind === 'del' ? '-' : ' ';
+  const rowStyle = [
+    row.kind === 'add' && styles.addRow,
+    row.kind === 'del' && styles.delRow,
+  ];
+  const content = (
+    <Text style={[styles.code, row.kind === 'add' && styles.addText, row.kind === 'del' && styles.delText, row.kind === 'meta' && styles.metaText]}>
+      <Text style={styles.lineNo}>{n != null ? String(n).padStart(4, ' ') : '    '} </Text>
+      {sign} {row.text}
+    </Text>
+  );
+  if (row.text.length <= SHORT_LINE_MAX) {
+    return <View style={rowStyle}>{content}</View>;
+  }
   return (
     // Horizontal scroll per row keeps long lines readable without wrapping the code.
-    <ScrollView horizontal showsHorizontalScrollIndicator={false} style={[
-      row.kind === 'add' && styles.addRow,
-      row.kind === 'del' && styles.delRow,
-    ]}>
-      <Text style={[styles.code, row.kind === 'add' && styles.addText, row.kind === 'del' && styles.delText, row.kind === 'meta' && styles.metaText]}>
-        <Text style={styles.lineNo}>{n != null ? String(n).padStart(4, ' ') : '    '} </Text>
-        {sign} {row.text}
-      </Text>
+    <ScrollView horizontal showsHorizontalScrollIndicator={false} style={rowStyle}>
+      {content}
     </ScrollView>
   );
-}
+});
 
 const styles = StyleSheet.create({
   list: { paddingBottom: 24 },

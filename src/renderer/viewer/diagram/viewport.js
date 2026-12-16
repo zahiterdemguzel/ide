@@ -1,5 +1,4 @@
-import { fitTransform, zoomAt, centerOn, MIN_SCALE, MAX_SCALE } from '../../shared/diagram-view.js';
-import { applyTransform } from './svg.js';
+import { fitTransform, zoomAt, centerOn, transformAttr, MIN_SCALE, MAX_SCALE } from '../../shared/diagram-view.js';
 
 // --- diagram viewport ---
 // Pan and zoom over the painted SVG. One transform on one <g> (see svg.js), so
@@ -11,15 +10,33 @@ import { applyTransform } from './svg.js';
 // lives for the session, exactly like the browser view.
 
 export function createViewport(svg, host) {
+  const root = svg.querySelector('#diagram-root');
   let t = { scale: 1, x: 0, y: 0 };
   let size = { width: 0, height: 0 };
   let dragging = null;
+  let raf = 0;
 
   const view = () => ({ w: host.clientWidth, h: host.clientHeight });
 
-  function set(next) {
+  function applyNow() {
+    root.setAttribute('transform', transformAttr(t));
+  }
+
+  function scheduleApply() {
+    if (raf) return;
+    raf = requestAnimationFrame(() => {
+      raf = 0;
+      applyNow();
+    });
+  }
+
+  function set(next, defer = false) {
     t = next;
-    applyTransform(svg, t);
+    if (defer) scheduleApply();
+    else {
+      if (raf) { cancelAnimationFrame(raf); raf = 0; }
+      applyNow();
+    }
   }
 
   function fit() {
@@ -32,7 +49,7 @@ export function createViewport(svg, host) {
     const rect = host.getBoundingClientRect();
     // Ctrl+wheel is the pinch gesture a trackpad sends; both mean zoom here.
     const factor = Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0015));
-    set(zoomAt(t, factor, e.clientX - rect.left, e.clientY - rect.top));
+    set(zoomAt(t, factor, e.clientX - rect.left, e.clientY - rect.top), true);
   }
 
   function onPointerDown(e) {
@@ -47,7 +64,7 @@ export function createViewport(svg, host) {
 
   function onPointerMove(e) {
     if (!dragging) return;
-    set({ scale: t.scale, x: dragging.ox + (e.clientX - dragging.x), y: dragging.oy + (e.clientY - dragging.y) });
+    set({ scale: t.scale, x: dragging.ox + (e.clientX - dragging.x), y: dragging.oy + (e.clientY - dragging.y) }, true);
   }
 
   function onPointerUp(e) {
@@ -68,7 +85,7 @@ export function createViewport(svg, host) {
     // is what a pass toggle wants (the user was looking at something).
     load(diagram, keep = false) {
       size = { width: diagram.width, height: diagram.height };
-      if (keep && t.scale) applyTransform(svg, t);
+      if (keep && t.scale) applyNow();
       else fit();
     },
     fit,

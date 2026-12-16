@@ -6,9 +6,18 @@ const { getWin } = require('./window');
 const { extensions, resolveCadFile, cadFormat, readDesign, validateDesign, writeDesign } = require('./cad-files');
 const { openInFreeCAD } = require('./cad-freecad');
 
-async function encodeDesign(file, base64) {
-  if (typeof base64 !== 'string' || !base64.length) throw new Error('Missing CAD output.');
-  const bytes = Buffer.from(base64, 'base64');
+function toDesignBuffer({ bytes, base64 }) {
+  if (Buffer.isBuffer(bytes) && bytes.length) return bytes;
+  if (ArrayBuffer.isView(bytes) && bytes.byteLength) {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  }
+  if (bytes instanceof ArrayBuffer && bytes.byteLength) return Buffer.from(bytes);
+  if (typeof base64 === 'string' && base64.length) return Buffer.from(base64, 'base64');
+  throw new Error('Missing CAD output.');
+}
+
+async function encodeDesign(file, input) {
+  const bytes = typeof input === 'string' ? toDesignBuffer({ base64: input }) : toDesignBuffer(input || {});
   if (cadFormat(file) === 'step') return validateDesign(file, bytes);
   const { dxfToDwg } = require('./cad-dwg-convert');
   return validateDesign(file, await dxfToDwg(bytes));
@@ -28,19 +37,26 @@ ipcMain.handle('read-cad-design', async (_e, file) => {
     const { bytes, revision } = await readDesign(abs);
     const dwg = cadFormat(abs) === 'dwg';
     const payload = dwg ? await require('./cad-dwg-convert').dwgToDxf(bytes) : bytes;
-    return { ok: true, file: abs, revision, format: dwg ? 'dxf' : 'step', base64: payload.toString('base64') };
+    return {
+      ok: true,
+      file: abs,
+      revision,
+      format: dwg ? 'dxf' : 'step',
+      bytes: new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength),
+      base64: payload.toString('base64'),
+    };
   } catch (e) { return { ok: false, error: e.message }; }
 });
 
-ipcMain.handle('save-cad-design', async (_e, { file, base64, revision }) => {
+ipcMain.handle('save-cad-design', async (_e, { file, bytes, base64, revision }) => {
   try {
     const abs = await resolveCadFile(getRepoPath(), file);
     if (typeof revision !== 'string') throw new Error('Reopen the design before saving.');
-    return { ok: true, ...await writeDesign(abs, await encodeDesign(abs, base64), revision) };
+    return { ok: true, ...await writeDesign(abs, await encodeDesign(abs, { bytes, base64 }), revision) };
   } catch (e) { return { ok: false, error: e.message }; }
 });
 
-ipcMain.handle('save-cad-design-as', async (_e, { file, base64, revision }) => {
+ipcMain.handle('save-cad-design-as', async (_e, { file, bytes, base64, revision }) => {
   try {
     const abs = path.isAbsolute(file) ? file : await resolveCadFile(getRepoPath(), file);
     const format = cadFormat(abs);
@@ -58,7 +74,7 @@ ipcMain.handle('save-cad-design-as', async (_e, { file, base64, revision }) => {
     const original = await fs.realpath(abs).catch(() => abs);
     const replacingOriginal = target === original;
     if (replacingOriginal && typeof revision !== 'string') throw new Error('Reopen the design before saving.');
-    return { ok: true, ...await writeDesign(target, await encodeDesign(abs, base64), replacingOriginal ? revision : undefined) };
+    return { ok: true, ...await writeDesign(target, await encodeDesign(abs, { bytes, base64 }), replacingOriginal ? revision : undefined) };
   } catch (e) { return { ok: false, error: e.message }; }
 });
 

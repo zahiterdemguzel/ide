@@ -6,7 +6,7 @@ import './shared/storage-sync.js'; // before any module that writes settings
 import { onClose, onTakeover, refreshDiagram } from './viewer/center.js';
 import { pickCadDesign } from './viewer/cad.js';
 import { onEditorRepoChanged } from './viewer/file.js';
-import { showActiveSession, restoreSessions, setSessionsRepo, newSession, selectNextWaitingSession, sessionNameForWorktree, setSessionScope, submitToActiveSession, endSplit } from './sessions.js';
+import { showActiveSession, restoreSessions, setSessionsRepo, newSession, selectNextWaitingSession, sessionNameForWorktree, setSessionScope, submitToActiveSession, endSplit, detachVisibleRenderers } from './sessions.js';
 import { refreshGit, autoFetch } from './git-pane.js';
 import { refreshTree } from './explorer/tree.js';
 import './explorer/search.js';
@@ -20,7 +20,7 @@ import { initSettings, cycleTheme } from './settings.js';
 import { initRemotePane } from './remote-pane.js';
 import { initUsageMeter } from './usage-meter.js';
 import { initAccounts, wantsBackgroundUsage } from './accounts.js';
-import { initPanels } from './panels.js';
+import { initPanels, isPanelEnabled, onPanelsChanged } from './panels.js';
 import { refreshWorktreeToggle, setTreeScope } from './worktrees.js';
 import { initQuickPrompts, refreshQuickPrompts } from './quick-prompts.js';
 import { refreshAgentsSettings } from './agents-settings.js';
@@ -35,7 +35,7 @@ const TRASH_ICON = '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="1
 
 // Closing a center overlay returns to the active session (sessions owns it).
 onClose(showActiveSession);
-onTakeover(endSplit);
+onTakeover(() => { endSplit(); detachVisibleRenderers(); });
 
 // Open folder: a reverse-combobox that pops up the recent projects (most recent
 // first) plus a "Browse…" entry, then re-points the repo and reloads everything
@@ -234,6 +234,12 @@ initRemotePane();
 initAccounts(); // first: it listens for the meter's readings
 initUsageMeter({ pollInBackground: wantsBackgroundUsage });
 initPanels();
+let gitPanelWasEnabled = isPanelEnabled('git');
+onPanelsChanged(() => {
+  const enabled = isPanelEnabled('git');
+  if (enabled && !gitPanelWasEnabled) refreshGit();
+  gitPanelWasEnabled = enabled;
+});
 initConsoles();
 // On every launch, detect whether the Claude Code CLI is installed and, if not,
 // guide the user through installing it (runs after initSettings so the dialog's
@@ -260,9 +266,14 @@ onClaudeReady(() => {
     .then((repo) => activateOnboarding({ hasRepo: !!repo }))
     .catch(() => activateOnboarding({}));
 });
-// ponytail: poll while focused; a file watcher would be more code for no real gain
-setInterval(() => { if (document.hasFocus()) refreshGit(); }, 3000);
+// ponytail: poll while focused and visible; a file watcher would be more code for no real gain
+setInterval(() => { if (document.hasFocus() && isPanelEnabled('git')) refreshGit(); }, 3000);
 // Refresh the moment the window regains focus too, so changes made while the app
 // was in the background (an external editor, a terminal console) show without
 // waiting for the next poll tick. (Session-driven changes refresh on session-meta.)
-window.addEventListener('focus', () => refreshGit());
+window.addEventListener('focus', () => { if (isPanelEnabled('git')) refreshGit(); });
+// Pause infinite CSS animations when the document is hidden/occluded.
+document.addEventListener('visibilitychange', () => {
+  document.body.classList.toggle('doc-hidden', document.hidden);
+});
+document.body.classList.toggle('doc-hidden', document.hidden);

@@ -17,7 +17,7 @@ import {
 // Returns null when the model has no clips (no bar, nothing to clean up).
 // Otherwise `{ dispose, rest }` — `rest()` pauses and restores the authored pose,
 // which the editor calls before exporting so a mid-animation pose is never saved.
-export function createAnimationBar(root, wrap, addUpdate) {
+export function createAnimationBar(root, wrap, addUpdate, setAnimating, invalidate) {
   const clips = describeClips(root.animations);
   if (!clips.length) return null;
 
@@ -96,6 +96,7 @@ export function createAnimationBar(root, wrap, addUpdate) {
     play.textContent = on ? '❚❚' : '▶';
     play.title = on ? 'Pause' : 'Play';
     play.classList.toggle('on', on);
+    setAnimating?.(on);
   };
 
   const applyRate = () => { mixer.timeScale = timeScaleFor(fps, entry.fps); };
@@ -141,6 +142,7 @@ export function createAnimationBar(root, wrap, addUpdate) {
     scrub.max = String(entry.duration || 0);
     ensureAction();
     setFps(entry.fps); // each clip's own native rate is the sane default
+    invalidate?.();
   };
 
   // The readout counts frames at the *playback* rate, so it stays in step with
@@ -157,6 +159,7 @@ export function createAnimationBar(root, wrap, addUpdate) {
     ensureAction().time = Math.min(entry.duration, Math.max(0, t));
     mixer.update(0); // re-evaluate the pose at the new time without advancing it
     refresh();
+    invalidate?.();
   };
 
   play.addEventListener('click', () => {
@@ -199,8 +202,10 @@ export function createAnimationBar(root, wrap, addUpdate) {
       setPlaying(false);
       dropAction();
       refresh();
+      invalidate?.();
     },
     dispose() {
+      setAnimating?.(false);
       stopUpdate();
       mixer.removeEventListener('finished', onFinished);
       mixer.stopAllAction();

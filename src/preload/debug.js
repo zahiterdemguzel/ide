@@ -1,4 +1,5 @@
 const { ipcRenderer } = require('electron');
+const { on } = require('./on');
 
 // The DAP debugger (main/debug.js): start/stop sessions, stepping and
 // inspection requests, breakpoints, and the session event stream.
@@ -9,5 +10,5 @@ module.exports = {
   debugRequest: (sessionId, command, args) => ipcRenderer.invoke('debug-request', { sessionId, command, args }),
   debugSetBreakpoints: (payload) => ipcRenderer.invoke('debug-set-breakpoints', payload),
   debugSetExceptionFilters: (sessionId, filters) => ipcRenderer.invoke('debug-set-exception-filters', { sessionId, filters }),
-  onDebugEvent: (cb) => ipcRenderer.on('debug-event', (_e, msg) => cb(msg)),
+  onDebugEvent: (cb) => on('debug-event', cb),
 };

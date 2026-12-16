@@ -198,11 +198,13 @@ export function renderStepEditor(file, body, tools, registerCleanup, design) {
       viewer.start();
     } else {
       object.position.copy(displayOrigin);
+      viewer.invalidate();
     }
     frame = () => {
       object.position.set(0, 0, 0);
       frameObject(object, viewer.camera, viewer.controls, viewer.grid);
       displayOrigin.copy(object.position);
+      viewer.invalidate();
     };
   }
 

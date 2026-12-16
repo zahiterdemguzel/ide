@@ -8,7 +8,8 @@
 //
 // Same data (`get-usage`, null whenever there's no OAuth token), same 30s poll —
 // plus an immediate re-read when the desktop switches account (`account-changed`).
-import { useEffect, useState } from 'react';
+import { createContext, createElement, useContext, useEffect, useState, type ReactNode } from 'react';
+import { AppState } from 'react-native';
 import { useConnection } from './context';
 import { color } from '../theme';
 
@@ -56,29 +57,55 @@ export function rampTint(util: number, a: number): string {
   return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${a})`;
 }
 
-// Both windows, or null when there's nothing to say (no OAuth token, an API-key
-// user, a transient failure) — the header then draws no ring at all.
-export function useUsage(): UsageView {
+const UsageContext = createContext<UsageView>(null);
+
+// Shared app-wide usage poller: mounted once inside ConnectionProvider so visiting
+// multiple tabs runs a single 30s timer, and paused whenever the app is not active.
+export function UsageProvider({ children }: { children: ReactNode }) {
   const { conn, state } = useConnection();
   const [view, setView] = useState<UsageView>(null);
 
   useEffect(() => {
     if (!conn || state !== 'ready') return;
     let dropped = false;
+    let timer: ReturnType<typeof setInterval> | null = null;
     const refresh = async () => {
       const usage = await conn.req<UsageView>('get-usage').catch(() => null);
       if (dropped) return;
       setView(usage?.windows?.length ? usage : null);
     };
-    refresh();
-    const timer = setInterval(refresh, POLL_MS);
+    const start = () => {
+      if (timer) return;
+      refresh();
+      timer = setInterval(refresh, POLL_MS);
+    };
+    const stop = () => {
+      if (!timer) return;
+      clearInterval(timer);
+      timer = null;
+    };
+    if (AppState.currentState === 'active') start();
+    const appSub = AppState.addEventListener('change', (next) => {
+      if (next === 'active') start(); else stop();
+    });
     // A switched account is a different meter — re-read now rather than showing
     // the old account's numbers for up to a poll period.
     const offAccount = conn.on('account-changed', refresh);
-    return () => { dropped = true; clearInterval(timer); offAccount(); };
+    return () => {
+      dropped = true;
+      stop();
+      appSub.remove();
+      offAccount();
+    };
   }, [conn, state]);
 
-  return view;
+  return createElement(UsageContext.Provider, { value: view }, children);
+}
+
+// Both windows, or null when there's nothing to say (no OAuth token, an API-key
+// user, a transient failure) — the header then draws no ring at all.
+export function useUsage(): UsageView {
+  return useContext(UsageContext);
 }
 
 export function windowUtil(view: UsageView, key: string): number | null {

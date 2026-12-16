@@ -27,12 +27,20 @@ const openExtBtn = document.getElementById('sheet-open-ext');
 const PAD_ROWS = 24, PAD_COLS = 6;     // blank room past the used range for new data
 const MAX_ROWS = 4000, MAX_COLS = 256; // render caps so a huge sheet can't freeze the UI
 const DEFAULT_COL_W = 84;
+const ROW_H = 23;                      // fixed row height (22px cell + 1px border)
+const OVERSCAN = 15;                   // extra rows rendered above/below viewport
 
 let XLSX = null;          // the SheetJS namespace, loaded once on first open
-let state = null;         // { file, ext, model, dirty, sel, editing, tdMap, computed, truncated }
+let state = null;         // { file, ext, model, dirty, sel, editing, tdMap, computed, hasFormulas, truncated, ... }
+let loadToken = 0;        // monotonic token to cancel stale async loads on hide/reopen
 
 export function hideSheet() {
-  if (state && state.keydown) document.removeEventListener('keydown', state.keydown, true);
+  loadToken++;
+  if (state) {
+    if (state.keydown) document.removeEventListener('keydown', state.keydown, true);
+    if (state.onScroll) body.removeEventListener('scroll', state.onScroll);
+    if (state.scrollRaf) cancelAnimationFrame(state.scrollRaf);
+  }
   view.style.display = 'none';
   body.innerHTML = '';
   tabsEl.innerHTML = '';
@@ -40,6 +48,13 @@ export function hideSheet() {
 }
 
 export async function showSheet(file, ext) {
+  const token = ++loadToken;
+  if (state) {
+    if (state.keydown) document.removeEventListener('keydown', state.keydown, true);
+    if (state.onScroll) body.removeEventListener('scroll', state.onScroll);
+    if (state.scrollRaf) cancelAnimationFrame(state.scrollRaf);
+    state = null;
+  }
   view.style.display = 'flex';
   fileLabel.textContent = file;
   body.innerHTML = `<div class="sheet-loading">${t('sheet.loading')}</div>`;
@@ -49,12 +64,15 @@ export async function showSheet(file, ext) {
   try {
     if (!XLSX) XLSX = await import('xlsx');
   } catch (e) {
+    if (token !== loadToken) return;
     body.innerHTML = `<div class="sheet-error">${esc(t('sheet.loadFailed'))}: ${esc(e.message || e)}</div>`;
     return;
   }
+  if (token !== loadToken) return;
 
   const isCsv = ext === 'csv' || ext === 'tsv';
   const r = isCsv ? await window.api.readText(file) : await window.api.readAsset(file);
+  if (token !== loadToken) return;
   if (!r.ok) { body.innerHTML = `<div class="sheet-error">${esc(r.error || t('sheet.readFailed'))}</div>`; return; }
 
   let model;
@@ -65,8 +83,14 @@ export async function showSheet(file, ext) {
     return;
   }
 
-  if (state && state.keydown) document.removeEventListener('keydown', state.keydown, true);
-  state = { file, ext, model, dirty: false, sel: null, editing: null, tdMap: new Map(), computed: null, truncated: false };
+  state = {
+    file, ext, model, dirty: false, sel: null, editing: null,
+    tdMap: new Map(), colHeadMap: new Map(), rowHeadMap: new Map(),
+    selEls: { cells: [], active: null, cols: [], rows: [] },
+    computed: null, hasFormulas: false, truncated: false,
+    winStart: 0, winEnd: 0, tbody: null, covered: null, anchorSpan: null,
+    onScroll: null, scrollRaf: 0,
+  };
   state.keydown = onKeydown;
   document.addEventListener('keydown', onKeydown, true);
   saveBtn.hidden = false;
@@ -109,7 +133,10 @@ function computeSheet(s) {
   return cache;
 }
 
-function recompute() { state.computed = computeSheet(sheet()); }
+function recompute() {
+  state.computed = computeSheet(sheet());
+  state.hasFormulas = state.computed.size > 0;
+}
 
 // The value to show in a cell: a formula's computed result, else the literal,
 // formatted through the cell's number format.
@@ -124,7 +151,12 @@ function displayValue(c, r) {
 function renderGrid() {
   const s = sheet();
   recompute();
+  if (state.onScroll) { body.removeEventListener('scroll', state.onScroll); state.onScroll = null; }
+  if (state.scrollRaf) { cancelAnimationFrame(state.scrollRaf); state.scrollRaf = 0; }
   state.tdMap.clear();
+  state.colHeadMap.clear();
+  state.rowHeadMap.clear();
+  state.selEls = { cells: [], active: null, cols: [], rows: [] };
 
   const usedRows = Math.max(s.nRows, 1) + PAD_ROWS;
   const usedCols = Math.max(s.nCols, 1) + PAD_COLS;
@@ -140,6 +172,8 @@ function renderGrid() {
     anchorSpan.set(key(m.c1, m.r1), { cs: m.c2 - m.c1 + 1, rs: m.r2 - m.r1 + 1 });
     for (let r = m.r1; r <= m.r2; r++) for (let c = m.c1; c <= m.c2; c++) if (!(c === m.c1 && r === m.r1)) covered.add(key(c, r));
   }
+  state.covered = covered;
+  state.anchorSpan = anchorSpan;
 
   const table = document.createElement('table');
   table.className = 'sheet-table';
@@ -161,35 +195,18 @@ function renderGrid() {
     th.className = 'sheet-colhead';
     th.textContent = colToLetter(c);
     th.dataset.c = c;
+    state.colHeadMap.set(c, th);
     hr.appendChild(th);
   }
   thead.appendChild(hr);
   table.appendChild(thead);
 
   const tbody = document.createElement('tbody');
-  for (let r = 0; r < nRows; r++) {
-    const tr = document.createElement('tr');
-    const rh = document.createElement('th');
-    rh.className = 'sheet-rowhead';
-    rh.textContent = r + 1;
-    rh.dataset.r = r;
-    tr.appendChild(rh);
-    for (let c = 0; c < nCols; c++) {
-      if (covered.has(key(c, r))) continue;
-      const td = document.createElement('td');
-      td.className = 'sheet-cell';
-      td.dataset.c = c; td.dataset.r = r;
-      const span = anchorSpan.get(key(c, r));
-      if (span) { td.colSpan = span.cs; td.rowSpan = span.rs; }
-      paintCell(td, c, r);
-      state.tdMap.set(key(c, r), td);
-      tr.appendChild(td);
-    }
-    tbody.appendChild(tr);
-  }
+  state.tbody = tbody;
   table.appendChild(tbody);
 
   body.innerHTML = '';
+  body.scrollTop = 0;
   body.appendChild(table);
   if (state.truncated) {
     const note = document.createElement('div');
@@ -197,9 +214,101 @@ function renderGrid() {
     note.textContent = t('sheet.truncated');
     body.appendChild(note);
   }
+
+  state.winStart = -1;
+  state.winEnd = -1;
+  renderVisibleRows(true);
+
+  state.onScroll = () => {
+    if (state.scrollRaf) return;
+    state.scrollRaf = requestAnimationFrame(() => {
+      state.scrollRaf = 0;
+      if (state) renderVisibleRows(false);
+    });
+  };
+  body.addEventListener('scroll', state.onScroll, { passive: true });
+
   table.addEventListener('mousedown', onCellMouseDown);
   table.addEventListener('mouseover', onCellMouseOver);
   table.addEventListener('dblclick', onCellDblClick);
+}
+
+function makeSpacerRow(heightPx, colSpan) {
+  const tr = document.createElement('tr');
+  tr.className = 'sheet-spacer';
+  const td = document.createElement('td');
+  td.colSpan = colSpan;
+  td.style.height = heightPx + 'px';
+  td.style.padding = '0';
+  td.style.border = '0';
+  tr.appendChild(td);
+  return tr;
+}
+
+// Virtualize tbody rows: render only rows within the scroll viewport + overscan,
+// keeping top/bottom spacer rows so scrollbars and sticky headers stay accurate.
+function renderVisibleRows(force) {
+  if (!state || !state.tbody) return;
+  const { nRows, nCols, covered, anchorSpan } = state;
+  const viewH = body.clientHeight || 600;
+  const scrollTop = body.scrollTop;
+  let start = Math.max(0, Math.floor(scrollTop / ROW_H) - OVERSCAN);
+  let end = Math.min(nRows, Math.ceil((scrollTop + viewH) / ROW_H) + OVERSCAN);
+
+  // Keep the currently edited row mounted so scrolling doesn't drop the input.
+  if (state.editing) {
+    if (state.editing.r < start) start = state.editing.r;
+    if (state.editing.r >= end) end = Math.min(nRows, state.editing.r + 1);
+  }
+
+  // Expand window to include any merged-cell range overlapping [start, end).
+  const merges = sheet().merges;
+  if (merges && merges.length) {
+    for (const m of merges) {
+      if (m.r2 >= start && m.r1 < end) {
+        if (m.r1 < start) start = m.r1;
+        if (m.r2 + 1 > end) end = Math.min(nRows, m.r2 + 1);
+      }
+    }
+  }
+
+  if (!force && start === state.winStart && end === state.winEnd) return;
+  state.winStart = start;
+  state.winEnd = end;
+
+  state.tdMap.clear();
+  state.rowHeadMap.clear();
+  state.selEls = { cells: [], active: null, cols: [], rows: [] };
+
+  const frag = document.createDocumentFragment();
+  if (start > 0) frag.appendChild(makeSpacerRow(start * ROW_H, nCols + 1));
+
+  for (let r = start; r < end; r++) {
+    const tr = document.createElement('tr');
+    const rh = document.createElement('th');
+    rh.className = 'sheet-rowhead';
+    rh.textContent = r + 1;
+    rh.dataset.r = r;
+    state.rowHeadMap.set(r, rh);
+    tr.appendChild(rh);
+    for (let c = 0; c < nCols; c++) {
+      const k = key(c, r);
+      if (covered.has(k)) continue;
+      const td = document.createElement('td');
+      td.className = 'sheet-cell';
+      td.dataset.c = c; td.dataset.r = r;
+      const span = anchorSpan.get(k);
+      if (span) { td.colSpan = span.cs; td.rowSpan = span.rs; }
+      paintCell(td, c, r);
+      state.tdMap.set(k, td);
+      tr.appendChild(td);
+    }
+    frag.appendChild(tr);
+  }
+
+  if (end < nRows) frag.appendChild(makeSpacerRow((nRows - end) * ROW_H, nCols + 1));
+  state.tbody.replaceChildren(frag);
+  if (state.sel) paintSelection(false);
 }
 
 function corner() { const th = document.createElement('th'); th.className = 'sheet-corner'; return th; }
@@ -228,19 +337,44 @@ function paintCell(td, c, r) {
   if (typeof computed === 'string' && computed.startsWith('#')) td.classList.add('sheet-cell-err');
 }
 
-function repaint(c, r) { const td = state.tdMap.get(key(c, r)); if (td) paintCell(td, c, r); }
+function repaint(c, r) {
+  const td = state.tdMap.get(key(c, r));
+  if (!td) return;
+  paintCell(td, c, r);
+  if (state.sel) {
+    const { c1, r1, c2, r2 } = selRect();
+    if (c >= c1 && c <= c2 && r >= r1 && r <= r2) td.classList.add('sel');
+    if (c === state.sel.ac && r === state.sel.ar) td.classList.add('active');
+  }
+}
 
 // Repaint every rendered cell (after an edit that may ripple through formulas).
 function repaintAll() {
   recompute();
   for (const [k, td] of state.tdMap) { const [c, r] = k.split(',').map(Number); paintCell(td, c, r); }
+  if (state.sel) paintSelection(false);
+}
+
+// Repaint a cell or range: only recompute & repaintAll when formulas exist.
+function repaintAfterValueEdit(cells) {
+  if (state.hasFormulas) { repaintAll(); return; }
+  for (const [c, r] of cells) repaint(c, r);
+}
+
+function ensureRowMounted(r) {
+  if (r < state.winStart || r >= state.winEnd) {
+    const targetTop = Math.max(0, r * ROW_H - Math.floor((body.clientHeight || 400) / 3));
+    body.scrollTop = targetTop;
+    renderVisibleRows(true);
+  }
 }
 
 // ── selection ────────────────────────────────────────────────────────────────
 function select(c, r, extend = false) {
   if (!state.sel || !extend) state.sel = { ac: c, ar: r, fc: c, fr: r };
   else { state.sel.fc = c; state.sel.fr = r; }
-  paintSelection();
+  ensureRowMounted(r);
+  paintSelection(true);
   syncToolbarToSelection();
 }
 
@@ -249,16 +383,41 @@ function selRect() {
   return { c1: Math.min(s.ac, s.fc), r1: Math.min(s.ar, s.fr), c2: Math.max(s.ac, s.fc), r2: Math.max(s.ar, s.fr) };
 }
 
-function paintSelection() {
-  for (const td of body.querySelectorAll('.sheet-cell.sel, .sheet-cell.active')) td.classList.remove('sel', 'active');
-  for (const th of body.querySelectorAll('.sheet-colhead.hl, .sheet-rowhead.hl')) th.classList.remove('hl');
+function paintSelection(scrollActive = true) {
+  const prev = state.selEls;
+  for (const td of prev.cells) td.classList.remove('sel');
+  if (prev.active) prev.active.classList.remove('active');
+  for (const th of prev.cols) th.classList.remove('hl');
+  for (const th of prev.rows) th.classList.remove('hl');
+  prev.cells.length = 0;
+  prev.active = null;
+  prev.cols.length = 0;
+  prev.rows.length = 0;
+
   if (!state.sel) return;
   const { c1, r1, c2, r2 } = selRect();
-  for (let r = r1; r <= r2; r++) for (let c = c1; c <= c2; c++) { const td = state.tdMap.get(key(c, r)); if (td) td.classList.add('sel'); }
+  const visR1 = Math.max(r1, state.winStart);
+  const visR2 = Math.min(r2, state.winEnd - 1);
+  for (let r = visR1; r <= visR2; r++) {
+    for (let c = c1; c <= c2; c++) {
+      const td = state.tdMap.get(key(c, r));
+      if (td) { td.classList.add('sel'); prev.cells.push(td); }
+    }
+  }
   const active = state.tdMap.get(key(state.sel.ac, state.sel.ar));
-  if (active) { active.classList.add('active'); active.scrollIntoView({ block: 'nearest', inline: 'nearest' }); }
-  for (let c = c1; c <= c2; c++) { const th = body.querySelector(`.sheet-colhead[data-c="${c}"]`); if (th) th.classList.add('hl'); }
-  for (let r = r1; r <= r2; r++) { const th = body.querySelector(`.sheet-rowhead[data-r="${r}"]`); if (th) th.classList.add('hl'); }
+  if (active) {
+    active.classList.add('active');
+    prev.active = active;
+    if (scrollActive) active.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+  for (let c = c1; c <= c2; c++) {
+    const th = state.colHeadMap.get(c);
+    if (th) { th.classList.add('hl'); prev.cols.push(th); }
+  }
+  for (let r = visR1; r <= visR2; r++) {
+    const th = state.rowHeadMap.get(r);
+    if (th) { th.classList.add('hl'); prev.rows.push(th); }
+  }
 }
 
 // Mirror the active cell into the name box + formula bar.
@@ -341,7 +500,7 @@ function commitEdit() {
   const { c, r, input } = state.editing;
   state.editing = null;
   setCellInput(c, r, input.value);
-  repaintAll();
+  repaintAfterValueEdit([[c, r]]);
 }
 
 function cancelEdit() {
@@ -363,6 +522,7 @@ function setCellInput(c, r, raw) {
     if (cell) { delete cell.f; delete cell.v; if (!cell.s && !cell.z) s.cells.delete(k); }
   } else if (text[0] === '=') {
     make(); cell.f = text.slice(1); delete cell.v;
+    state.hasFormulas = true;
   } else {
     make(); delete cell.f;
     const trimmed = text.trim();
@@ -427,21 +587,30 @@ function eachSelected(fn) {
 }
 function ensureCell(c, r) { const k = key(c, r); let cell = sheet().cells.get(k); if (!cell) { cell = {}; sheet().cells.set(k, cell); } return cell; }
 
+function repaintSelectedVisible() {
+  const { c1, r1, c2, r2 } = selRect();
+  const visR1 = Math.max(r1, state.winStart);
+  const visR2 = Math.min(r2, state.winEnd - 1);
+  for (let r = visR1; r <= visR2; r++) for (let c = c1; c <= c2; c++) repaint(c, r);
+}
+
 function toggleStyle(prop) {
   const a = cellAt(state.sel.ac, state.sel.ar);
   const turnOn = !(a && a.s && a.s[prop]);
   eachSelected((c, r) => { const cell = ensureCell(c, r); cell.s = cell.s || {}; if (turnOn) cell.s[prop] = true; else delete cell.s[prop]; });
-  setDirty(true); repaintAll(); syncToolbarToSelection();
+  setDirty(true); repaintSelectedVisible(); syncToolbarToSelection();
 }
 
 function applyNumFmt(z) {
   eachSelected((c, r) => { const cell = ensureCell(c, r); if (z) cell.z = z; else delete cell.z; });
-  setDirty(true); repaintAll();
+  setDirty(true); repaintSelectedVisible();
 }
 
 function clearSelection() {
   eachSelected((c, r) => { const cell = cellAt(c, r); if (cell) { delete cell.f; delete cell.v; if (!cell.s && !cell.z) sheet().cells.delete(key(c, r)); } });
-  setDirty(true); repaintAll();
+  setDirty(true);
+  if (state.hasFormulas) repaintAll();
+  else repaintSelectedVisible();
 }
 
 // Copy as TSV (round-trips through Excel/Sheets and our own paste).
@@ -461,12 +630,16 @@ function copySelection() {
 
 async function pasteSelection() {
   const text = await window.api.clipboardRead();
-  if (!text) return;
+  if (!text || !state || !state.sel) return;
   const { ac, ar } = state.sel;
   const rows = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
   if (rows.length && rows[rows.length - 1] === '') rows.pop();
-  rows.forEach((line, dr) => line.split('\t').forEach((val, dc) => setCellInput(ac + dc, ar + dr, val)));
-  repaintAll();
+  const touched = [];
+  rows.forEach((line, dr) => line.split('\t').forEach((val, dc) => {
+    setCellInput(ac + dc, ar + dr, val);
+    touched.push([ac + dc, ar + dr]);
+  }));
+  repaintAfterValueEdit(touched);
 }
 
 // ── context menu (insert / delete rows & columns) ────────────────────────────
@@ -570,7 +743,7 @@ italicBtn.onclick = () => { if (state) toggleStyle('italic'); };
 numFmtSel.onchange = () => { if (state) applyNumFmt(numFmtSel.value); };
 formulaBox.addEventListener('keydown', (e) => {
   if (!state || !state.sel) return;
-  if (e.key === 'Enter') { e.preventDefault(); setCellInput(state.sel.ac, state.sel.ar, formulaBox.value); repaintAll(); move(0, 1); formulaBox.blur(); }
+  if (e.key === 'Enter') { e.preventDefault(); const { ac, ar } = state.sel; setCellInput(ac, ar, formulaBox.value); repaintAfterValueEdit([[ac, ar]]); move(0, 1); formulaBox.blur(); }
   else if (e.key === 'Escape') { e.preventDefault(); syncToolbarToSelection(); formulaBox.blur(); }
 });
 nameBox.addEventListener('keydown', (e) => {

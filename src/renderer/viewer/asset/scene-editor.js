@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
-import { createViewer, frameObject, buildHierarchy, addEmptyMarkers, loadModel } from './model-scene.js';
+import { createViewer, frameObject, buildHierarchy, addEmptyMarkers, loadModel, disposeScene } from './model-scene.js';
 import { assetBtn } from './ui.js';
 import { base64ToArrayBuffer } from '../../shared/base64.js';
 import { MODEL_EXT, extOf } from '../../shared/ext.js';
@@ -107,8 +107,14 @@ export function renderSceneEditor(file, text, body, tools, registerCleanup, onSw
   // Each command carries the serialized document before/after (the doc is
   // re-parsed wholesale on undo/redo — scenes are small text files) plus
   // closures that mirror the step onto the live three.js graph.
+  const MAX_UNDO = 80;
   const undoStack = [], redoStack = [];
-  const pushCommand = (cmd) => { undoStack.push(cmd); redoStack.length = 0; markDirty(); };
+  const pushCommand = (cmd) => {
+    undoStack.push(cmd);
+    if (undoStack.length > MAX_UNDO) undoStack.shift();
+    redoStack.length = 0;
+    markDirty();
+  };
   const undo = () => { const c = undoStack.pop(); if (!c) return; doc = parseTscn(c.before); c.undoScene(); redoStack.push(c); markDirty(); };
   const redo = () => { const c = redoStack.pop(); if (!c) return; doc = parseTscn(c.after); c.redoScene(); undoStack.push(c); markDirty(); };
 
@@ -241,7 +247,7 @@ export function renderSceneEditor(file, text, body, tools, registerCleanup, onSw
   let resRoot = null;
   const filesPromise = window.api.listFiles();
   const filesReady = filesPromise.then((r) => {
-    if (r && r.ok) resRoot = godotRootOf(file, r.files) ?? '';
+    if (!disposed && r && r.ok) resRoot = godotRootOf(file, r.files) ?? '';
   });
   const extResourceOf = (raw) => {
     const ref = raw === undefined ? null : parseRef(raw);
@@ -260,6 +266,7 @@ export function renderSceneEditor(file, text, body, tools, registerCleanup, onSw
   const masterModel = (repo) => {
     if (!modelCache.has(repo)) {
       modelCache.set(repo, window.api.readAsset(repo).then((r) => {
+        if (disposed) throw new Error('disposed');
         if (!r || !r.ok) throw new Error((r && r.error) || 'unreadable');
         return loadModel(extOf(repo), base64ToArrayBuffer(r.base64));
       }));
@@ -270,13 +277,18 @@ export function renderSceneEditor(file, text, body, tools, registerCleanup, onSw
   const queueModelLoad = (obj, placeholder, res) => {
     const p = filesReady
       .then(() => {
+        if (disposed) throw new Error('disposed');
         if (resRoot === null) throw new Error('no file list');
         return masterModel((resRoot ? resRoot + '/' : '') + res.slice('res://'.length));
       })
       .then((master) => {
         if (disposed) return;
-        if (placeholder) obj.remove(placeholder);
+        if (placeholder) {
+          obj.remove(placeholder);
+          disposeScene(placeholder);
+        }
         obj.add(markVisual(master.clone(true)));
+        viewer.invalidate();
       })
       .catch(() => {});
     if (initialLoads) initialLoads.push(p);
@@ -326,19 +338,23 @@ export function renderSceneEditor(file, text, body, tools, registerCleanup, onSw
   Promise.allSettled(initialLoads).then(() => {
     const loads = initialLoads.length;
     initialLoads = null;
-    if (!disposed && loads) frameObject(pivot, camera, controls, viewer.grid);
+    if (!disposed && loads) {
+      frameObject(pivot, camera, controls, viewer.grid);
+      viewer.invalidate();
+    }
   });
 
   // --- transform gizmo ---
   const gizmo = new TransformControls(camera, renderer.domElement);
   gizmo.setSpace('local');
   scene.add(gizmo.getHelper());
-  gizmo.addEventListener('dragging-changed', (e) => { controls.enabled = !e.value; });
+  gizmo.addEventListener('dragging-changed', (e) => { controls.enabled = !e.value; viewer.invalidate(); });
+  gizmo.addEventListener('change', () => viewer.invalidate());
 
   // One undo entry per gizmo gesture; releasing also writes the node's new
   // local transform into the document.
   const snapXform = (o) => ({ position: o.position.clone(), quaternion: o.quaternion.clone(), scale: o.scale.clone() });
-  const applyXform = (o, s) => { o.position.copy(s.position); o.quaternion.copy(s.quaternion); o.scale.copy(s.scale); };
+  const applyXform = (o, s) => { o.position.copy(s.position); o.quaternion.copy(s.quaternion); o.scale.copy(s.scale); viewer.invalidate(); };
   const sameXform = (a, b) => a.position.equals(b.position) && a.quaternion.equals(b.quaternion) && a.scale.equals(b.scale);
   let dragObj = null, dragBefore = null;
   gizmo.addEventListener('mouseDown', () => { dragObj = gizmo.object; dragBefore = dragObj && snapXform(dragObj); });
@@ -359,6 +375,7 @@ export function renderSceneEditor(file, text, body, tools, registerCleanup, onSw
   const setMode = (mode) => {
     gizmo.setMode(mode);
     for (const m in modeButtons) modeButtons[m].classList.toggle('on', m === mode);
+    viewer.invalidate();
   };
 
   // --- edit dock ---
@@ -435,11 +452,13 @@ export function renderSceneEditor(file, text, body, tools, registerCleanup, onSw
   const updateSelection = (obj) => {
     if (obj && obj.userData.transformable) gizmo.attach(obj); else gizmo.detach();
     delBtn.disabled = !obj || obj === rootObj;
+    viewer.invalidate();
   };
   const reselect = (obj) => {
     outliner.rebuild();
     if (obj) outliner.selectObject(obj); else outliner.deselect();
     updateSelection(outliner.getSelected());
+    viewer.invalidate();
   };
 
   const addSelected = (spec) => {
@@ -603,7 +622,7 @@ export function renderSceneEditor(file, text, body, tools, registerCleanup, onSw
 
   const buildResourcePanel = async () => {
     const r = await filesPromise; // shared with the model-loading path
-    if (!r || !r.ok) return;
+    if (disposed || !r || !r.ok) return;
     const entries = modelEntries(file, r.files);
     if (!entries.length) return; // no models in the project → no panel
 
@@ -630,9 +649,14 @@ export function renderSceneEditor(file, text, body, tools, registerCleanup, onSw
       thumb.textContent = '◆';
       if (entry.thumb) {
         window.api.readAsset(entry.thumb).then((res) => {
-          if (!res || !res.ok) return;
+          if (disposed || !res || !res.ok) return;
           const img = new Image();
-          img.onload = () => { thumb.textContent = ''; thumb.appendChild(img); };
+          img.onload = () => {
+            img.onload = null;
+            if (disposed) return;
+            thumb.textContent = '';
+            thumb.appendChild(img);
+          };
           img.src = `data:${res.mime};base64,${res.base64}`;
         });
       }
@@ -655,6 +679,7 @@ export function renderSceneEditor(file, text, body, tools, registerCleanup, onSw
     onSelect: updateSelection,
     editable: true,
     onReparent: reparent,
+    onChange: viewer.invalidate,
   });
   updateSelection(null);
   setMode('translate');
@@ -695,6 +720,12 @@ export function renderSceneEditor(file, text, body, tools, registerCleanup, onSw
   refreshSave();
   registerCleanup(() => {
     disposed = true; // in-flight model loads must not touch the torn-down scene
+    for (const p of modelCache.values()) {
+      p.then((m) => disposeScene(m)).catch(() => {});
+    }
+    modelCache.clear();
+    undoStack.length = 0;
+    redoStack.length = 0;
     closeAddMenu(); // drops its document-level outside-click listener
     document.removeEventListener('keydown', onKey, true);
     renderer.domElement.removeEventListener('pointerdown', onPointerDown);

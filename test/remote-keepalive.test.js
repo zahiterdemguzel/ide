@@ -42,6 +42,20 @@ test('startSelfPing hits the url on the interval and survives failures', async (
   assert.match(logs[1], /-> 200/);
 });
 
+test('startSelfPing passes an AbortSignal and cancels the response body', async () => {
+  let receivedInit = null;
+  let cancelled = false;
+  const fetchImpl = async (_url, init) => {
+    receivedInit = init;
+    return { status: 200, body: { cancel: async () => { cancelled = true; } } };
+  };
+  const { ping, stop } = startSelfPing({ url: 'https://a.dev/healthz', intervalMs: 60000, fetchImpl });
+  await ping();
+  stop();
+  assert.ok(receivedInit && receivedInit.signal);
+  assert.equal(cancelled, true);
+});
+
 test('relay answers the health path the ping targets', async () => {
   const relay = await startRelay({ port: 0, host: '127.0.0.1' });
   const body = await new Promise((resolve, reject) => {

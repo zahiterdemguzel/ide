@@ -23,7 +23,7 @@
 // and the desktop capture isn't re-opened. On iOS, where the keyboard overlays the
 // window instead of resizing it, the screen pads itself above the keyboard so the
 // key bar and action bar stay reachable.
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import {
   View, Text, TextInput, Image, Pressable, PanResponder, ActivityIndicator, ScrollView, StyleSheet, PixelRatio,
   Animated, Keyboard, Platform,
@@ -52,6 +52,12 @@ type Region = { x: number; y: number; w: number; h: number };
 type Frame = {
   seq: number; w: number; h: number; region: Region | null;
   cursor: { cx: number; cy: number } | null; b64: string;
+};
+type ReadyFrame = Frame & { uri: string };
+type ControlCanvasHandle = {
+  push: (f: ReadyFrame) => void;
+  clear: () => void;
+  clearShown: () => void;
 };
 
 // A frame may depict only a sub-rect of the screen (region streaming while
@@ -124,20 +130,21 @@ function pump() {
   a.play().catch(function () {});
 }
 window.pushChunk = function (b64) {
+  if (!sb && q.length >= 10) return;
   var bin = atob(b64); var u8 = new Uint8Array(bin.length);
   for (var i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+  if (q.length >= 20) q.shift();
   q.push(u8.buffer); pump();
 };
 </script>`;
+
+const AUDIO_SOURCE = { html: AUDIO_HTML };
 
 export default function ControlScreen() {
   const tabBarHeight = useBottomTabBarHeight();
   const { conn, state } = useConnection();
   const [info, setInfo] = useState<OpenResult | null>(null);
-  const [frame, setFrame] = useState<Frame | null>(null);
-  // Last frame whose JPEG finished decoding; kept mounted under the incoming
-  // frame so the swap never shows the black backing mid-decode.
-  const [shown, setShown] = useState<Frame | null>(null);
+  const canvasRef = useRef<ControlCanvasHandle>(null);
   const [view, setView] = useState({ w: 0, h: 0, x: 0, y: 0 });
   const [mods, setMods] = useState<Set<Mod>>(new Set());
   const [mode, setMode] = useState<PointerMode>('touch');
@@ -158,8 +165,7 @@ export default function ControlScreen() {
   // a ref — otherwise they close over the first render's null frame/conn and no
   // gesture ever emits an event (the key bar escapes this: its handlers are
   // recreated every render). frame + conn are the two that change after mount.
-  const frameRef = useRef<Frame | null>(frame);
-  frameRef.current = frame;
+  const frameRef = useRef<ReadyFrame | null>(null);
   const connRef = useRef(conn);
   connRef.current = conn;
   const modsRef = useRef(mods);
@@ -318,7 +324,7 @@ export default function ControlScreen() {
   // injection at it and echoes back the new geometry.
   const chooseDisplay = useCallback((id: string) => {
     displayRef.current = id;
-    setShown(null); // don't underlay the old display's last frame
+    canvasRef.current?.clearShown(); // don't underlay the old display's last frame
     applyZoom(1, 0, 0); // zoom (and its streamed region) is per-display
     openControl();
   }, [openControl, applyZoom]);
@@ -391,6 +397,8 @@ export default function ControlScreen() {
     const offFrame = conn.on('screen-frame', (f: Frame) => {
       if (f.seq <= lastSeq.current) return; // out-of-order frame is stale
       lastSeq.current = f.seq;
+      const ready: ReadyFrame = { ...f, uri: `data:image/jpeg;base64,${f.b64}` };
+      frameRef.current = ready;
       // Between gestures, keep the trackpad's virtual cursor pinned to where
       // the desktop says the cursor really is — mid-gesture the lagging frame
       // would yank it backwards, so the gesture owns it then.
@@ -398,17 +406,19 @@ export default function ControlScreen() {
         vPos.current = { x: f.cursor.cx, y: f.cursor.cy };
         syncLocalCursor();
       }
-      setFrame(f);
+      canvasRef.current?.push(ready);
     });
     return () => {
       if (regionTimer.current) { clearTimeout(regionTimer.current); regionTimer.current = null; }
       if (layoutTimer.current) { clearTimeout(layoutTimer.current); layoutTimer.current = null; }
+      if (scrollTimer.current) { clearTimeout(scrollTimer.current); scrollTimer.current = null; }
+      clearLong();
       opened.current = false;
       offFrame();
       unwatch();
       conn.send('control-close');
-      setFrame(null);
-      setShown(null);
+      frameRef.current = null;
+      canvasRef.current?.clear();
     };
   }, [conn, state, openControl]));
 
@@ -518,6 +528,13 @@ export default function ControlScreen() {
   const clearLong = () => {
     if (gesture.current.longTimer) { clearTimeout(gesture.current.longTimer); gesture.current.longTimer = null; }
   };
+
+  useEffect(() => () => {
+    if (regionTimer.current) { clearTimeout(regionTimer.current); regionTimer.current = null; }
+    if (layoutTimer.current) { clearTimeout(layoutTimer.current); layoutTimer.current = null; }
+    if (scrollTimer.current) { clearTimeout(scrollTimer.current); scrollTimer.current = null; }
+    if (gesture.current.longTimer) { clearTimeout(gesture.current.longTimer); gesture.current.longTimer = null; }
+  }, []);
 
   // Only while there's a picture: without one the area holds the loading/error
   // state, whose retry button must get its own taps.
@@ -753,21 +770,6 @@ export default function ControlScreen() {
 
   const displayList = info?.displays ?? [];
 
-  // Where a frame's pixels sit in full-screen layout space: a region frame is
-  // drawn at its rect, so the (unchanged) zoom transform magnifies it into
-  // exactly the visible viewport — at the higher resolution it now carries.
-  const rectFor = (f: Frame) => {
-    if (!view.w || !view.h) return null;
-    const { fw, fh } = impliedFull(f);
-    const s = Math.min(view.w / fw, view.h / fh);
-    const dw = fw * s; const dh = fh * s;
-    const ox = (view.w - dw) / 2; const oy = (view.h - dh) / 2;
-    const r = f.region ?? { x: 0, y: 0, w: 1, h: 1 };
-    return { left: ox + r.x * dw, top: oy + r.y * dh, width: r.w * dw, height: r.h * dh };
-  };
-  const frameRect = frame ? rectFor(frame) : null;
-  const shownRect = shown && shown !== frame ? rectFor(shown) : null;
-
   return (
     <View style={[styles.fill, { paddingBottom: keyboardInset }]}>
       <ScreenHeader title="Control" compact />
@@ -806,63 +808,16 @@ export default function ControlScreen() {
 
       <View style={styles.frameWrap}>
       <View ref={frameAreaEl} style={styles.frameArea} onLayout={onFrameLayout} {...pan.panHandlers}>
-        {frame ? (
-          <View
-            pointerEvents="none"
-            style={[
-              styles.zoomWrap,
-              { transform: [{ translateX: zoom.tx }, { translateY: zoom.ty }, { scale: zoom.scale }] },
-            ]}
-          >
-            {shown && shown !== frame ? (
-              // Last fully-decoded frame, kept underneath while the new source
-              // decodes — without it the Image goes blank mid-decode and the
-              // black frame area flashes through on every screen change.
-              <Image
-                source={{ uri: `data:image/jpeg;base64,${shown.b64}` }}
-                style={shownRect ? [styles.frameRegion, shownRect] : styles.frame}
-                resizeMode={shownRect ? 'stretch' : 'contain'}
-                fadeDuration={0}
-              />
-            ) : null}
-            <Image
-              source={{ uri: `data:image/jpeg;base64,${frame.b64}` }}
-              style={frameRect ? [styles.frameRegion, frameRect] : styles.frame}
-              resizeMode={frameRect ? 'stretch' : 'contain'}
-              fadeDuration={0}
-              onLoad={() => setShown(frame)}
-            />
-            {mode === 'trackpad' ? (
-              <Animated.View
-                pointerEvents="none"
-                style={[
-                  styles.cursor,
-                  styles.localCursor,
-                  {
-                    transform: [
-                      { translateX: localCursor.x }, { translateY: localCursor.y }, { scale: 1 / (zoom.scale || 1) },
-                    ],
-                  },
-                ]}
-              />
-            ) : frame.cursor ? (
-              <Cursor cx={frame.cursor.cx} cy={frame.cursor.cy} frame={frame} view={view} zoom={zoom.scale} />
-            ) : null}
-          </View>
-        ) : openError && state === 'ready' ? (
-          <ErrorState
-            title="Couldn't start the desktop capture"
-            message={openError}
-            onRetry={openControl}
-          />
-        ) : (
-          <View pointerEvents="none" style={styles.empty}>
-            {state === 'ready' ? <ActivityIndicator color={color.muted} /> : null}
-            <Text style={styles.emptyText}>
-              {state === 'ready' ? 'Starting desktop capture…' : 'Waiting for the desktop connection…'}
-            </Text>
-          </View>
-        )}
+        <ControlCanvas
+          ref={canvasRef}
+          view={view}
+          zoom={zoom}
+          mode={mode}
+          localCursor={localCursor}
+          openError={openError}
+          state={state}
+          onRetry={openControl}
+        />
       </View>
       {hintOpen && <GestureHint mode={mode} onDismiss={dismissHint} />}
       </View>
@@ -942,7 +897,7 @@ export default function ControlScreen() {
       {sound ? (
         <WebView
           ref={audioView}
-          source={{ html: AUDIO_HTML }}
+          source={AUDIO_SOURCE}
           style={styles.audioView}
           mediaPlaybackRequiresUserAction={false}
           allowsInlineMediaPlayback
@@ -971,6 +926,108 @@ export default function ControlScreen() {
     </View>
   );
 }
+
+// Where a frame's pixels sit in full-screen layout space: a region frame is
+// drawn at its rect, so the (unchanged) zoom transform magnifies it into
+// exactly the visible viewport — at the higher resolution it now carries.
+function rectForFrame(f: Frame, view: { w: number; h: number }) {
+  if (!view.w || !view.h) return null;
+  const { fw, fh } = impliedFull(f);
+  const s = Math.min(view.w / fw, view.h / fh);
+  const dw = fw * s; const dh = fh * s;
+  const ox = (view.w - dw) / 2; const oy = (view.h - dh) / 2;
+  const r = f.region ?? { x: 0, y: 0, w: 1, h: 1 };
+  return { left: ox + r.x * dw, top: oy + r.y * dh, width: r.w * dw, height: r.h * dh };
+}
+
+// Isolated frame canvas: owns the double-buffered frame state so 5 FPS arrivals
+// never re-render ScreenHeader, the display bar, the key bar, or the action bar.
+const ControlCanvas = React.memo(React.forwardRef<ControlCanvasHandle, {
+  view: { w: number; h: number };
+  zoom: { scale: number; tx: number; ty: number };
+  mode: PointerMode;
+  localCursor: Animated.ValueXY;
+  openError: string | null;
+  state: string;
+  onRetry: () => void;
+}>(function ControlCanvas({ view, zoom, mode, localCursor, openError, state, onRetry }, ref) {
+  const [frame, setFrame] = useState<ReadyFrame | null>(null);
+  const [shown, setShown] = useState<ReadyFrame | null>(null);
+
+  useImperativeHandle(ref, () => ({
+    push(f: ReadyFrame) { setFrame(f); },
+    clear() { setFrame(null); setShown(null); },
+    clearShown() { setShown(null); },
+  }), []);
+
+  if (!frame) {
+    if (openError && state === 'ready') {
+      return (
+        <ErrorState
+          title="Couldn't start the desktop capture"
+          message={openError}
+          onRetry={onRetry}
+        />
+      );
+    }
+    return (
+      <View pointerEvents="none" style={styles.empty}>
+        {state === 'ready' ? <ActivityIndicator color={color.muted} /> : null}
+        <Text style={styles.emptyText}>
+          {state === 'ready' ? 'Starting desktop capture…' : 'Waiting for the desktop connection…'}
+        </Text>
+      </View>
+    );
+  }
+
+  const frameRect = rectForFrame(frame, view);
+  const shownRect = shown && shown !== frame ? rectForFrame(shown, view) : null;
+
+  return (
+    <View
+      pointerEvents="none"
+      style={[
+        styles.zoomWrap,
+        { transform: [{ translateX: zoom.tx }, { translateY: zoom.ty }, { scale: zoom.scale }] },
+      ]}
+    >
+      {shown && shown !== frame ? (
+        // Last fully-decoded frame, kept underneath while the new source
+        // decodes — without it the Image goes blank mid-decode and the
+        // black frame area flashes through on every screen change.
+        <Image
+          source={{ uri: shown.uri }}
+          style={shownRect ? [styles.frameRegion, shownRect] : styles.frame}
+          resizeMode={shownRect ? 'stretch' : 'contain'}
+          fadeDuration={0}
+        />
+      ) : null}
+      <Image
+        source={{ uri: frame.uri }}
+        style={frameRect ? [styles.frameRegion, frameRect] : styles.frame}
+        resizeMode={frameRect ? 'stretch' : 'contain'}
+        fadeDuration={0}
+        onLoad={() => setShown(frame)}
+      />
+      {mode === 'trackpad' ? (
+        <Animated.View
+          pointerEvents="none"
+          style={[
+            styles.cursor,
+            styles.localCursor,
+            {
+              transform: [
+                { translateX: localCursor.x }, { translateY: localCursor.y }, { scale: 1 / (zoom.scale || 1) },
+              ],
+            },
+          ]}
+        />
+      ) : frame.cursor ? (
+        <Cursor cx={frame.cursor.cx} cy={frame.cursor.cy} frame={frame} view={view} zoom={zoom.scale} />
+      ) : null}
+    </View>
+  );
+}));
 
 // The desktop's own cursor, painted over the frame at its reported position —
 // laid out against the letterboxed image, not the whole frame area.

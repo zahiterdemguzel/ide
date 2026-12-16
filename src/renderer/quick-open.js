@@ -169,6 +169,11 @@ function close() {
   window.removeEventListener('keydown', onKey, true);
   backdrop.remove();
   backdrop = null;
+  files = [];
+  results = [];
+  refs = [];
+  input = null;
+  list = null;
 }
 
 function onKey(e) {

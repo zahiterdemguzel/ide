@@ -14,6 +14,7 @@ import { Connection, ConnectionState } from './src/api/connection';
 import { loadCredentials, saveCredentials, clearCredentials, Endpoints, PairInfo } from './src/api/pairing';
 import { Instance, instanceEndpoints } from './src/api/instances';
 import { ConnectionContext, useConnection } from './src/api/context';
+import { UsageProvider } from './src/api/usage';
 import ProjectDrawer from './src/components/ProjectDrawer';
 import RunDrawer from './src/components/RunDrawer';
 import { ChromeContext } from './src/components/ScreenHeader';
@@ -328,6 +329,7 @@ export default function App() {
 
   return (
     <ConnectionContext.Provider value={ctx}>
+      <UsageProvider>
       {/* Turns connection pushes into notification alerts, regardless of screen. */}
       <AlertFeed />
       <SafeAreaProvider>
@@ -377,6 +379,7 @@ export default function App() {
         <ErrorDialog />
         <ToastHost />
       </SafeAreaProvider>
+      </UsageProvider>
     </ConnectionContext.Provider>
   );
 }

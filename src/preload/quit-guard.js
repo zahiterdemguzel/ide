@@ -1,6 +1,6 @@
-const { ipcRenderer } = require('electron');
+const { on } = require('./on');
 
 // The Cmd+Q double-press guard: main asks the page to show "press again to quit".
 module.exports = {
-  onQuitWarning: (cb) => ipcRenderer.on('quit-warning', (_e, msg) => cb(msg)),
+  onQuitWarning: (cb) => on('quit-warning', cb),
 };

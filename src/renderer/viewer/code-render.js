@@ -1,3 +1,5 @@
+import { exitFilePreview } from './file.js';
+
 // The diff viewer and the file editor share one DOM container (`#diff-view` /
 // `#diff-body`). These refs and the single hide() live here so both views target
 // the same element and exactly one place toggles it.
@@ -20,6 +22,7 @@ export function setDiffTitle(file) { diffFile.textContent = file; }
 // Run is also cleared on every show, so switching from a file to a git diff drops
 // it; file.js re-shows it after a *runnable* file mounts.
 export function hideDiff() {
+  exitFilePreview();
   diffView.style.display = 'none';
   saveBtn.hidden = true;
   previewBtn.hidden = true;

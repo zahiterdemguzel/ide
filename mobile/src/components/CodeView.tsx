@@ -101,8 +101,16 @@ function toBase64(s: string): string {
   return global.btoa ? global.btoa(bytes) : Buffer.from(bytes, 'binary').toString('base64');
 }
 
-export default function CodeView({ code, lang, line = 0 }: { code: string; lang: string | null; line?: number }) {
+const SOURCE = {
+  html: HTML,
+  baseUrl: Platform.OS === 'android' ? 'https://localhost' : undefined,
+};
+
+const CodeView = React.memo(function CodeView(
+  { code, lang, line = 0 }: { code: string; lang: string | null; line?: number },
+) {
   const web = useRef<WebView>(null);
+  const loaded = useRef(false);
 
   // The page is static; the content is injected once it exists. Re-running on
   // every code change would mean a full WebView reload.
@@ -115,19 +123,28 @@ export default function CodeView({ code, lang, line = 0 }: { code: string; lang:
   }, [code, lang, line]);
 
   // Re-inject when the text changes under a live page (e.g. back from the editor
-  // after a save). Before the page loads this is a no-op, and onLoadEnd covers it.
-  useEffect(render, [render]);
+  // after a save). Skip before onLoadEnd so we don't base64-encode and inject twice.
+  useEffect(() => {
+    if (loaded.current) render();
+  }, [render]);
+
+  const onLoadEnd = useCallback(() => {
+    loaded.current = true;
+    render();
+  }, [render]);
 
   return (
     <WebView
       ref={web}
-      source={{ html: HTML, baseUrl: Platform.OS === 'android' ? 'https://localhost' : undefined }}
+      source={SOURCE}
       originWhitelist={['*']}
-      onLoadEnd={render}
+      onLoadEnd={onLoadEnd}
       style={styles.fill}
     />
   );
-}
+});
+
+export default CodeView;
 
 const styles = StyleSheet.create({
   fill: { flex: 1, backgroundColor: CODE_SURFACE },

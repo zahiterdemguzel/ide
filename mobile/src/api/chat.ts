@@ -57,8 +57,11 @@ export function upsert(list: Message[], incoming: Message[]): Message[] {
   if (!incoming.length) return list;
   const next = list.slice();
   for (const m of incoming) {
-    const i = next.findIndex((x) => x.uuid === m.uuid);
-    if (i === -1) next.push(m); else next[i] = m;
+    let idx = -1;
+    for (let i = next.length - 1; i >= 0; i--) {
+      if (next[i].uuid === m.uuid) { idx = i; break; }
+    }
+    if (idx === -1) next.push(m); else next[idx] = m;
   }
   return next;
 }

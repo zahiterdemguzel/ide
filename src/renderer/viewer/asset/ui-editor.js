@@ -115,6 +115,7 @@ export function renderUiSceneEditor(file, text, body, tools, registerCleanup, on
   // --- undo / redo ---
   // Commands hold the whole document text before and after, so undo never has
   // to reverse an operation — it re-parses the earlier text.
+  const MAX_UNDO = 80;
   const undoStack = [], redoStack = [];
   let gesture = null;
   const snapshot = () => ({ text: serializeTscn(doc), selection: [...selection] });
@@ -136,6 +137,7 @@ export function renderUiSceneEditor(file, text, body, tools, registerCleanup, on
       top.at = Date.now();
     } else {
       undoStack.push({ before: before.text, after, selection: before.selection, mergeKey, at: Date.now() });
+      if (undoStack.length > MAX_UNDO) undoStack.shift();
     }
     redoStack.length = 0;
     markDirty();
@@ -176,7 +178,7 @@ export function renderUiSceneEditor(file, text, body, tools, registerCleanup, on
   const textureCache = new Map();
   const filesPromise = window.api.listFiles();
   const projectReady = filesPromise.then(async (r) => {
-    if (!r || !r.ok) return;
+    if (disposed || !r || !r.ok) return;
     resRoot = godotRootOf(file, r.files) ?? '';
     const cfg = resRoot === null ? null : (resRoot ? resRoot + '/project.godot' : 'project.godot');
     if (!cfg || !r.files.includes(cfg)) return;
@@ -327,7 +329,7 @@ export function renderUiSceneEditor(file, text, body, tools, registerCleanup, on
         const thumb = document.createElement('div');
         thumb.className = 'scene-res-thumb';
         window.api.readAsset(entry.file).then((r) => {
-          if (!r || !r.ok) return;
+          if (disposed || !scrim.isConnected || !r || !r.ok) return;
           const img = new Image();
           img.src = `data:${r.mime};base64,${r.base64}`;
           thumb.appendChild(img);
@@ -449,6 +451,7 @@ export function renderUiSceneEditor(file, text, body, tools, registerCleanup, on
   canvas.wrap.appendChild(dock);
 
   // --- texture strip: drag an image into the canvas to add a TextureRect ---
+  let thumbObserver = null;
   const buildResourcePanel = async () => {
     const entries = await loadTextures();
     if (!entries.length || disposed) return;
@@ -459,10 +462,37 @@ export function renderUiSceneEditor(file, text, body, tools, registerCleanup, on
     head.title = 'Toggle textures panel';
     head.innerHTML = '<span class="model-tree-caret">▾</span>'
       + `<span class="model-tree-title">Textures (${entries.length})</span>`;
-    head.addEventListener('click', () => panel.classList.toggle('collapsed'));
     const strip = document.createElement('div');
     strip.className = 'scene-res-strip';
     panel.append(head, strip);
+
+    const cardMeta = new Map();
+    const startThumbObserver = () => {
+      if (thumbObserver || disposed) return;
+      thumbObserver = new IntersectionObserver((obsEntries) => {
+        if (disposed) return;
+        for (const oe of obsEntries) {
+          if (!oe.isIntersecting) continue;
+          const meta = cardMeta.get(oe.target);
+          if (!meta || meta.loaded) continue;
+          meta.loaded = true;
+          thumbObserver.unobserve(oe.target);
+          window.api.readAsset(meta.entry.file).then((r) => {
+            if (!r || !r.ok || disposed) return;
+            const img = new Image();
+            img.src = `data:${r.mime};base64,${r.base64}`;
+            meta.thumb.appendChild(img);
+          });
+        }
+      }, { root: strip, rootMargin: '100px' });
+      for (const card of cardMeta.keys()) thumbObserver.observe(card);
+    };
+
+    head.addEventListener('click', () => {
+      const collapsed = panel.classList.toggle('collapsed');
+      if (!collapsed) startThumbObserver();
+    });
+
     for (const entry of entries) {
       const card = document.createElement('div');
       card.className = 'scene-res-card';
@@ -470,12 +500,7 @@ export function renderUiSceneEditor(file, text, body, tools, registerCleanup, on
       card.title = `${entry.file} — drag into the canvas`;
       const thumb = document.createElement('div');
       thumb.className = 'scene-res-thumb';
-      window.api.readAsset(entry.file).then((r) => {
-        if (!r || !r.ok || disposed) return;
-        const img = new Image();
-        img.src = `data:${r.mime};base64,${r.base64}`;
-        thumb.appendChild(img);
-      });
+      cardMeta.set(card, { entry, thumb, loaded: false });
       const label = document.createElement('span');
       label.className = 'scene-res-name';
       label.textContent = entry.name;
@@ -569,6 +594,10 @@ export function renderUiSceneEditor(file, text, body, tools, registerCleanup, on
 
   registerCleanup(() => {
     disposed = true;
+    if (thumbObserver) { thumbObserver.disconnect(); thumbObserver = null; }
+    textureCache.clear();
+    undoStack.length = 0;
+    redoStack.length = 0;
     document.removeEventListener('keydown', onKey, true);
     canvas.wrap.removeEventListener('dragover', onDragOver);
     canvas.wrap.removeEventListener('drop', onDrop);

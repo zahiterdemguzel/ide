@@ -247,7 +247,11 @@ const ERR = {
 // throw — a malformed frame from the network is expected input, not a bug.
 function parseMessage(raw) {
   let msg;
-  try { msg = JSON.parse(raw); } catch { return null; }
+  if (raw && typeof raw === 'object' && !Buffer.isBuffer(raw)) {
+    msg = raw;
+  } else {
+    try { msg = JSON.parse(raw); } catch { return null; }
+  }
   if (!msg || typeof msg !== 'object' || typeof msg.t !== 'string') return null;
   switch (msg.t) {
     case 'pair':

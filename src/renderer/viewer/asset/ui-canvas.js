@@ -248,6 +248,18 @@ export function createUiCanvas(host, api) {
 
   const refresh = () => { relayout(); draw(); };
 
+  let drawRaf = 0;
+  let pendingRelayout = false;
+  const scheduleDraw = (withRelayout = false) => {
+    if (withRelayout) pendingRelayout = true;
+    if (drawRaf) return;
+    drawRaf = requestAnimationFrame(() => {
+      drawRaf = 0;
+      if (pendingRelayout) { pendingRelayout = false; relayout(); }
+      draw();
+    });
+  };
+
   // --- gestures ---
   let drag = null;
   let spaceDown = false;
@@ -321,7 +333,7 @@ export function createUiCanvas(host, api) {
     if (drag.kind === 'pan') {
       panX = drag.panX + (p.x - drag.x);
       panY = drag.panY + (p.y - drag.y);
-      draw();
+      scheduleDraw(false);
       return;
     }
     if (drag.kind === 'marquee') {
@@ -330,7 +342,7 @@ export function createUiCanvas(host, api) {
       const a = toScene(r.x, r.y), b = toScene(r.x + r.w, r.y + r.h);
       const inside = pickInRect(layout, { x: a.x, y: a.y, w: b.x - a.x, h: b.y - a.y });
       api.setSelection(drag.additive ? [...new Set([...drag.base, ...inside])] : inside);
-      draw();
+      scheduleDraw(false);
       return;
     }
     const dx = (p.x - drag.start.x) / zoom, dy = (p.y - drag.start.y) / zoom;
@@ -355,7 +367,7 @@ export function createUiCanvas(host, api) {
       for (const item of drag.items) {
         api.applyRect(item.path, { x: item.rect.x + sdx, y: item.rect.y + sdy, w: item.rect.w, h: item.rect.h });
       }
-      refresh();
+      scheduleDraw(true);
       return;
     }
     if (drag.kind === 'resize') {
@@ -375,7 +387,7 @@ export function createUiCanvas(host, api) {
       }
       guides = { xs: [], ys: [] };
       api.applyRect(drag.path, r);
-      refresh();
+      scheduleDraw(true);
     }
   };
 
@@ -401,7 +413,7 @@ export function createUiCanvas(host, api) {
     const after = toScene(p.x, p.y);
     panX += (after.x - before.x) * zoom;
     panY += (after.y - before.y) * zoom;
-    draw();
+    scheduleDraw(false);
     api.onZoom?.(zoom);
   };
 
@@ -463,6 +475,7 @@ export function createUiCanvas(host, api) {
     },
     getGrid: () => ({ show: showGrid, step: gridStep, snap: snapToGrid }),
     destroy: () => {
+      if (drawRaf) { cancelAnimationFrame(drawRaf); drawRaf = 0; }
       ro.disconnect();
       canvas.removeEventListener('pointerdown', onPointerDown);
       canvas.removeEventListener('pointermove', onPointerMove);
@@ -471,6 +484,7 @@ export function createUiCanvas(host, api) {
       canvas.removeEventListener('wheel', onWheel);
       document.removeEventListener('keydown', onKeyDown);
       document.removeEventListener('keyup', onKeyUp);
+      canvas.width = 0; canvas.height = 0;
       wrap.remove();
     },
   };

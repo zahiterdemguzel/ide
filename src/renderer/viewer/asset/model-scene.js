@@ -112,26 +112,97 @@ export function createViewer(body) {
   const addUpdate = (fn) => { updates.add(fn); return () => updates.delete(fn); };
 
   let raf = 0;
-  const tick = () => {
-    const delta = clock.getDelta();
-    for (const fn of updates) fn(delta);
-    controls.update();
-    renderer.render(scene, camera);
+  let dirty = false;
+  let animating = false;
+  let started = false;
+  let disposed = false;
+  let inTick = false;
+  const prevPos = new THREE.Vector3();
+  const prevQuat = new THREE.Quaternion();
+  const EPS_POS_SQ = 1e-10;
+  const EPS_QUAT = 1e-8;
+
+  const schedule = () => {
+    if (disposed || !started || document.hidden || raf || inTick) return;
     raf = requestAnimationFrame(tick);
   };
 
+  const invalidate = () => {
+    if (disposed) return;
+    dirty = true;
+    schedule();
+  };
+
+  const setAnimating = (on) => {
+    animating = !!on;
+    if (animating) {
+      clock.getDelta();
+      invalidate();
+    }
+  };
+
+  const tick = () => {
+    raf = 0;
+    if (disposed || document.hidden) return;
+    inTick = true;
+    dirty = false;
+    let shouldContinue = false;
+    try {
+      const delta = animating ? clock.getDelta() : 0;
+      if (animating) {
+        for (const fn of updates) fn(delta);
+      }
+      prevPos.copy(camera.position);
+      prevQuat.copy(camera.quaternion);
+      controls.update();
+      const moved = prevPos.distanceToSquared(camera.position) > EPS_POS_SQ
+        || Math.abs(1 - Math.abs(prevQuat.dot(camera.quaternion))) > EPS_QUAT;
+      renderer.render(scene, camera);
+      shouldContinue = animating || moved || dirty;
+    } finally {
+      inTick = false;
+    }
+    if (shouldContinue) schedule();
+  };
+
+  const onControlsChange = () => { if (!inTick) invalidate(); };
+  controls.addEventListener('change', onControlsChange);
+
+  const onVisibilityChange = () => {
+    if (document.hidden) {
+      if (raf) { cancelAnimationFrame(raf); raf = 0; }
+    } else if (started && !disposed) {
+      if (animating) clock.getDelta();
+      invalidate();
+    }
+  };
+  document.addEventListener('visibilitychange', onVisibilityChange);
+
+  const start = () => {
+    if (disposed) return;
+    started = true;
+    clock.getDelta();
+    invalidate();
+  };
+
   const resize = () => {
+    if (disposed) return;
     const w = wrap.clientWidth, h = wrap.clientHeight;
     if (!w || !h) return;
     renderer.setSize(w, h, false);
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
+    invalidate();
   };
   const ro = new ResizeObserver(resize);
   ro.observe(wrap);
 
   const dispose = () => {
-    cancelAnimationFrame(raf);
+    if (disposed) return;
+    disposed = true;
+    if (raf) { cancelAnimationFrame(raf); raf = 0; }
+    document.removeEventListener('visibilitychange', onVisibilityChange);
+    controls.removeEventListener('change', onControlsChange);
     ro.disconnect();
     controls.dispose();
     disposeScene(scene);
@@ -139,7 +210,7 @@ export function createViewer(body) {
     renderer.forceContextLoss();
   };
 
-  return { wrap, scene, camera, renderer, controls, grid, resize, addUpdate, start: tick, dispose };
+  return { wrap, scene, camera, renderer, controls, grid, resize, addUpdate, setAnimating, invalidate, start, dispose };
 }
 
 // Dispatch to the right loader and normalise every result to a single Object3D.
@@ -348,7 +419,7 @@ export function setMeshWireframe(obj, on) {
 // a controller — `{ getSelected, selectObject, rebuild }` — so the editor can
 // react to row clicks and redraw the tree after structural edits.
 export function buildHierarchy(root, wrap, controls, scene, markers, opts = {}) {
-  const { onSelect, editable = false, onReparent } = opts;
+  const { onSelect, editable = false, onReparent, onChange } = opts;
   const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent-hi').trim();
   const boxColor = new THREE.Color(accent || '#3794ff');
 
@@ -362,6 +433,7 @@ export function buildHierarchy(root, wrap, controls, scene, markers, opts = {}) 
     activeBox.geometry.dispose();
     activeBox.material.dispose();
     activeBox = null;
+    onChange?.();
   };
   const showBox = (obj) => {
     clearBox();
@@ -372,6 +444,7 @@ export function buildHierarchy(root, wrap, controls, scene, markers, opts = {}) 
     helper.renderOrder = 999;
     scene.add(helper);
     activeBox = helper;
+    onChange?.();
   };
 
   // An empty has no box to outline, so its selection cue is its marker turning
@@ -381,6 +454,7 @@ export function buildHierarchy(root, wrap, controls, scene, markers, opts = {}) 
     if (litMarker) litMarker.material.color.set(0x000000);
     litMarker = markers.get(obj) || null;
     if (litMarker) litMarker.material.color.set(0xffffff);
+    onChange?.();
   };
 
   const panel = document.createElement('div');
@@ -495,6 +569,7 @@ export function buildHierarchy(root, wrap, controls, scene, markers, opts = {}) 
       wireOn = !wireOn;
       setMeshWireframe(obj, wireOn);
       wire.classList.toggle('on', wireOn);
+      onChange?.();
     });
     row.appendChild(wire);
 
@@ -507,6 +582,7 @@ export function buildHierarchy(root, wrap, controls, scene, markers, opts = {}) 
       obj.visible = !obj.visible;
       row.classList.toggle('hidden', !obj.visible);
       eye.textContent = obj.visible ? '◉' : '○';
+      onChange?.();
     });
     row.appendChild(eye);
 

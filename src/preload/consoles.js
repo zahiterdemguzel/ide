@@ -1,4 +1,5 @@
 const { ipcRenderer } = require('electron');
+const { on } = require('./on');
 
 // Git-pane terminal tabs (interactive shell PTYs, independent of session PTYs).
 module.exports = {
@@ -8,6 +9,6 @@ module.exports = {
   termInput: (id, data) => ipcRenderer.send('term-input', { id, data }),
   termResize: (id, cols, rows) => ipcRenderer.send('term-resize', { id, cols, rows }),
   termKill: (id) => ipcRenderer.send('term-kill', { id }),
-  onTermData: (cb) => ipcRenderer.on('term-data', (_e, msg) => cb(msg)),
-  onTermExit: (cb) => ipcRenderer.on('term-exit', (_e, msg) => cb(msg)),
+  onTermData: (cb) => on('term-data', cb),
+  onTermExit: (cb) => on('term-exit', cb),
 };

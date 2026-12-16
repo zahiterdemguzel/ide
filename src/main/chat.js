@@ -34,6 +34,9 @@ const READ_DEBOUNCE_MS = 80;
 // this is how often we look for it to appear.
 const WATCH_RETRY_MS = 500;
 const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+// Cap transcript tail reads so a multi-hundred-MB session log never blows up RAM.
+const MAX_TRANSCRIPT_TAIL_BYTES = 4 * 1024 * 1024;
+const ATTACH_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 const paths = new Map();   // id -> transcript file path (known once any hook fires)
 const streams = new Map(); // id -> { state, seq, pos, watcher, timer }
@@ -67,14 +70,37 @@ function push(id, st, messages) {
   sendToRenderer('transcript-data', { id, messages, seq: st.seq });
 }
 
-function readNew(id) {
+async function readTail(file, maxBytes) {
+  const fh = await fsp.open(file, 'r');
+  try {
+    const { size } = await fh.stat();
+    const start = Math.max(0, size - maxBytes);
+    const len = size - start;
+    if (len <= 0) return '';
+    const buf = Buffer.allocUnsafe(len);
+    const { bytesRead } = await fh.read(buf, 0, len, start);
+    const text = buf.toString('utf8', 0, bytesRead);
+    if (start > 0) {
+      const nl = text.indexOf('\n');
+      return nl >= 0 ? text.slice(nl + 1) : '';
+    }
+    return text;
+  } finally {
+    await fh.close();
+  }
+}
+
+async function readNew(id) {
   const st = streams.get(id);
   const file = paths.get(id);
   if (!st || !file) return;
-  let fd;
+  if (st.reading) { st.readAgain = true; return; }
+  st.reading = true;
+  let fh;
   try {
-    fd = fs.openSync(file, 'r');
-    const size = fs.fstatSync(fd).size;
+    fh = await fsp.open(file, 'r');
+    const { size } = await fh.stat();
+    if (streams.get(id) !== st || paths.get(id) !== file) return;
     // The file was replaced or truncated under us (a `--resume` can rewrite it):
     // start over rather than reading from a position that no longer means anything.
     if (size < st.pos) {
@@ -82,12 +108,32 @@ function readNew(id) {
       st.state = createState();
     }
     if (size === st.pos) return;
-    const buf = Buffer.alloc(size - st.pos);
-    const n = fs.readSync(fd, buf, 0, buf.length, st.pos);
-    st.pos += n;
-    push(id, st, feed(st.state, buf.toString('utf8', 0, n)));
+    let start = st.pos;
+    let trimmed = false;
+    if (size - start > MAX_TRANSCRIPT_TAIL_BYTES) {
+      start = size - MAX_TRANSCRIPT_TAIL_BYTES;
+      trimmed = start > 0;
+    }
+    const len = size - start;
+    const buf = Buffer.allocUnsafe(len);
+    const { bytesRead } = await fh.read(buf, 0, len, start);
+    if (streams.get(id) !== st || paths.get(id) !== file) return;
+    st.pos = start + bytesRead;
+    let text = buf.toString('utf8', 0, bytesRead);
+    if (trimmed) {
+      const nl = text.indexOf('\n');
+      text = nl >= 0 ? text.slice(nl + 1) : '';
+    }
+    if (text) push(id, st, feed(st.state, text));
   } catch { /* the file may not exist yet — the next hook event brings us back */ }
-  finally { if (fd !== undefined) try { fs.closeSync(fd); } catch {} }
+  finally {
+    if (fh) try { await fh.close(); } catch {}
+    st.reading = false;
+    if (st.readAgain) {
+      st.readAgain = false;
+      if (streams.get(id) === st) readNew(id);
+    }
+  }
 }
 
 function scheduleRead(id) {
@@ -104,13 +150,14 @@ function startWatch(id) {
   // (messages, read position) means anything against it.
   if (st && st.file !== file) { stopWatch(id, { keepMessages: false }); st = null; }
   if (!st) {
-    st = { state: createState(), seq: 0, pos: 0, watcher: null, timer: null, retry: null, file };
+    st = { state: createState(), seq: 0, pos: 0, watcher: null, timer: null, retry: null, reading: false, readAgain: false, file };
     streams.set(id, st);
   }
   if (st.watcher) return; // already tailing it
   readNew(id); // catch up on whatever is in the file already, then follow it
   try {
     st.watcher = fs.watch(file, () => scheduleRead(id));
+    st.watcher.on('error', () => stopWatch(id));
   } catch {
     // The file isn't there yet. A session started from scratch is told its transcript
     // path (by its very first hook) before Claude has written a line to it, so this is
@@ -175,6 +222,7 @@ function ptyStopped(id) {
 function release(id) {
   ptyStopped(id);
   streams.delete(id);
+  forgetSeenImages(id);
 }
 
 // The session is gone for good.
@@ -219,7 +267,7 @@ bridgeHandle('session-transcript', async (_e, id) => {
   const file = paths.get(id);
   if (!file) return { messages: [], seq: 0, ask: null };
   try {
-    const text = await fsp.readFile(file, 'utf8');
+    const text = await readTail(file, MAX_TRANSCRIPT_TAIL_BYTES);
     return { messages: parseTranscript(text).slice(-MAX_MESSAGES), seq: 0, ask: null };
   } catch {
     return { messages: [], seq: 0, ask: null };
@@ -257,6 +305,22 @@ bridgeHandle('list-slash-commands', async () => {
 // given its path — the phone can't hand it a photo any other way, and writing it
 // into the project would put a stray file in the user's working tree.
 const ATTACH_DIR = path.join(os.tmpdir(), 'ide-chat-attachments');
+
+// Asynchronously prune stale chat attachments older than 24h on startup.
+async function pruneStaleAttachments() {
+  try {
+    const names = await fsp.readdir(ATTACH_DIR);
+    const cutoff = Date.now() - ATTACH_MAX_AGE_MS;
+    for (const name of names) {
+      const full = path.join(ATTACH_DIR, name);
+      try {
+        const st = await fsp.stat(full);
+        if (st.mtimeMs < cutoff) await fsp.unlink(full);
+      } catch { /* vanished or inaccessible */ }
+    }
+  } catch { /* dir does not exist yet */ }
+}
+pruneStaleAttachments();
 
 bridgeHandle('save-attachment', async (_e, { name, data } = {}) => {
   const buf = Buffer.from(String(data || ''), 'base64');

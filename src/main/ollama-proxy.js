@@ -11,7 +11,10 @@ const {
   anthropicToOllama, ollamaChunkToAnthropicEvents, nonStreamToAnthropic,
 } = require('./ollama-translate-lib');
 
+const MAX_BODY_BYTES = 32 * 1024 * 1024;
+
 let server = null;
+let startPromise = null;
 let proxyPort = 0;
 let msgSeq = 0;
 
@@ -19,9 +22,19 @@ function getProxyPort() { return proxyPort; }
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
-    let body = '';
-    req.on('data', (d) => { body += d; });
-    req.on('end', () => resolve(body));
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      size += buf.length;
+      if (size > MAX_BODY_BYTES) {
+        req.destroy();
+        reject(new Error('request body too large'));
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks, size).toString('utf8')));
     req.on('error', reject);
   });
 }
@@ -38,17 +51,30 @@ function anthropicError(res, status, message) {
 // Start the proxy once, on an ephemeral 127.0.0.1 port; resolves to the live port
 // so the session spawn can put it in ANTHROPIC_BASE_URL. Idempotent.
 function startProxyServer() {
-  if (server) return Promise.resolve(proxyPort);
-  return new Promise((resolve, reject) => {
-    server = http.createServer((req, res) => {
+  if (server && proxyPort) return Promise.resolve(proxyPort);
+  if (startPromise) return startPromise;
+  startPromise = new Promise((resolve, reject) => {
+    const s = http.createServer((req, res) => {
       handle(req, res).catch((err) => anthropicError(res, 502, err && err.message ? err.message : String(err)));
     });
-    server.on('error', (err) => { server = null; reject(err); });
-    server.listen(0, '127.0.0.1', () => { proxyPort = server.address().port; resolve(proxyPort); });
+    s.requestTimeout = 0;
+    s.headersTimeout = 0;
+    server = s;
+    s.on('error', (err) => {
+      if (server === s) server = null;
+      startPromise = null;
+      reject(err);
+    });
+    s.listen(0, '127.0.0.1', () => {
+      proxyPort = s.address().port;
+      resolve(proxyPort);
+    });
   });
+  return startPromise;
 }
 
 function stopProxyServer() {
+  startPromise = null;
   if (!server) return;
   try { server.close(); } catch { /* already closing */ }
   server = null;

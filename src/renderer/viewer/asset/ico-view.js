@@ -85,9 +85,26 @@ export function renderIcoView(file, base64, body, tools, registerCleanup) {
     const back = assetBtn('All sizes', showGrid);
     back.title = 'Back to every size in this icon';
     viewTools.appendChild(back);
+    let cancelled = false;
+    let zoomCleanup = null;
     const img = new Image();
-    img.onload = () => renderZoom(img, body, viewTools, registerSub, null);
-    img.onerror = () => { body.textContent = `Could not decode the ${describeEntry(entry)} image`; };
+    registerSub(() => {
+      cancelled = true;
+      img.onload = img.onerror = null;
+      if (zoomCleanup) { zoomCleanup(); zoomCleanup = null; }
+    });
+    img.onload = () => {
+      img.onload = img.onerror = null;
+      if (cancelled) return;
+      renderZoom(img, body, viewTools, (fn) => {
+        if (cancelled) fn(); else zoomCleanup = fn;
+      }, null);
+    };
+    img.onerror = () => {
+      img.onload = img.onerror = null;
+      if (cancelled) return;
+      body.textContent = `Could not decode the ${describeEntry(entry)} image`;
+    };
     img.src = url;
   };
 
@@ -102,8 +119,25 @@ function renderFallback(base64, body, tools, registerCleanup) {
   const viewTools = document.createElement('span');
   viewTools.className = 'asset-view-tools';
   tools.insertBefore(viewTools, tools.firstChild);
+  let cancelled = false;
+  let zoomCleanup = null;
   const img = new Image();
-  img.onload = () => renderZoom(img, body, viewTools, registerCleanup, null);
-  img.onerror = () => { body.textContent = 'Could not decode image'; };
+  registerCleanup(() => {
+    cancelled = true;
+    img.onload = img.onerror = null;
+    if (zoomCleanup) { zoomCleanup(); zoomCleanup = null; }
+  });
+  img.onload = () => {
+    img.onload = img.onerror = null;
+    if (cancelled) return;
+    renderZoom(img, body, viewTools, (fn) => {
+      if (cancelled) fn(); else zoomCleanup = fn;
+    }, null);
+  };
+  img.onerror = () => {
+    img.onload = img.onerror = null;
+    if (cancelled) return;
+    body.textContent = 'Could not decode image';
+  };
   img.src = `data:image/x-icon;base64,${base64}`;
 }

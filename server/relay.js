@@ -46,8 +46,17 @@ const MAX_CLIENTS_PER_ROOM = 64;
 const MAX_FRAME_BYTES = 16 * 1024 * 1024; // one ws frame (base64 tunnel chunk + JSON)
 const HEARTBEAT_MS = 30000; // ping every 30s; a socket that misses two is terminated
 const HEAD_IDLE_MS = 15000; // a raw demuxer socket must send a full request head by now
+const TUNNEL_HIGH_WATER = 2 * 1024 * 1024; // pause browser read while desktop ws buffer is above 2MB
+const TUNNEL_DRAIN_POLL_MS = 50;
+const TUNNEL_SOCKET_MAX_BUFFER = 16 * 1024 * 1024; // abort stream if slow mobile download buffers >16MB
 
-function startRelay({ port, host = '0.0.0.0', maxRooms = MAX_ROOMS, maxClientsPerRoom = MAX_CLIENTS_PER_ROOM } = {}) {
+function startRelay({
+  port,
+  host = '0.0.0.0',
+  maxRooms = MAX_ROOMS,
+  maxClientsPerRoom = MAX_CLIENTS_PER_ROOM,
+  maxTunnelSocketBuffer = TUNNEL_SOCKET_MAX_BUFFER,
+} = {}) {
   // roomId -> { desktops: Map<instanceId, ws>, latest: instanceId|null,
   //             clients: Map<clientId, { ws, instance }>,
   //             streams: Map<streamId, { socket, instance }> }
@@ -202,7 +211,7 @@ function startRelay({ port, host = '0.0.0.0', maxRooms = MAX_ROOMS, maxClientsPe
         }
         // Siblings may still be serving this machine's phones — the room outlives
         // any one window, and is only gone when the last one is.
-        if (r.desktops.size === 0) {
+        if (r.desktops.size === 0 && rooms.get(roomId) === r) {
           rooms.delete(roomId);
           debug('room closed', { room: roomId, rooms: rooms.size });
         }
@@ -239,6 +248,10 @@ function startRelay({ port, host = '0.0.0.0', maxRooms = MAX_ROOMS, maxClientsPe
       r.clients.delete(clientId);
       debug('client left', { room: roomId, instance, client: clientId, clients: r.clients.size });
       toDesktop(r, instance, F.clientGone(clientId));
+      if (rooms.get(roomId) === r && r.desktops.size === 0 && r.clients.size === 0 && r.streams.size === 0) {
+        rooms.delete(roomId);
+        debug('room closed', { room: roomId, rooms: rooms.size });
+      }
     });
   });
 
@@ -250,6 +263,13 @@ function startRelay({ port, host = '0.0.0.0', maxRooms = MAX_ROOMS, maxClientsPe
       return;
     }
     if (msg.t === 'data') {
+      if (s.socket.writableLength > maxTunnelSocketBuffer) {
+        debugTunnel('stream aborted', { stream: msg.h, writableLength: s.socket.writableLength, reason: 'socket-overflow' });
+        r.streams.delete(msg.h);
+        s.socket.destroy();
+        toDesktop(r, s.instance, F.tunnelClose(msg.h, 'backpressure overflow'));
+        return;
+      }
       const bytes = F.tunnelBytes(msg);
       debugTunnel('desktop → browser', { stream: msg.h, bytes: bytes.length });
       return void s.socket.write(bytes);
@@ -275,7 +295,9 @@ function startRelay({ port, host = '0.0.0.0', maxRooms = MAX_ROOMS, maxClientsPe
   // then either hand the whole connection (head included) back to the HTTP
   // server or splice it to a desktop.
   const demuxer = net.createServer((socket) => {
-    let head = Buffer.alloc(0);
+    const chunks = [];
+    let total = 0;
+    let tail = Buffer.alloc(0);
 
     // A raw socket that connects and then dribbles (or sends nothing) would hold an FD
     // open forever — a slow-loris. Give it a deadline to deliver a full request head;
@@ -283,12 +305,18 @@ function startRelay({ port, host = '0.0.0.0', maxRooms = MAX_ROOMS, maxClientsPe
     socket.setTimeout(HEAD_IDLE_MS, () => socket.destroy());
 
     const onData = (chunk) => {
-      head = Buffer.concat([head, chunk]);
-      const end = head.indexOf(HEAD_END);
-      if (end === -1) {
-        if (head.length > MAX_HEAD) socket.destroy();
+      chunks.push(chunk);
+      total += chunk.length;
+      const probe = tail.length ? Buffer.concat([tail, chunk], tail.length + chunk.length) : chunk;
+      const relEnd = probe.indexOf(HEAD_END);
+      if (relEnd === -1) {
+        if (total > MAX_HEAD) { socket.destroy(); return; }
+        tail = probe.length > 3 ? probe.subarray(probe.length - 3) : probe;
         return;
       }
+      const end = (total - chunk.length) - tail.length + relEnd;
+      if (end > MAX_HEAD) { socket.destroy(); return; }
+      const head = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total);
       socket.removeListener('data', onData);
       socket.pause();
       socket.setTimeout(0); // head arrived — a spliced tunnel/ws is long-lived by design
@@ -342,15 +370,36 @@ function startRelay({ port, host = '0.0.0.0', maxRooms = MAX_ROOMS, maxClientsPe
       toDesktop(r, decision.instance, F.tunnelOpen(id, decision.port));
       toDesktop(r, decision.instance, F.tunnelData(id, streamHead)); // the head we read is part of the stream
 
+      let throttled = false;
+      let drainTimer = null;
+      const clearDrain = () => {
+        if (drainTimer) { clearInterval(drainTimer); drainTimer = null; }
+        throttled = false;
+      };
       socket.on('data', (b) => {
         debugTunnel('browser → desktop', { stream: id, bytes: b.length });
         toDesktop(r, decision.instance, F.tunnelData(id, b));
+        const dws = r.desktops.get(decision.instance);
+        if (alive(dws) && dws.bufferedAmount > TUNNEL_HIGH_WATER && !throttled) {
+          throttled = true;
+          socket.pause();
+          drainTimer = setInterval(() => {
+            const gone = !r.streams.has(id) || socket.destroyed;
+            const cur = r.desktops.get(decision.instance);
+            if (gone || !alive(cur) || cur.bufferedAmount < TUNNEL_HIGH_WATER / 2) {
+              clearDrain();
+              if (!gone) socket.resume();
+            }
+          }, TUNNEL_DRAIN_POLL_MS);
+          drainTimer.unref?.();
+        }
       });
       socket.on('end', () => {
         debugTunnel('browser ended stream', { stream: id });
         toDesktop(r, decision.instance, F.tunnelEnd(id));
       });
       socket.on('close', () => {
+        clearDrain();
         if (r.streams.delete(id)) {
           debugTunnel('browser closed stream', { stream: id });
           toDesktop(r, decision.instance, F.tunnelClose(id));

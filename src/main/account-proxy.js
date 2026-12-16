@@ -61,6 +61,8 @@ async function readLogin(account, refusedToken) {
   return creds.accessToken;
 }
 
+const RETRY_BUFFER_CAP = 4 * 1024 * 1024;
+
 function readBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -70,19 +72,47 @@ function readBody(req) {
   });
 }
 
-// Send one request upstream. Resolves with the upstream response, which the
-// caller either streams back or discards to retry.
+function canBufferForRetry(req) {
+  const cl = Number(req.headers['content-length']);
+  return !Number.isFinite(cl) || cl <= RETRY_BUFFER_CAP;
+}
+
+function streamingUpstreamHeaders(incoming, token) {
+  const len = incoming['content-length'];
+  const headers = lib.upstreamHeaders(incoming, token, 0);
+  if (len !== undefined) headers['content-length'] = len;
+  else delete headers['content-length'];
+  return headers;
+}
+
+function streamingProviderHeaders(incoming, provider, credentials) {
+  const len = incoming['content-length'];
+  const headers = providerLib.providerUpstreamHeaders(incoming, provider, credentials, 0, lib.HOP_BY_HOP_HEADERS);
+  if (len !== undefined) headers['content-length'] = len;
+  else delete headers['content-length'];
+  return headers;
+}
+
+// Send one request upstream. When `body` is a Buffer it is sent in one shot
+// (allowing retry); when `body` is null `req` is streamed directly without buffering.
 function sendUpstream(req, body, token, onRequest, { path = req.url, headers = req.headers } = {}) {
   return new Promise((resolve, reject) => {
+    const reqHeaders = body !== null
+      ? lib.upstreamHeaders(headers, token, body.length)
+      : streamingUpstreamHeaders(headers, token);
     const upstream = https.request({
       host: lib.UPSTREAM_HOST,
       path,
       method: req.method,
-      headers: lib.upstreamHeaders(headers, token, body.length),
+      headers: reqHeaders,
     }, resolve);
     upstream.on('error', reject);
     onRequest(upstream);
-    upstream.end(body);
+    if (body !== null) upstream.end(body);
+    else {
+      req.on('error', (err) => { upstream.destroy(err); reject(err); });
+      req.pipe(upstream);
+    }
   });
 }
 
@@ -95,11 +125,12 @@ function sendJsonError(res, status, payload) {
 // proxyRouteEnv): passed through with its own key, refused once the account's
 // spending limit is used up, and its cost — read off the response's usage — added
 // to the account's spend.
-async function handleMeteredRequest(req, res, body, accountId, path, track) {
+async function handleMeteredRequest(req, res, accountId, path, track) {
   const billed = lib.isBilledMessagesRequest(req.method, path);
   if (billed) {
     const budget = accounts.readBudget(accountId);
     if (spend.isOverBudget(budget, Date.now())) {
+      req.resume();
       sendJsonError(res, 400, spend.overBudgetError(budget.limitUsd));
       return;
     }
@@ -107,7 +138,7 @@ async function handleMeteredRequest(req, res, body, accountId, path, track) {
   // Ask for an uncompressed body so the usage events can be read as they pass.
   const headers = { ...req.headers };
   if (billed) delete headers['accept-encoding'];
-  const upstreamRes = await sendUpstream(req, body, null, track, { path, headers });
+  const upstreamRes = await sendUpstream(req, null, null, track, { path, headers });
   if (res.destroyed) { upstreamRes.resume(); return; }
   res.writeHead(upstreamRes.statusCode, upstreamRes.headers);
   if (billed && upstreamRes.statusCode === 200) {
@@ -141,27 +172,38 @@ function providerRequestOptions(req, provider, path, credentials, bodyLength) {
     host: providerLib.UPSTREAM_HOST[provider],
     path: providerLib.upstreamPath(provider, path),
     method: req.method,
-    headers: providerLib.providerUpstreamHeaders(req.headers, provider, credentials, bodyLength, lib.HOP_BY_HOP_HEADERS),
+    headers: bodyLength !== null
+      ? providerLib.providerUpstreamHeaders(req.headers, provider, credentials, bodyLength, lib.HOP_BY_HOP_HEADERS)
+      : streamingProviderHeaders(req.headers, provider, credentials),
   };
 }
 
 function sendProviderUpstream(req, body, provider, path, credentials, track) {
   return new Promise((resolve, reject) => {
-    const upstream = https.request(providerRequestOptions(req, provider, path, credentials, body.length), resolve);
+    const upstream = https.request(
+      providerRequestOptions(req, provider, path, credentials, body !== null ? body.length : null),
+      resolve,
+    );
     upstream.on('error', reject);
     track(upstream);
-    upstream.end(body);
+    if (body !== null) upstream.end(body);
+    else {
+      req.on('error', (err) => { upstream.destroy(err); reject(err); });
+      req.pipe(upstream);
+    }
   });
 }
 
 // A request on a provider route (/e Evren, /c Codex, /d DeepSeek, /a Antigravity):
 // forwarded byte for byte with the active entry's credentials in place of the
 // session's own. An Antigravity token turned down (re-signed-in elsewhere) is
-// re-read once.
-async function handleProviderRequest(req, res, body, provider, path, track) {
+// re-read once (when the body fits within the retry buffer cap).
+async function handleProviderRequest(req, res, provider, path, track) {
+  const retryable = provider === providerLib.PROVIDER_AGY && canBufferForRetry(req);
+  const body = retryable ? await readBody(req) : null;
   let credentials = await providerCredentials(provider);
   let upstreamRes = await sendProviderUpstream(req, body, provider, path, credentials, track);
-  if (provider === providerLib.PROVIDER_AGY && credentials && upstreamRes.statusCode === 401) {
+  if (retryable && credentials && upstreamRes.statusCode === 401) {
     upstreamRes.resume();
     credentials = await providerCredentials(provider, { refused: true });
     upstreamRes = await sendProviderUpstream(req, body, provider, path, credentials, track);
@@ -178,8 +220,10 @@ async function handleProviderUpgrade(req, socket, head) {
   if (provider !== providerLib.PROVIDER_CODEX) { socket.destroy(); return; }
   try {
     const credentials = await providerCredentials(provider);
+    if (socket.destroyed) return;
     const tls = require('tls');
     const upstream = tls.connect({ host: providerLib.UPSTREAM_HOST[provider], port: 443, servername: providerLib.UPSTREAM_HOST[provider] }, () => {
+      if (socket.destroyed) { upstream.destroy(); return; }
       const headers = providerLib.providerUpstreamHeaders(req.headers, provider, credentials, 0, ['proxy-connection', 'proxy-authorization']);
       const lines = Object.entries(headers).map(([k, v]) => `${k}: ${v}`);
       upstream.write(`${req.method} ${path} HTTP/1.1\r\n${lines.join('\r\n')}\r\n\r\n`);
@@ -188,6 +232,7 @@ async function handleProviderUpgrade(req, socket, head) {
       socket.pipe(upstream);
     });
     upstream.on('error', () => socket.destroy());
+    upstream.on('close', () => socket.destroy());
     socket.on('error', () => upstream.destroy());
     socket.on('close', () => upstream.destroy());
   } catch { socket.destroy(); }
@@ -199,28 +244,30 @@ async function handleRequest(req, res) {
   res.on('close', () => { if (upstream && !res.writableFinished) upstream.destroy(); });
   const track = (r) => { upstream = r; };
   try {
-    const body = await readBody(req);
     const routed = providerLib.splitProviderPath(req.url);
     if (routed.provider === providerLib.ROUTE_CHATGPT) {
+      const body = await readBody(req);
       await handleChatgptRequest(req, res, body, routed.path, { track, credentials: providers.activeCodexCredentials });
       return;
     }
     if (routed.provider) {
-      await handleProviderRequest(req, res, body, routed.provider, routed.path, track);
+      await handleProviderRequest(req, res, routed.provider, routed.path, track);
       return;
     }
     const metered = lib.splitMeteredPath(req.url);
     if (metered.accountId) {
-      await handleMeteredRequest(req, res, body, metered.accountId, metered.path, track);
+      await handleMeteredRequest(req, res, metered.accountId, metered.path, track);
       return;
     }
     const account = accounts.activeAccount();
     // An API-key account has no login to lend: sessions still on the proxy keep
     // their own until they restart onto the key (see planAccountMove).
     const swapsLogin = !isApiKeyAccount(account) && lib.carriesClaudeLogin(req.headers);
+    const retryable = swapsLogin && canBufferForRetry(req);
+    const body = retryable ? await readBody(req) : null;
     let token = swapsLogin ? await loginTokenFor(account) : null;
     let upstreamRes = await sendUpstream(req, body, token, track);
-    if (token && lib.isLoginRefused(upstreamRes.statusCode)) {
+    if (retryable && token && lib.isLoginRefused(upstreamRes.statusCode)) {
       upstreamRes.resume();
       token = await loginTokenFor(account, { refusedToken: token });
       // Still no usable login: let the session's own go through rather than fail.
@@ -238,6 +285,7 @@ async function handleRequest(req, res) {
 }
 
 let started = null;
+let proxyServer = null;
 
 // The proxy's port, starting it on first use; null when it can't listen, in which
 // case sessions spawn talking to Anthropic directly and switching restarts them.
@@ -245,6 +293,7 @@ function ensureAccountProxy() {
   if (!started) {
     started = new Promise((resolve) => {
       const server = http.createServer((req, res) => { handleRequest(req, res); });
+      proxyServer = server;
       // Streams can idle for minutes while the model thinks; never time them out.
       server.on('upgrade', (req, socket, head) => { handleProviderUpgrade(req, socket, head); });
       server.requestTimeout = 0;
@@ -252,6 +301,7 @@ function ensureAccountProxy() {
       server.keepAliveTimeout = 60 * 1000;
       server.on('error', (err) => {
         console.warn('[account-proxy] could not start:', err.message);
+        if (proxyServer === server) proxyServer = null;
         started = null;
         resolve(null);
       });
@@ -261,7 +311,14 @@ function ensureAccountProxy() {
   return started;
 }
 
+function stopAccountProxy() {
+  started = null;
+  if (!proxyServer) return;
+  try { proxyServer.close(); } catch { /* already closing */ }
+  proxyServer = null;
+}
+
 // A switch makes the next request read the new account's login fresh.
 accounts.onActiveAccountChanged(() => loginCache.clear());
 
-module.exports = { ensureAccountProxy };
+module.exports = { ensureAccountProxy, stopAccountProxy };

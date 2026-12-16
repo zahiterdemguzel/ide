@@ -860,6 +860,10 @@ class LspConnection {
       if (doc.connection === this) doc.connection = null;
     }
     this.docs.clear();
+    this.registrations.clear();
+    this.semanticTokensChanged.dispose();
+    this.codeLensesChanged.dispose();
+    this.inlayHintsChanged.dispose();
     if (![...connections.values()].some((c) => c.owner === this.owner)) clearOwnerDiagnostics(this.owner);
   }
 

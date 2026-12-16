@@ -26,11 +26,13 @@ let hoverDecos = null;
 let gitDecos = null;
 let blameDecos = null;
 
+const HEAD_TEXT_CACHE_MAX = 30;
 const headTextCache = new Map(); // file -> committed text (or null for untracked/new)
 let gitTimer = null;
 let blameTimer = null;
 let blameRequest = 0;
 let lastBlameKey = ''; // file + buffer version + line of the blame on screen
+let lastHoverLine = 0;
 
 export function initGutter(monacoNs, editorInstance, hostCallbacks) {
   monaco = monacoNs;
@@ -56,17 +58,23 @@ export function initGutter(monacoNs, editorInstance, hostCallbacks) {
   // VS Code's faint "click to add a breakpoint here" dot.
   editor.onMouseMove((e) => {
     const line = current && e.target.type === MouseTargetType.GUTTER_GLYPH_MARGIN ? e.target.position.lineNumber : 0;
+    if (line === lastHoverLine) return;
+    lastHoverLine = line;
     const hasBreakpoint = line && getBreakpoints(current.doc.file).some((bp) => bp.line === line);
     hoverDecos.set(line && !hasBreakpoint
       ? [{ range: new monaco.Range(line, 1, line, 1), options: { glyphMarginClassName: 'bp-glyph bp-hint' } }]
       : []);
   });
-  editor.onMouseLeave(() => hoverDecos.clear());
+  editor.onMouseLeave(() => {
+    if (!lastHoverLine) return;
+    lastHoverLine = 0;
+    hoverDecos.clear();
+  });
 
   editor.onDidChangeCursorPosition(() => scheduleBlame());
   onDebugDecorationsChanged(() => {
     if (!current) return;
-    current.doc.breakpointBase = current.doc.model.getValue();
+    lastHoverLine = 0;
     paintBreakpoints();
     paintExec();
   });
@@ -75,11 +83,11 @@ export function initGutter(monacoNs, editorInstance, hostCallbacks) {
 // The editor switched to `doc` (or to nothing).
 export function showGutterFor(doc) {
   current = doc ? { doc } : null;
+  lastHoverLine = 0;
   hoverDecos.clear();
   blameDecos.clear();
   lastBlameKey = '';
   if (!doc) { breakpointDecos.clear(); execDecos.clear(); gitDecos.clear(); return; }
-  doc.breakpointBase = getBreakpoints(doc.file).length ? doc.model.getValue() : null;
   paintBreakpoints();
   paintExec();
   refreshGitBaseline(doc.file);
@@ -87,17 +95,24 @@ export function showGutterFor(doc) {
 }
 
 // Called on every content change of the shown doc.
-export function onContentChanged(doc) {
+export function onContentChanged(doc, event) {
   if (!current || current.doc !== doc) return;
-  // Breakpoints ride along with their lines (describeEdit/shiftBreakpoints in
-  // breakpoints-model.js work on before/after text, so we only keep a copy of
-  // the text while the file actually has breakpoints).
-  if (getBreakpoints(doc.file).length) {
-    const after = doc.model.getValue();
-    applyEditToBreakpoints(doc.file, doc.breakpointBase ?? after, after);
-    doc.breakpointBase = after;
-  } else {
-    doc.breakpointBase = null;
+  // Breakpoints ride along with their lines using Monaco's incremental change
+  // deltas instead of copying/diffing the full buffer on every keystroke.
+  if (event && event.changes && getBreakpoints(doc.file).length) {
+    for (const change of event.changes) {
+      const oldLines = change.range.endLineNumber - change.range.startLineNumber;
+      let newLines = 0;
+      for (let i = 0; i < change.text.length; i++) if (change.text.charCodeAt(i) === 10) newLines++;
+      const delta = newLines - oldLines;
+      if (!delta) continue;
+      const line = change.range.startLineNumber;
+      const atLineStart = change.range.startColumn === 1;
+      const prefix = '\n'.repeat(Math.max(0, line - 1)) + (atLineStart ? '' : 'x');
+      const before = delta < 0 ? prefix + '\n'.repeat(-delta) + 'a' : prefix + 'a';
+      const after = delta > 0 ? prefix + '\n'.repeat(delta) + 'b' : prefix + 'b';
+      applyEditToBreakpoints(doc.file, before, after);
+    }
   }
   clearTimeout(gitTimer);
   gitTimer = setTimeout(paintGit, 250);
@@ -138,10 +153,26 @@ function paintExec() {
 
 // ── Git change markers ──────────────────────────────────────────────────────
 
+function cacheHeadText(file, text) {
+  headTextCache.delete(file);
+  headTextCache.set(file, text);
+  if (headTextCache.size > HEAD_TEXT_CACHE_MAX) {
+    headTextCache.delete(headTextCache.keys().next().value);
+  }
+}
+
+export function evictGitBaseline(file) {
+  headTextCache.delete(file);
+}
+
 async function refreshGitBaseline(file) {
-  if (!headTextCache.has(file)) {
+  if (headTextCache.has(file)) {
+    const existing = headTextCache.get(file);
+    headTextCache.delete(file);
+    headTextCache.set(file, existing);
+  } else {
     const r = file.startsWith('/') || /^[A-Za-z]:/.test(file) ? null : await window.api.gitHeadText(file);
-    headTextCache.set(file, r && r.ok ? r.text : null);
+    cacheHeadText(file, r && r.ok ? r.text : null);
   }
   paintGit();
 }

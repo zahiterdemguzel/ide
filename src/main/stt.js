@@ -31,6 +31,8 @@ const { createGpuEngine } = require('./stt-gpu');
 
 const TAIL_PADDING = Math.round(SAMPLE_RATE * TAIL_PADDING_SECONDS);
 const LEAD_PADDING = Math.round(SAMPLE_RATE * LEAD_PADDING_SECONDS);
+const IDLE_RELEASE_MS = 5 * 60 * 1000;
+const CLIP_IDLE_RELEASE_MS = 60 * 1000;
 
 let sherpa = null;      // the native module, loaded on first use
 let loadError = null;   // why it couldn't load (reported as unavailable, not thrown)
@@ -42,10 +44,30 @@ let engine = null;      // ENGINE_GPU or ENGINE_CPU: which one the loaded recogn
 let gpu = null;         // the whisper.cpp sidecar when the GPU engine is in use
 let vad = null;
 let vadEngine = null;   // the engine `vad` was tuned for (see vadConfigFor)
+let clipVad = null;
+let clipVadEngine = null;
+let idleTimer = null;
 let captureContext = { text: '' }; // what this capture has said so far, the next phrase's prompt
 let target = null;      // the session id the current capture is dictating into
 let targetLanguage = null; // the spoken-language setting that capture was started with
 let audioErrorReported = false; // report a broken audio path once, not per chunk
+
+function clearIdleTimer() {
+  if (idleTimer) {
+    clearTimeout(idleTimer);
+    idleTimer = null;
+  }
+}
+
+function scheduleIdleRelease(ms = IDLE_RELEASE_MS) {
+  clearIdleTimer();
+  if (target || !recognizer) return;
+  idleTimer = setTimeout(() => {
+    idleTimer = null;
+    if (!target && activeDecodes.size === 0) stopStt();
+  }, ms);
+  if (idleTimer.unref) idleTimer.unref();
+}
 
 // The addon is not reentrant, so decodes run strictly one at a time. A limiter
 // rather than a hand-rolled promise chain: each task settles on its own promise, so
@@ -236,10 +258,19 @@ function popSegments(v, into) {
   }
 }
 
-// A whole recorded clip cut into phrases, with a VAD of its own so a clip from the
-// phone can't disturb a live desktop capture's segmenter mid-phrase.
+function ensureClipVad() {
+  if (!clipVad || clipVadEngine !== engine) {
+    clipVad = createVad();
+    clipVadEngine = engine;
+  }
+  clipVad.reset();
+  return clipVad;
+}
+
+// A whole recorded clip cut into phrases, with a dedicated reusable VAD so a clip
+// from the phone can't disturb a live desktop capture's segmenter mid-phrase.
 function clipSegments(samples) {
-  const v = createVad();
+  const v = ensureClipVad();
   const segments = [];
   const window = vadConfigFor(engine).windowSize;
   for (let at = 0; at < samples.length; at += window) {
@@ -327,8 +358,10 @@ bridge.handle('stt-status', async () => {
 // hover, where it would swallow the opening words of the first phrase.
 bridge.handle('stt-warm', async (_e, { modelId } = {}) => {
   try {
+    clearIdleTimer();
     await ensureRecognizer(pickModelId(modelId));
     ensureVad();
+    scheduleIdleRelease(IDLE_RELEASE_MS);
     return { ok: true };
   } catch (err) {
     console.error('[voice] warm failed:', err && err.message);
@@ -382,6 +415,7 @@ function previewSpeech(samples) {
 
 bridge.handle('stt-start', async (_e, { sessionId, modelId, language } = {}) => {
   try {
+    clearIdleTimer();
     const id = pickModelId(modelId);
     const lang = pickLanguage(language);
     await ensureRecognizer(id);
@@ -434,6 +468,8 @@ bridge.on('stt-audio', (_e, samples) => {
 // { error } when this machine can't transcribe (no model installed), which the phone
 // answers by falling back to its own transcript.
 bridge.handle('stt-transcribe-clip', async (_e, { clips, language } = {}) => {
+  const wasLoaded = !!recognizer;
+  clearIdleTimer();
   try {
     if (!Array.isArray(clips) || !clips.length) return { text: '' };
     const samples = concatSamples(clips.map((b64) => wavToSamples(Buffer.from(String(b64), 'base64'))));
@@ -457,6 +493,8 @@ bridge.handle('stt-transcribe-clip', async (_e, { clips, language } = {}) => {
   } catch (err) {
     console.error('[voice] clip transcription failed:', err && err.message);
     return { error: err && err.message ? err.message : String(err) };
+  } finally {
+    if (!target) scheduleIdleRelease(wasLoaded ? IDLE_RELEASE_MS : CLIP_IDLE_RELEASE_MS);
   }
 });
 
@@ -466,13 +504,22 @@ bridge.handle('stt-transcribe-clip', async (_e, { clips, language } = {}) => {
 function stopCapture() {
   rowPreview = null;
   const stopping = target;
-  if (!vad) { target = null; return Promise.resolve(); }
+  if (!vad) {
+    target = null;
+    scheduleIdleRelease(IDLE_RELEASE_MS);
+    return Promise.resolve();
+  }
   try { vad.flush(); drain(); } catch (err) { console.error('[voice] flush failed:', err && err.message); }
   // Queued behind the flushed phrase's decode, so it still sees the session it was
   // captured for; the limiter runs tasks FIFO. Only clears the target it stopped:
   // a capture armed meanwhile (dictation handing over to the New session hold)
   // must not be cut off by the previous one's late stop.
-  return decodeQueue(() => { if (target === stopping) target = null; });
+  return decodeQueue(() => {
+    if (target === stopping) {
+      target = null;
+      scheduleIdleRelease(IDLE_RELEASE_MS);
+    }
+  });
 }
 bridge.on('stt-stop', () => { stopCapture(); });
 
@@ -486,10 +533,13 @@ bridge.handle('stt-finish', async () => {
 // Free the weights (hundreds of MB of RAM) when voice input is switched off, and
 // on quit.
 function stopStt() {
+  clearIdleTimer();
   rowPreview = null;
   target = null;
   vad = null;
   vadEngine = null;
+  clipVad = null;
+  clipVadEngine = null;
   if (gpu) gpu.stop();
   gpu = null;
   engine = null;

@@ -3,7 +3,7 @@
 // (xterm from CDN — the phone has internet even when the desktop link is LAN).
 // The parent owns the wire: it feeds output in via the ref's write(), and gets
 // keystrokes/resizes back as callbacks.
-import React, { forwardRef, useImperativeHandle, useRef } from 'react';
+import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useRef } from 'react';
 import { Platform, StyleSheet } from 'react-native';
 import { WebView } from 'react-native-webview';
 
@@ -44,7 +44,7 @@ const TERMINAL_HTML = `<!doctype html><html><head>
   // moment it arrived, and raising main's cap would look like it did nothing. This is
   // sized well above main's 1M chars can produce at phone width, so main's cap — the one
   // that is actually a decision — stays the only thing that truncates the scrollback.
-  const term = new Terminal({ fontSize: 12, theme: { background: '#1e1e1e' }, scrollback: 100000 });
+  const term = new Terminal({ fontSize: 12, theme: { background: '#1e1e1e' }, scrollback: 5000 });
   const fit = new FitAddon.FitAddon();
   term.loadAddon(fit);
   const host = document.getElementById('t');
@@ -91,7 +91,12 @@ const TERMINAL_HTML = `<!doctype html><html><head>
   });
   post({ t: 'resize', cols: term.cols, rows: term.rows });
   // RN injects output via window.__write(base64) — base64 survives quoting.
-  window.__write = (b64) => term.write(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)));
+  window.__write = (b64) => {
+    const bin = atob(b64);
+    const u8 = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+    term.write(u8);
+  };
 
   // --- Select & copy ---------------------------------------------------------
   // Select mode swaps in #sel: the same text, as plain selectable DOM. Selecting
@@ -232,6 +237,11 @@ export const TERMINAL_BG = '#1e1e1e';
 // slice the replay so a long scrollback doesn't become one enormous eval.
 const WRITE_CHUNK = 60_000;
 
+const TERMINAL_SOURCE = {
+  html: TERMINAL_HTML,
+  baseUrl: Platform.OS === 'android' ? 'https://localhost' : undefined,
+};
+
 export type XtermHandle = {
   write: (data: string) => void;
   copy: () => void;
@@ -258,13 +268,30 @@ export default forwardRef<XtermHandle, Props>(function XtermWebView(
 ) {
   const web = useRef<WebView>(null);
   const ready = useRef(false);
+  const writeBuf = useRef<string[]>([]);
+  const rafId = useRef<number | null>(null);
+
+  const flushWrites = useCallback(() => {
+    rafId.current = null;
+    if (!writeBuf.current.length) return;
+    const data = writeBuf.current.join('');
+    writeBuf.current = [];
+    for (let i = 0; i < data.length; i += WRITE_CHUNK) {
+      const b64 = toBase64(data.slice(i, i + WRITE_CHUNK));
+      web.current?.injectJavaScript(`window.__write("${b64}"); true;`);
+    }
+  }, []);
+
+  useEffect(() => () => {
+    if (rafId.current !== null) cancelAnimationFrame(rafId.current);
+    writeBuf.current = [];
+  }, []);
 
   useImperativeHandle(ref, () => ({
     write(data: string) {
-      for (let i = 0; i < data.length; i += WRITE_CHUNK) {
-        const b64 = toBase64(data.slice(i, i + WRITE_CHUNK));
-        web.current?.injectJavaScript(`window.__write("${b64}"); true;`);
-      }
+      if (!data) return;
+      writeBuf.current.push(data);
+      if (rafId.current === null) rafId.current = requestAnimationFrame(flushWrites);
     },
     copy() {
       web.current?.injectJavaScript('window.__copy(); true;');
@@ -280,12 +307,12 @@ export default forwardRef<XtermHandle, Props>(function XtermWebView(
     toBottom() {
       web.current?.injectJavaScript('window.__toBottom(); true;');
     },
-  }), []);
+  }), [flushWrites]);
 
   return (
     <WebView
       ref={web}
-      source={{ html: TERMINAL_HTML, baseUrl: Platform.OS === 'android' ? 'https://localhost' : undefined }}
+      source={TERMINAL_SOURCE}
       originWhitelist={['*']}
       onMessage={(e) => {
         const msg = JSON.parse(e.nativeEvent.data);

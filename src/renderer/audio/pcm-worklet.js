@@ -39,8 +39,9 @@ class PcmWorklet extends AudioWorkletProcessor {
       this.filled += take;
       offset += take;
       if (this.filled === BATCH) {
-        // Copy: the buffer is reused, and the receiver holds it across a tick.
-        this.port.postMessage(this.buffer.slice(0));
+        // Copy: the buffer is reused, and transfer ownership to avoid a second copy.
+        const out = this.buffer.slice(0);
+        this.port.postMessage(out, [out.buffer]);
         this.filled = 0;
       }
     }

@@ -6,7 +6,7 @@ const bridge = require('./remote-bridge');
 const { execFile } = require('child_process');
 const { getRepoPath } = require('./repo');
 const { runCommitModel } = require('./commit-model');
-const { reconcileSmartCommitPlan, parseBlamePorcelain, ignorePattern, appendIgnoreLine, parsePorcelain, parseStatusBranch, parseLog, markPushed, markIncoming, filterCommits, pageCommits, parseStashList, pullNeedsMerge, pullBlockedByLocalChanges, isIndexLockError, autoResolveStrategy, pushNeedsMerge, mergeHitConflicts, parseBranches, orderBranchesByUsage, firstUrl } = require('./git-parse');
+const { reconcileSmartCommitPlan, parseBlamePorcelain, ignorePattern, appendIgnoreLine, parsePorcelain, parsePorcelainV2, parseLog, markPushed, markIncoming, filterCommits, pageCommits, parseStashList, pullNeedsMerge, pullBlockedByLocalChanges, isIndexLockError, autoResolveStrategy, pushNeedsMerge, mergeHitConflicts, parseBranches, orderBranchesByUsage, firstUrl } = require('./git-parse');
 const { commitMessagePrompt, cleanCommitMessage } = require('./commit-msg');
 const { validateRepoName, ghCreateArgs } = require('./repo-create');
 const { createLimiter } = require('./concurrency');
@@ -72,19 +72,14 @@ function gitExec(args, opts = {}) {
 // meaningfully nor clear, and it reappears after every refresh; the fix always
 // lives in the submodule's own repo, not here. So drop submodule rows entirely.
 const STATUS_ARGS = ['status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=all'];
+const STATUS_V2_ARGS = ['status', '--porcelain=v2', '--branch', '--untracked-files=all', '--ignore-submodules=all'];
 
 async function gitStatus() {
-  // The pane polls this every few seconds, so `--branch` folds branch and
-  // ahead/behind into the same spawn rather than three more.
-  const r = await git([...STATUS_ARGS, '--branch']);
+  // The pane polls this every few seconds, so `--porcelain=v2 --branch` folds
+  // branch, ahead/behind, and HEAD oid into a single git spawn.
+  const r = await git(STATUS_V2_ARGS);
   if (!r.ok) return { ok: false, error: r.stderr, staged: [], unstaged: [], conflicts: [] };
-  const { staged, unstaged, conflicts } = parsePorcelain(r.stdout);
-  const { branch, ahead, behind } = parseStatusBranch(r.stdout);
-  // `head` feeds the pane's state signature: a per-session commit can land
-  // without changing the porcelain lists or `ahead` (a repo with no upstream
-  // always reports 0), and the gate would then skip the rebuild and keep rows
-  // whose staged/untracked flags no longer match the new HEAD.
-  const head = await headSha();
+  const { staged, unstaged, conflicts, branch, ahead, behind, head } = parsePorcelainV2(r.stdout);
   return { ok: true, staged, unstaged, conflicts, repo: getRepoPath(), ahead, behind, branch, head };
 }
 
@@ -313,7 +308,14 @@ function dropSmartCommitSnapshot(token) {
   const snapshot = smartCommitSnapshots.get(token);
   if (!snapshot) return;
   smartCommitSnapshots.delete(token);
-  fs.rmSync(snapshot.dir, { recursive: true, force: true });
+  fs.promises.rm(snapshot.dir, { recursive: true, force: true }).catch(() => {});
+}
+
+function cleanupGitTemps() {
+  for (const snapshot of smartCommitSnapshots.values()) {
+    try { fs.rmSync(snapshot.dir, { recursive: true, force: true }); } catch { /* already gone */ }
+  }
+  smartCommitSnapshots.clear();
 }
 
 function pruneSmartCommitSnapshots() {
@@ -334,17 +336,18 @@ async function smartCommitPlan() {
   const files = [...new Set([...parsed.staged, ...parsed.unstaged].map((it) => it.file))];
   if (!files.length) return { ok: false, stderr: 'There are no changes to commit.' };
   const head = await headSha();
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ide-smart-commit-'));
+  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'ide-smart-commit-'));
   const index = path.join(dir, 'snapshot-index');
   const env = { ...process.env, GIT_INDEX_FILE: index };
+  const rmDir = () => fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
   const originalIndexTree = await git(['write-tree']);
-  if (!originalIndexTree.ok) { fs.rmSync(dir, { recursive: true, force: true }); return { ok: false, stderr: originalIndexTree.stderr }; }
+  if (!originalIndexTree.ok) { await rmDir(); return { ok: false, stderr: originalIndexTree.stderr }; }
   const read = await git(head ? ['read-tree', 'HEAD'] : ['read-tree', '--empty'], { env });
-  if (!read.ok) { fs.rmSync(dir, { recursive: true, force: true }); return { ok: false, stderr: read.stderr }; }
+  if (!read.ok) { await rmDir(); return { ok: false, stderr: read.stderr }; }
   const add = await git(['add', '-A', '--', ...files.map((file) => `:(literal)${file}`)], { env });
-  if (!add.ok) { fs.rmSync(dir, { recursive: true, force: true }); return { ok: false, stderr: add.stderr }; }
+  if (!add.ok) { await rmDir(); return { ok: false, stderr: add.stderr }; }
   const tree = await git(['write-tree'], { env });
-  if (!tree.ok) { fs.rmSync(dir, { recursive: true, force: true }); return { ok: false, stderr: tree.stderr }; }
+  if (!tree.ok) { await rmDir(); return { ok: false, stderr: tree.stderr }; }
   const diff = await git(['diff', '--cached', ...(head ? ['HEAD'] : [])], { env });
   const token = crypto.randomBytes(18).toString('hex');
   smartCommitSnapshots.set(token, { dir, tree: tree.stdout.trim(), head, files, originalIndexTree: originalIndexTree.stdout.trim(), created: Date.now() });
@@ -733,11 +736,12 @@ const STALE_LOCK_AGE_MS = 30000;
 
 // A crashed git leaves index.lock behind forever. Only a lock that has sat
 // untouched for 30s is treated as stale; a live holder rewrites it far sooner.
-function removeStaleIndexLock() {
+async function removeStaleIndexLock() {
   const lockPath = path.join(getRepoPath() || '', '.git', 'index.lock');
   try {
-    if (Date.now() - fs.statSync(lockPath).mtimeMs < STALE_LOCK_AGE_MS) return false;
-    fs.unlinkSync(lockPath);
+    const st = await fs.promises.stat(lockPath);
+    if (Date.now() - st.mtimeMs < STALE_LOCK_AGE_MS) return false;
+    await fs.promises.unlink(lockPath);
     return true;
   } catch { return false; }
 }
@@ -748,7 +752,7 @@ async function gitRetryingIndexLock(args, opts) {
     await new Promise((resolve) => setTimeout(resolve, INDEX_LOCK_WAIT_MS));
     result = await git(args, opts);
   }
-  if (!result.ok && isIndexLockError(result.stderr) && removeStaleIndexLock()) result = await git(args, opts);
+  if (!result.ok && isIndexLockError(result.stderr) && await removeStaleIndexLock()) result = await git(args, opts);
   return result;
 }
 
@@ -798,18 +802,20 @@ async function takeIncomingVersion(file) {
 async function unionMergeFile(file) {
   const stage = async (n) => { const r = await git(['show', `:${n}:${file}`]); return r.ok ? r.stdout : ''; };
   const [base, ours, theirs] = [await stage(1), await stage(2), await stage(3)];
-  const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'ide-union-'));
+  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'ide-union-'));
   try {
     const paths = { base: path.join(dir, 'base'), ours: path.join(dir, 'ours'), theirs: path.join(dir, 'theirs') };
-    fs.writeFileSync(paths.base, base);
-    fs.writeFileSync(paths.ours, ours);
-    fs.writeFileSync(paths.theirs, theirs);
+    await Promise.all([
+      fs.promises.writeFile(paths.base, base),
+      fs.promises.writeFile(paths.ours, ours),
+      fs.promises.writeFile(paths.theirs, theirs),
+    ]);
     const merged = await git(['merge-file', '--union', '-p', paths.ours, paths.base, paths.theirs]);
     if (!merged.ok) return false;
-    fs.writeFileSync(path.join(getRepoPath(), file), merged.stdout);
+    await fs.promises.writeFile(path.join(getRepoPath(), file), merged.stdout);
     return (await git(['add', '--', file])).ok;
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 }
 
@@ -817,4 +823,4 @@ async function unionMergeFile(file) {
 // (conflict resolution, or a merge git refused to start) to a Claude session.
 bridge.handle('git-pull', () => pullFromUpstream());
 
-module.exports = { git, gitStatus, isRepo, repoWrite };
+module.exports = { git, gitStatus, isRepo, repoWrite, cleanupGitTemps };

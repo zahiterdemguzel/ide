@@ -5,7 +5,7 @@ import { base64ToArrayBuffer, arrayBufferToBase64 } from '../../shared/base64.js
 import { ADJUSTMENTS, DEFAULTS, isNeutral, applyAdjustments } from '../../shared/adjust-ops.js';
 import { enumerateTextures } from '../../shared/model-textures.js';
 import {
-  createViewer, loadModel, frameObject,
+  createViewer, loadModel, frameObject, disposeScene,
   applyColliderWireframe, addEmptyMarkers, buildHierarchy,
   isPrimitiveGroup, isMeshPrimitive, isBoxProxy, copyPrimitiveTags,
 } from './model-scene.js';
@@ -53,12 +53,13 @@ export function renderModelEditor(file, base64, ext, body, tools, registerCleanu
   // the world/parent frame — the expected behaviour when editing a single part.
   gizmo.setSpace('local');
   scene.add(gizmo.getHelper());
-  gizmo.addEventListener('dragging-changed', (e) => { controls.enabled = !e.value; });
+  gizmo.addEventListener('dragging-changed', (e) => { controls.enabled = !e.value; viewer.invalidate(); });
+  gizmo.addEventListener('change', () => viewer.invalidate());
 
   // One undo entry per gizmo gesture: snapshot on press, compare on release.
   let dragObj = null, dragBefore = null;
   const snapXform = (o) => ({ position: o.position.clone(), quaternion: o.quaternion.clone(), scale: o.scale.clone() });
-  const applyXform = (o, s) => { o.position.copy(s.position); o.quaternion.copy(s.quaternion); o.scale.copy(s.scale); };
+  const applyXform = (o, s) => { o.position.copy(s.position); o.quaternion.copy(s.quaternion); o.scale.copy(s.scale); viewer.invalidate(); };
   const sameXform = (a, b) => a.position.equals(b.position) && a.quaternion.equals(b.quaternion) && a.scale.equals(b.scale);
   gizmo.addEventListener('mouseDown', () => {
     // A running clip writes the animated transforms every frame, which would
@@ -82,6 +83,7 @@ export function renderModelEditor(file, base64, ext, body, tools, registerCleanu
   const setMode = (mode) => {
     gizmo.setMode(mode);
     for (const m in modeButtons) modeButtons[m].classList.toggle('on', m === mode);
+    viewer.invalidate();
   };
 
   // --- edit dock (built once, populated as selection changes) ---
@@ -135,7 +137,7 @@ export function renderModelEditor(file, base64, ext, body, tools, registerCleanu
 
   // Material section: base color / metalness / roughness / emissive of the
   // selected mesh's material (first slot for a multi-material mesh).
-  const matUI = buildMaterialSection(section('Material'), pushCommand, () => matState).controls;
+  const matUI = buildMaterialSection(section('Material'), pushCommand, () => matState, viewer.invalidate).controls;
   let matState = null; // { material }
 
   // Texture section: pick a base-color texture and adjust it like the image editor.
@@ -196,6 +198,7 @@ export function renderModelEditor(file, base64, ext, body, tools, registerCleanu
       e.texture.image = e.editCanvas;
     }
     e.texture.needsUpdate = true;
+    viewer.invalidate();
   };
 
   // Commit a texture-adjust gesture (slider release / reset) as one undo entry,
@@ -227,6 +230,7 @@ export function renderModelEditor(file, base64, ext, body, tools, registerCleanu
       e.texture.image = e.editCanvas;
     }
     e.texture.needsUpdate = true;
+    viewer.invalidate();
   };
   const syncTexSliders = () => {
     const v = currentEntry ? currentEntry.values : DEFAULTS;
@@ -303,9 +307,10 @@ export function renderModelEditor(file, base64, ext, body, tools, registerCleanu
     const mat = meshForMat && (Array.isArray(meshForMat.material) ? meshForMat.material[0] : meshForMat.material);
     matState = mat && mat.color ? { material: mat } : null;
     matUI.bind(matState ? matState.material : null);
+    viewer.invalidate();
   };
 
-  const reselect = (obj) => { outliner.rebuild(); if (obj) outliner.selectObject(obj); updateSelection(outliner.getSelected()); refreshTextureList(); };
+  const reselect = (obj) => { outliner.rebuild(); if (obj) outliner.selectObject(obj); updateSelection(outliner.getSelected()); refreshTextureList(); viewer.invalidate(); };
 
   const duplicateSelected = () => {
     const obj = outliner.getSelected();
@@ -385,7 +390,9 @@ export function renderModelEditor(file, base64, ext, body, tools, registerCleanu
   renderer.domElement.addEventListener('pointerup', onPointerUp);
 
   // --- load the model and wire everything up ---
+  let disposed = false;
   const onLoaded = (object) => {
+    if (disposed) { disposeScene(object); return; }
     modelRoot = object;
     // A framing pivot absorbs frameObject's recentring offset so the exported
     // model root keeps its own (pristine) transform — only user/gizmo edits change it.
@@ -399,15 +406,17 @@ export function renderModelEditor(file, base64, ext, body, tools, registerCleanu
       editable: true,
       onSelect: updateSelection,
       onReparent: reparent,
+      onChange: viewer.invalidate,
     });
     refreshTextureList();
     updateSelection(null);
     setMode('translate');
-    anim = createAnimationBar(object, viewer.wrap, viewer.addUpdate);
+    anim = createAnimationBar(object, viewer.wrap, viewer.addUpdate, viewer.setAnimating, viewer.invalidate);
     viewer.resize();
     viewer.start();
   };
   const onError = (e) => {
+    if (disposed) return;
     viewer.wrap.classList.add('model-err');
     viewer.wrap.textContent = 'Could not load model: ' + (e && e.message ? e.message : e);
   };
@@ -473,10 +482,22 @@ export function renderModelEditor(file, base64, ext, body, tools, registerCleanu
 
   refreshSave();
   registerCleanup(() => {
+    disposed = true;
     cancelAnimationFrame(texRaf);
     document.removeEventListener('keydown', onKey, true);
     renderer.domElement.removeEventListener('pointerdown', onPointerDown);
     renderer.domElement.removeEventListener('pointerup', onPointerUp);
+    for (const e of textureEntries) {
+      if (e.originalImage && typeof e.originalImage.close === 'function') {
+        try { e.originalImage.close(); } catch { /* ignore already-closed bitmap */ }
+      }
+      if (e.editCanvas) { e.editCanvas.width = 0; e.editCanvas.height = 0; }
+      e.srcData = null; e.out = null; e.editCtx = null; e.originalImage = null;
+    }
+    textureEntries = [];
+    currentEntry = null;
+    undoStack.length = 0;
+    redoStack.length = 0;
     anim?.dispose();
     gizmo.detach();
     scene.remove(gizmo.getHelper());
@@ -489,7 +510,7 @@ export function renderModelEditor(file, base64, ext, body, tools, registerCleanu
 // Returns `{ body, controls }` where `controls.bind(material|null)` re-points the
 // inputs at a material (hiding the section when none / not a standard material).
 // `getState()` exposes the current `{ material }` so undo/redo can re-sync inputs.
-function buildMaterialSection(body, pushCommand, getState) {
+function buildMaterialSection(body, pushCommand, getState, invalidate) {
   const empty = document.createElement('div');
   empty.className = 'model-edit-empty';
   empty.textContent = 'Select a mesh to edit its material';
@@ -510,6 +531,7 @@ function buildMaterialSection(body, pushCommand, getState) {
     if (s.metalness !== null && typeof m.metalness === 'number') m.metalness = s.metalness;
     if (s.roughness !== null && typeof m.roughness === 'number') m.roughness = s.roughness;
     m.needsUpdate = true;
+    invalidate?.();
   };
 
   let material = null, committed = null;
@@ -529,12 +551,12 @@ function buildMaterialSection(body, pushCommand, getState) {
 
   const colorInput = document.createElement('input');
   colorInput.type = 'color'; colorInput.className = 'asset-picker';
-  colorInput.addEventListener('input', () => { if (material) { material.color.set(colorInput.value); material.needsUpdate = true; } });
+  colorInput.addEventListener('input', () => { if (material) { material.color.set(colorInput.value); material.needsUpdate = true; invalidate?.(); } });
   colorInput.addEventListener('change', commit);
 
   const emissiveInput = document.createElement('input');
   emissiveInput.type = 'color'; emissiveInput.className = 'asset-picker';
-  emissiveInput.addEventListener('input', () => { if (material && material.emissive) { material.emissive.set(emissiveInput.value); material.needsUpdate = true; } });
+  emissiveInput.addEventListener('input', () => { if (material && material.emissive) { material.emissive.set(emissiveInput.value); material.needsUpdate = true; invalidate?.(); } });
   emissiveInput.addEventListener('change', commit);
 
   const colorRow = matRow('Color', colorInput);
@@ -546,7 +568,7 @@ function buildMaterialSection(body, pushCommand, getState) {
     const slider = document.createElement('input');
     slider.type = 'range'; slider.min = '0'; slider.max = '100'; slider.value = '0'; slider.className = 'adjust-slider';
     const val = document.createElement('span'); val.className = 'adjust-val'; val.textContent = '0';
-    slider.addEventListener('input', () => { const n = Number(slider.value) / 100; val.textContent = n.toFixed(2); if (material) { set(material, n); material.needsUpdate = true; } });
+    slider.addEventListener('input', () => { const n = Number(slider.value) / 100; val.textContent = n.toFixed(2); if (material) { set(material, n); material.needsUpdate = true; invalidate?.(); } });
     slider.addEventListener('change', commit);
     row.append(name, slider, val);
     return { row, slider, val };

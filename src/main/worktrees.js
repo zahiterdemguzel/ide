@@ -4,10 +4,13 @@ const fs = require('fs');
 const { git, repoWrite } = require('./git');
 const { getMainRepoPath, onRepoChange } = require('./repo');
 const { sendToRenderer } = require('./window');
+const { createLimiter } = require('./concurrency');
 const {
   WORKTREES_GITIGNORE, worktreeName, branchNameFor, worktreesRoot, worktreePath,
   parseWorktreeList, copyRoots, applySkipList, prescanRows, removeVerdict, titledBranchFor,
 } = require('./worktrees-lib');
+
+const FS_CONCURRENCY = 12;
 
 // --- git worktrees ---
 // A worktree session runs in its own checkout under <project>/.claude/worktrees,
@@ -45,11 +48,15 @@ async function worktreeSupport() {
 // The worktrees directory carries a `*` .gitignore so every worktree is invisible
 // to the parent repo's status. Written BEFORE the first `worktree add`, so the new
 // checkout never shows up as a pile of untracked files even momentarily.
-function ensureWorktreesDir(main) {
+async function ensureWorktreesDir(main) {
   const dir = worktreesRoot(main);
-  fs.mkdirSync(longPath(dir), { recursive: true });
+  await fs.promises.mkdir(longPath(dir), { recursive: true });
   const ignore = path.join(dir, '.gitignore');
-  if (!fs.existsSync(longPath(ignore))) fs.writeFileSync(longPath(ignore), WORKTREES_GITIGNORE);
+  try {
+    await fs.promises.writeFile(longPath(ignore), WORKTREES_GITIGNORE, { flag: 'wx' });
+  } catch (e) {
+    if (e && e.code !== 'EEXIST') throw e;
+  }
   return dir;
 }
 
@@ -67,14 +74,15 @@ async function seedRoots(main, skip) {
 // Walk a file or directory, accumulating {files, bytes}. lstat (never stat) so a
 // symlink is measured as a link rather than followed — node_modules/.bin is full
 // of them, and following can loop or count a target tree many times over.
-function measure(abs, acc = { files: 0, bytes: 0 }) {
+// Only leaf FS calls acquire the concurrency limiter so recursion never deadlocks.
+async function measure(abs, acc = { files: 0, bytes: 0 }, limit = createLimiter(FS_CONCURRENCY)) {
   let st;
-  try { st = fs.lstatSync(longPath(abs)); } catch { return acc; }
+  try { st = await limit(() => fs.promises.lstat(longPath(abs))); } catch { return acc; }
   if (st.isSymbolicLink()) { acc.files++; return acc; }
   if (st.isDirectory()) {
     let ents = [];
-    try { ents = fs.readdirSync(longPath(abs)); } catch { return acc; }
-    for (const name of ents) measure(path.join(abs, name), acc);
+    try { ents = await limit(() => fs.promises.readdir(longPath(abs))); } catch { return acc; }
+    await Promise.all(ents.map((name) => measure(path.join(abs, name), acc, limit)));
     return acc;
   }
   acc.files++;
@@ -87,33 +95,37 @@ function measure(abs, acc = { files: 0, bytes: 0 }) {
 // can be abandoned promptly rather than after it finishes.
 const CANCELED = 'worktree-copy-canceled';
 
-function copyEntry(srcAbs, dstAbs, token, tick) {
+async function copyEntry(srcAbs, dstAbs, token, tick, limit = createLimiter(FS_CONCURRENCY)) {
   if (token && token.canceled) throw new Error(CANCELED);
   let st;
-  try { st = fs.lstatSync(longPath(srcAbs)); } catch { return; } // vanished mid-copy
+  try { st = await limit(() => fs.promises.lstat(longPath(srcAbs))); } catch { return; } // vanished mid-copy
+  if (token && token.canceled) throw new Error(CANCELED);
   if (st.isSymbolicLink()) {
     let target = '';
-    try { target = fs.readlinkSync(longPath(srcAbs)); } catch { return; }
+    try { target = await limit(() => fs.promises.readlink(longPath(srcAbs))); } catch { return; }
     try {
-      fs.symlinkSync(target, longPath(dstAbs), st.isDirectory() ? 'junction' : 'file');
+      await limit(() => fs.promises.symlink(target, longPath(dstAbs), st.isDirectory() ? 'junction' : 'file'));
     } catch {
       // Windows without developer mode refuses symlink creation for a normal
       // user. Fall back to copying what the link points at, so the worktree is
       // still runnable — a real file costs disk but never breaks a build.
-      try { fs.copyFileSync(longPath(path.resolve(path.dirname(srcAbs), target)), longPath(dstAbs)); } catch { /* dangling link */ }
+      try {
+        await limit(() => fs.promises.copyFile(longPath(path.resolve(path.dirname(srcAbs), target)), longPath(dstAbs)));
+      } catch { /* dangling link */ }
     }
     tick(1, 0);
     return;
   }
   if (st.isDirectory()) {
-    fs.mkdirSync(longPath(dstAbs), { recursive: true });
+    await limit(() => fs.promises.mkdir(longPath(dstAbs), { recursive: true }));
     let ents = [];
-    try { ents = fs.readdirSync(longPath(srcAbs)); } catch { return; }
-    for (const name of ents) copyEntry(path.join(srcAbs, name), path.join(dstAbs, name), token, tick);
+    try { ents = await limit(() => fs.promises.readdir(longPath(srcAbs))); } catch { return; }
+    await Promise.all(ents.map((name) => copyEntry(path.join(srcAbs, name), path.join(dstAbs, name), token, tick, limit)));
     return;
   }
-  fs.mkdirSync(longPath(path.dirname(dstAbs)), { recursive: true });
-  fs.copyFileSync(longPath(srcAbs), longPath(dstAbs));
+  await limit(() => fs.promises.mkdir(longPath(path.dirname(dstAbs)), { recursive: true }));
+  if (token && token.canceled) throw new Error(CANCELED);
+  await limit(() => fs.promises.copyFile(longPath(srcAbs), longPath(dstAbs)));
   tick(1, st.size);
 }
 
@@ -125,7 +137,11 @@ async function prescan() {
   if (!main) return { ok: false, rows: [], stderr: 'No folder open' };
   const { ok, roots, stderr } = await seedRoots(main, []);
   if (!ok) return { ok: false, rows: [], stderr };
-  const sized = roots.map((r) => ({ path: r.path, ...measure(path.join(main, r.path.split('/').join(path.sep))) }));
+  const limit = createLimiter(FS_CONCURRENCY);
+  const sized = await Promise.all(roots.map(async (r) => ({
+    path: r.path,
+    ...(await measure(path.join(main, r.path.split('/').join(path.sep)), { files: 0, bytes: 0 }, limit)),
+  })));
   const total = sized.reduce((a, r) => ({ files: a.files + r.files, bytes: a.bytes + r.bytes }), { files: 0, bytes: 0 });
   return { ok: true, rows: prescanRows(sized), total, stderr: '' };
 }
@@ -150,7 +166,7 @@ async function createWorktree({ id, skip = [], onProgress } = {}) {
 
   const dir = worktreePath(main, id);
   const branch = branchNameFor(id);
-  try { ensureWorktreesDir(main); } catch (e) { return { ok: false, code: 'mkdir', stderr: String(e && e.message || e) }; }
+  try { await ensureWorktreesDir(main); } catch (e) { return { ok: false, code: 'mkdir', stderr: String(e && e.message || e) }; }
 
   const add = await git(['worktree', 'add', '-b', branch, dir, base], { cwd: main });
   if (!add.ok) return { ok: false, code: 'add', stderr: add.stderr };
@@ -160,10 +176,13 @@ async function createWorktree({ id, skip = [], onProgress } = {}) {
   try {
     const { ok, roots, stderr } = await seedRoots(main, skip);
     if (!ok) throw new Error(stderr || 'status failed');
-    const total = roots.reduce((a, r) => {
-      const m = measure(path.join(main, r.path.split('/').join(path.sep)));
-      return { files: a.files + m.files, bytes: a.bytes + m.bytes };
-    }, { files: 0, bytes: 0 });
+    const limit = createLimiter(FS_CONCURRENCY);
+    const measured = await Promise.all(roots.map((r) => measure(
+      path.join(main, r.path.split('/').join(path.sep)),
+      { files: 0, bytes: 0 },
+      limit,
+    )));
+    const total = measured.reduce((a, m) => ({ files: a.files + m.files, bytes: a.bytes + m.bytes }), { files: 0, bytes: 0 });
 
     let files = 0, bytes = 0, last = 0, current = '';
     const tick = (f, b) => {
@@ -175,9 +194,10 @@ async function createWorktree({ id, skip = [], onProgress } = {}) {
       if (onProgress) onProgress({ id, files, bytes, totalFiles: total.files, totalBytes: total.bytes, current });
     };
     for (const r of roots) {
+      if (token.canceled) throw new Error(CANCELED);
       current = r.path;
       const rel = r.path.split('/').join(path.sep);
-      copyEntry(path.join(main, rel), path.join(dir, rel), token, tick);
+      await copyEntry(path.join(main, rel), path.join(dir, rel), token, tick, limit);
     }
     if (onProgress) onProgress({ id, files, bytes, totalFiles: total.files, totalBytes: total.bytes, current: '', done: true });
     return { ok: true, worktree: dir, branch, baseBranch: base, main, files, bytes };
@@ -195,7 +215,7 @@ async function createWorktree({ id, skip = [], onProgress } = {}) {
 // a bare directory we'd have to convert afterwards).
 async function rollback(main, dir, branch) {
   await git(['worktree', 'remove', '--force', dir], { cwd: main });
-  try { fs.rmSync(longPath(dir), { recursive: true, force: true }); } catch { /* already gone */ }
+  try { await fs.promises.rm(longPath(dir), { recursive: true, force: true }); } catch { /* already gone */ }
   if (branch) await git(['branch', '-D', branch], { cwd: main });
   await git(['worktree', 'prune'], { cwd: main });
 }
@@ -254,7 +274,7 @@ async function removeWorktree({ dir, branch, deleteBranch = false } = {}) {
   const main = getMainRepoPath();
   if (!main || !dir) return { ok: false, stderr: 'No folder open' };
   const rm = await git(['worktree', 'remove', '--force', dir], { cwd: main });
-  try { fs.rmSync(longPath(dir), { recursive: true, force: true }); } catch { /* already gone */ }
+  try { await fs.promises.rm(longPath(dir), { recursive: true, force: true }); } catch { /* already gone */ }
   await git(['worktree', 'prune'], { cwd: main });
   if (deleteBranch && branch) {
     // -D, not -d: the caller has already shown the unmerged warning and the user
@@ -272,7 +292,7 @@ async function worktreeStatus({ dir, branch, baseBranch, live = false } = {}) {
   const main = getMainRepoPath();
   const out = { exists: false, dirty: false, dirtyFiles: 0, unmerged: 0, unpushed: 0, merged: false, live };
   if (!main || !dir) return { ...out, verdict: removeVerdict(out) };
-  out.exists = fs.existsSync(longPath(path.join(dir, '.git')));
+  out.exists = await fs.promises.access(longPath(path.join(dir, '.git'))).then(() => true, () => false);
   if (!out.exists) return { ...out, verdict: removeVerdict(out) };
   const st = await git(['status', '--porcelain=v1', '--untracked-files=normal'], { cwd: dir });
   const dirtyLines = st.ok ? st.stdout.split('\n').filter((l) => l.trim()) : [];

@@ -26,7 +26,7 @@ const clientGone = (c) => ({ c, gone: true });
 // relay → desktop: start a stream to the dev server forwarded on `port`.
 const tunnelOpen = (h, port) => ({ h, t: 'open', port });
 // both ways: bytes.
-const tunnelData = (h, buf) => ({ h, t: 'data', b: Buffer.from(buf).toString('base64') });
+const tunnelData = (h, buf) => ({ h, t: 'data', b: (Buffer.isBuffer(buf) ? buf : Buffer.from(buf)).toString('base64') });
 // both ways: this side is done writing / the stream is dead.
 const tunnelEnd = (h) => ({ h, t: 'end' });
 const tunnelClose = (h, error) => (error ? { h, t: 'close', error } : { h, t: 'close' });

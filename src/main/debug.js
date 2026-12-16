@@ -3,7 +3,7 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const net = require('net');
-const { spawn, spawnSync } = require('child_process');
+const { spawn, execFile } = require('child_process');
 const { getRepoPath, getMainRepoPath, onRepoChange } = require('./repo');
 const { sendToRenderer } = require('./window');
 const { cleanEnv } = require('./proc-env');
@@ -28,7 +28,24 @@ let nextSessionId = 1;
 let breakpointsByFile = new Map();
 
 const ATTACH_RETRY_MS = 500;
+const ATTACH_ATTEMPT_TIMEOUT_MS = 5000;
 const ATTACH_TIMEOUT_MS = 120000; // a Blender/game launch can take a while to open its port
+const KILL_ESCALATE_MS = 2000;
+
+// Cached debugpy probe per interpreter command (key -> { bundled: string|null })
+const debugpyProbeCache = new Map();
+
+function killWithEscalation(proc) {
+  if (!proc || proc.exitCode != null) return;
+  try { proc.kill('SIGTERM'); } catch { /* already gone */ }
+  const timer = setTimeout(() => {
+    if (proc.exitCode == null) {
+      try { proc.kill('SIGKILL'); } catch { /* already gone */ }
+    }
+  }, KILL_ESCALATE_MS);
+  if (timer.unref) timer.unref();
+  proc.once('exit', () => clearTimeout(timer));
+}
 
 function push(session, kind, payload = {}) {
   sendToRenderer('debug-event', { sessionId: session.id, name: session.name, kind, ...payload });
@@ -55,16 +72,22 @@ function setState(session, state) {
 // (a build step), which a typed-into interactive terminal can't tell us.
 function runTaskToExit(session, spec) {
   return new Promise((resolve) => {
+    if (session.state === 'ended') { resolve(1); return; }
     output(session, `> ${spec.name || 'task'}: ${spec.command}`, 'console');
     const child = spawn(spec.command, {
       cwd: spec.cwd || getRepoPath(),
       env: { ...cleanEnv(), ...(spec.env || {}) },
       shell: process.platform === 'win32' ? 'powershell.exe' : (process.env.SHELL || true),
     });
+    session.taskProc = child;
+    const done = (code) => {
+      if (session.taskProc === child) session.taskProc = null;
+      resolve(code);
+    };
     child.stdout.on('data', (d) => output(session, d.toString(), 'stdout'));
     child.stderr.on('data', (d) => output(session, d.toString(), 'stderr'));
-    child.on('error', (e) => { output(session, e.message, 'stderr'); resolve(1); });
-    child.on('close', (code) => resolve(code || 0));
+    child.on('error', (e) => { output(session, e.message, 'stderr'); done(1); });
+    child.on('close', (code) => done(code || 0));
   });
 }
 
@@ -75,34 +98,51 @@ async function runPreLaunch(session, specs) {
   const background = specs.filter((s) => s.background);
   if (background.length) sendToRenderer('run-specs', { runs: background });
   for (const spec of specs.filter((s) => !s.background)) {
+    if (session.state === 'ended') throw new Error('Stopped');
     const code = await runTaskToExit(session, spec);
+    if (session.state === 'ended') throw new Error('Stopped');
     if (code !== 0) throw new Error(`preLaunchTask "${spec.name || spec.command}" exited with code ${code}`);
   }
 }
 
 // debugpy must be importable by the interpreter. Fall back to the copy the VS
 // Code debugpy extension bundles (on PYTHONPATH) before giving up.
-function debugpyEnvironment(python) {
+async function debugpyEnvironment(python) {
   const env = cleanEnv();
-  const probe = spawnSync(python[0], [...python.slice(1), '-c', 'import debugpy'], { env, timeout: 15000 });
-  if (probe.status === 0) return env;
+  const key = python.join('\0');
+  const cached = debugpyProbeCache.get(key);
+  if (cached) {
+    if (cached.bundled) env.PYTHONPATH = env.PYTHONPATH ? `${cached.bundled}${path.delimiter}${env.PYTHONPATH}` : cached.bundled;
+    return env;
+  }
+  const probeErr = await new Promise((resolve) => {
+    execFile(python[0], [...python.slice(1), '-c', 'import debugpy'], { env, timeout: 15000 }, (err) => resolve(err || null));
+  });
+  if (!probeErr) {
+    debugpyProbeCache.set(key, { bundled: null });
+    return env;
+  }
   const extensionsDir = path.join(os.homedir(), '.vscode', 'extensions');
   let folders = [];
-  try { folders = fs.readdirSync(extensionsDir); } catch { /* no VS Code install */ }
+  try { folders = await fs.promises.readdir(extensionsDir); } catch { /* no VS Code install */ }
   const bundled = newestBundledDebugpy(extensionsDir, folders);
   if (bundled && fs.existsSync(path.join(bundled, 'debugpy'))) {
+    debugpyProbeCache.set(key, { bundled });
     env.PYTHONPATH = env.PYTHONPATH ? `${bundled}${path.delimiter}${env.PYTHONPATH}` : bundled;
     return env;
   }
-  if (probe.error) throw new Error(`Couldn't run Python (${python.join(' ')}): ${probe.error.message}`);
+  if (probeErr.code === 'ENOENT' || probeErr.killed) {
+    throw new Error(`Couldn't run Python (${python.join(' ')}): ${probeErr.message}`);
+  }
   throw new Error(`debugpy isn't installed for ${python.join(' ')}. Install it with: ${python.join(' ')} -m pip install debugpy`);
 }
 
 // Spawn `python -m debugpy.adapter`, which speaks DAP on stdio.
-function spawnDebugpyAdapter(session) {
+async function spawnDebugpyAdapter(session) {
   const repo = getRepoPath();
   const python = pythonCommand(session.args, repo, process.platform, fs.existsSync);
-  const env = debugpyEnvironment(python);
+  const env = await debugpyEnvironment(python);
+  if (session.state === 'ended') throw new Error('Stopped');
   // The debuggee should run on the same interpreter we found (the project's
   // .venv), as VS Code does with its selected interpreter.
   if (session.args.request === 'launch' && !session.args.python && !session.args.pythonPath) session.args.python = python;
@@ -122,9 +162,24 @@ async function connectSocket(session, { host, port }) {
     if (session.state === 'ended') throw new Error('Stopped');
     const socket = await new Promise((resolve) => {
       const s = net.connect({ host, port });
-      s.once('connect', () => resolve(s));
-      s.once('error', () => { s.destroy(); resolve(null); });
+      session.pendingSocket = s;
+      let settled = false;
+      const finish = (res) => {
+        if (settled) return;
+        settled = true;
+        if (session.pendingSocket === s) session.pendingSocket = null;
+        s.setTimeout(0);
+        resolve(res);
+      };
+      s.setTimeout(ATTACH_ATTEMPT_TIMEOUT_MS, () => { s.destroy(); finish(null); });
+      s.once('connect', () => finish(s));
+      s.once('error', () => { s.destroy(); finish(null); });
+      s.once('close', () => finish(null));
     });
+    if (session.state === 'ended') {
+      if (socket) socket.destroy();
+      throw new Error('Stopped');
+    }
     if (socket) {
       session.socket = socket;
       session.client.connect(socket, socket);
@@ -221,7 +276,8 @@ async function startSession(target, group) {
     // selected Claude session, but this debuggee's files stay where they are.
     repo: getRepoPath(),
     id: nextSessionId++, name: target.name, adapter: target.adapter, args: target.args,
-    postRuns: target.postRuns, group, client: new DapClient(), proc: null, socket: null,
+    postRuns: target.postRuns, group, client: new DapClient(), proc: null, taskProc: null,
+    socket: null, pendingSocket: null,
     capabilities: null, exceptionFilters: [], state: 'starting',
   };
   sessions.set(session.id, session);
@@ -231,7 +287,7 @@ async function startSession(target, group) {
     wireClient(session);
     const socketTarget = attachSocketTarget(session.args);
     if (socketTarget) await connectSocket(session, socketTarget);
-    else spawnDebugpyAdapter(session);
+    else await spawnDebugpyAdapter(session);
     await handshake(session);
     if (session.state === 'starting') setState(session, 'running');
   } catch (e) {
@@ -251,8 +307,10 @@ function endSession(session) {
   session.state = 'ended';
   sessions.delete(session.id);
   try { session.client.close(); } catch { /* already closed */ }
+  if (session.pendingSocket) { session.pendingSocket.destroy(); session.pendingSocket = null; }
   if (session.socket) session.socket.destroy();
-  if (session.proc && session.proc.exitCode == null) session.proc.kill();
+  if (session.taskProc) { killWithEscalation(session.taskProc); session.taskProc = null; }
+  if (session.proc) killWithEscalation(session.proc);
   push(session, 'ended');
   // postDebugTask: cleanup that runs whatever happened, in a terminal tab.
   if (session.postRuns && session.postRuns.length) sendToRenderer('run-specs', { runs: session.postRuns });

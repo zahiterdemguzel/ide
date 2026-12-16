@@ -13,20 +13,25 @@ import { openLink } from './link-open.js';
 // links (decorated per the current modifier) and, while one is hovered, flip its
 // decorations live the instant Ctrl is pressed or released — xterm exposes live
 // `decorations.underline`/`pointerCursor` setters on the hovered link.
-let hoveredLink = null; // the ILink xterm is currently hovering, or null
+let hoveredLink = null; // { link, term } xterm is currently hovering, or null
 
 // Reflect the current modifier state onto the hovered link's decorations.
 subscribeLinkMod((down) => {
   if (!hoveredLink) return;
-  hoveredLink.decorations.underline = down;
-  hoveredLink.decorations.pointerCursor = down;
+  hoveredLink.link.decorations.underline = down;
+  hoveredLink.link.decorations.pointerCursor = down;
 });
+
+export function clearHoveredLinkFor(term) {
+  if (hoveredLink && hoveredLink.term === term) hoveredLink = null;
+}
 
 // `baseDir` is the directory relative paths in this terminal actually resolve
 // against (a session's own repo, or a console's cwd) — it can differ from the
 // currently open folder, so it must ride along per-terminal rather than
 // falling back to the global repo path.
 export function registerTerminalLinks(term, baseDir) {
+  term.loadAddon({ activate() {}, dispose() { clearHoveredLinkFor(term); } });
   term.registerLinkProvider({
     provideLinks(y, callback) {
       const buf = term.buffer.active;
@@ -65,8 +70,8 @@ export function registerTerminalLinks(term, baseDir) {
             openLink(f.kind, f.raw, baseDir);
           },
         };
-        link.hover = () => { hoveredLink = link; };
-        link.leave = () => { if (hoveredLink === link) hoveredLink = null; };
+        link.hover = () => { hoveredLink = { link, term }; };
+        link.leave = () => { if (hoveredLink && hoveredLink.link === link) hoveredLink = null; };
         return link;
       }).filter(Boolean);
       callback(links.length ? links : undefined);

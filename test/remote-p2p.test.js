@@ -34,6 +34,83 @@ test('a whole frame arriving mid-split drops the orphaned parts', () => {
   assert.deepEqual(got, ['{"t":"whole"}', '{"t":"tail"}']);
 });
 
+test('frame assembler bounds pending chars and drops oversized split frames', () => {
+  const got = [];
+  let overflows = 0;
+  const assemble = createFrameAssembler((f) => got.push(f), { maxChars: 10, onOverflow: () => { overflows += 1; } });
+
+  // Overflow during '+' parts: drops pending and ignores the trailing '.' of that frame.
+  assemble('+123456');
+  assemble('+789012');
+  assemble('.tail');
+  assert.equal(overflows, 1);
+  assert.deepEqual(got, []);
+
+  // Subsequent frames reassemble cleanly.
+  assemble('+{"a":');
+  assemble('.1}');
+  assert.deepEqual(got, ['{"a":1}']);
+
+  // Overflow on the '.' part itself also drops and reports overflow.
+  assemble('+123456');
+  assemble('.78901');
+  assert.equal(overflows, 2);
+  assert.deepEqual(got, ['{"a":1}']);
+});
+
+test('p2p host tears down peer after disconnect grace period unless reconnected', async () => {
+  const deviceStore = memStore();
+  const hub = createHub({ invoke: async () => null, deviceStore });
+  const peers = [];
+  class FakePC {
+    constructor() {
+      this.closed = false;
+      this._state = () => {};
+      this._dc = () => {};
+      peers.push(this);
+    }
+    onLocalDescription() {}
+    onLocalCandidate() {}
+    onDataChannel(cb) { this._dc = cb; }
+    onStateChange(cb) { this._state = cb; }
+    setRemoteDescription() {}
+    close() { this.closed = true; }
+  }
+  const makeChannel = () => ({
+    closed: false,
+    isOpen: () => true,
+    onClosed() {},
+    onError() {},
+    onOpen() {},
+    onMessage() {},
+    sendMessage() {},
+    close() { this.closed = true; },
+  });
+
+  const p2p = createP2pHost({ hub, PeerConnection: FakePC, iceServers: [], disconnectGraceMs: 40 });
+  p2p.signal(1, { t: 'rtc-offer', sdp: 'v=0' }, () => {});
+  const pc = peers[0];
+  const ch = makeChannel();
+  pc._dc(ch);
+  assert.equal(p2p.linkCount(), 1);
+
+  // Brief disconnect followed by reconnect cancels the grace timer.
+  pc._state('disconnected');
+  await new Promise((r) => setTimeout(r, 15));
+  pc._state('connected');
+  await new Promise((r) => setTimeout(r, 45));
+  assert.equal(p2p.linkCount(), 1);
+  assert.equal(pc.closed, false);
+
+  // Sustained disconnect tears down the peer after the grace period.
+  pc._state('disconnected');
+  await new Promise((r) => setTimeout(r, 70));
+  assert.equal(p2p.linkCount(), 0);
+  assert.equal(pc.closed, true);
+  assert.equal(ch.closed, true);
+  p2p.closeAll();
+});
+
 // The hub hands signaling only to an authed socket, and answers `rtc-unavailable`
 // when the desktop has no WebRTC module — the phone then stays on the relay.
 test('hub gates signaling behind auth and reports a missing p2p host', async () => {

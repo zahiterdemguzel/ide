@@ -353,11 +353,17 @@ export function startRowDictation(id, row) {
     popup.style.left = Math.max(6, Math.min(rect.right + 8, innerWidth - popup.offsetWidth - 6)) + 'px';
     popup.style.top = Math.max(6, Math.min(rect.top, innerHeight - popup.offsetHeight - 6)) + 'px';
   };
+  let posFrame = 0;
+  const schedulePosition = () => {
+    if (posFrame) return;
+    posFrame = requestAnimationFrame(() => { posFrame = 0; position(); });
+  };
+  const scrollParent = document.getElementById('session-list') || row.parentElement;
   position();
-  const observer = new ResizeObserver(position);
+  const observer = new ResizeObserver(schedulePosition);
   observer.observe(popup);
-  window.addEventListener('scroll', position, true);
-  window.addEventListener('resize', position);
+  scrollParent?.addEventListener('scroll', schedulePosition, { passive: true });
+  window.addEventListener('resize', schedulePosition);
   const key = 'row-draft:' + crypto.randomUUID();
   const draft = { id, row, popup, pending: [], text: '', ready: false, closed: false, cancelled: false };
   const finished = new Promise(resolve => { draft.finish = resolve; });
@@ -389,9 +395,10 @@ export function startRowDictation(id, row) {
       await new Promise(resolve => setTimeout(resolve, 650));
     }
   }).finally(() => {
+    cancelAnimationFrame(posFrame);
     observer.disconnect();
-    window.removeEventListener('scroll', position, true);
-    window.removeEventListener('resize', position);
+    scrollParent?.removeEventListener('scroll', schedulePosition);
+    window.removeEventListener('resize', schedulePosition);
     popup.remove();
     rowDrafts.delete(key);
     if (rowDraft !== draft) return;
@@ -466,7 +473,7 @@ function paintHold(h, state) {
 function captureForHold(h, chunk) {
   if (h.released) return;
   if (h.engineReady) window.api.sttAudio(chunk);
-  else h.pending.push(chunk);
+  else if (h.pending.length < MAX_PENDING_CHUNKS) h.pending.push(chunk);
 }
 
 function endHold(h) {

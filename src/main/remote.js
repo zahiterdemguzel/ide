@@ -101,10 +101,17 @@ let enabled = false;
 function holdSystemAwake() { keepAwake.setReason('remote-service', true); }
 function releaseSystemAwake() { keepAwake.setReason('remote-service', false); }
 const forwards = new Map(); // targetPort -> proxy handle ({ port, issueUrlToken, close })
+const pendingForwards = new Map(); // targetPort -> Promise<proxy>
 
 async function proxyFor(targetPort) {
-  if (!forwards.has(targetPort)) forwards.set(targetPort, await startPortForward({ targetPort }));
-  return forwards.get(targetPort);
+  if (forwards.has(targetPort)) return forwards.get(targetPort);
+  if (pendingForwards.has(targetPort)) return pendingForwards.get(targetPort);
+  const p = startPortForward({ targetPort }).then((proxy) => {
+    forwards.set(targetPort, proxy);
+    return proxy;
+  }).finally(() => pendingForwards.delete(targetPort));
+  pendingForwards.set(targetPort, p);
+  return p;
 }
 
 // Dev-server port forwarding: one local reverse proxy per target port, opened in

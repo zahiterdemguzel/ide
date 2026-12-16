@@ -1,11 +1,15 @@
 import { diffBody, setDiffTitle, showDiffContainer } from './code-render.js';
 import { langFor, hlLine } from '../shared/highlight.js';
 
+let reqToken = 0;
+
 // --- diff view ---
 // Renders git's unified diff into `#diff-view`. Peer overlays / session
 // terminals are hidden by the center coordinator before this is called.
 export async function showDiff(file, status, staged) {
+  const token = ++reqToken;
   const r = await window.api.gitDiff({ file, staged, untracked: status === '?' });
+  if (token !== reqToken) return;
   setDiffTitle(file);
   renderDiff(r.stdout || r.stderr || '(no changes)', langFor(file));
   showDiffContainer();
@@ -20,7 +24,9 @@ export async function showDiff(file, status, staged) {
 // patch spans many files, so render per-file headers and pick the language from
 // each file's path as we hit its `diff --git` line.
 export async function showCommit(hash, subject) {
+  const token = ++reqToken;
   const r = await window.api.gitCommitDiff(hash);
+  if (token !== reqToken) return;
   setDiffTitle(subject || hash);
   renderDiff(r.stdout || r.stderr || '(no changes)', null, true);
   showDiffContainer();
@@ -29,7 +35,9 @@ export async function showCommit(hash, subject) {
 // Show a stash's full patch (Stashes section → click a stash). Like a commit, it
 // spans many files, so render per-file headers and derive the language per path.
 export async function showStash(ref, message) {
+  const token = ++reqToken;
   const r = await window.api.gitStashShow(ref);
+  if (token !== reqToken) return;
   setDiffTitle(message || ref);
   renderDiff(r.stdout || r.stderr || '(no changes)', null, true);
   showDiffContainer();
@@ -69,7 +77,7 @@ function renderDiff(text, lang, fileHeaders) { renderDiffInto(diffBody, text, la
 // language from that file's path. Exported so the per-session Diff dialog can
 // render into its own panel without going through the center diff overlay.
 export function renderDiffInto(body, text, lang, fileHeaders) {
-  body.innerHTML = '';
+  const frag = document.createDocumentFragment();
   let oldNo = 0, newNo = 0, curLang = lang;
   for (const line of text.split('\n')) {
     if (line.startsWith('diff --git')) {
@@ -77,7 +85,7 @@ export function renderDiffInto(body, text, lang, fileHeaders) {
         const m = /b\/(.+)$/.exec(line);
         const name = m ? m[1] : line.slice('diff --git '.length);
         curLang = langFor(name);
-        body.appendChild(fileHeaderRow(name));
+        frag.appendChild(fileHeaderRow(name));
       }
       continue;
     }
@@ -90,13 +98,14 @@ export function renderDiffInto(body, text, lang, fileHeaders) {
     if (line.startsWith('@@')) {
       const m = /@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
       if (m) { oldNo = +m[1]; newNo = +m[2]; }
-      body.appendChild(diffRow('', '', 'hunk', line, curLang));
+      frag.appendChild(diffRow('', '', 'hunk', line, curLang));
       continue;
     }
-    if (line.startsWith('+')) body.appendChild(diffRow('', newNo++, 'add', line.slice(1), curLang));
-    else if (line.startsWith('-')) body.appendChild(diffRow(oldNo++, '', 'del', line.slice(1), curLang));
-    else body.appendChild(diffRow(oldNo++, newNo++, 'ctx', line.slice(1), curLang));
+    if (line.startsWith('+')) frag.appendChild(diffRow('', newNo++, 'add', line.slice(1), curLang));
+    else if (line.startsWith('-')) frag.appendChild(diffRow(oldNo++, '', 'del', line.slice(1), curLang));
+    else frag.appendChild(diffRow(oldNo++, newNo++, 'ctx', line.slice(1), curLang));
   }
+  body.replaceChildren(frag);
 }
 
 // One half of a side-by-side row. `cell` is { no, cls, text } or null (an empty
@@ -139,12 +148,12 @@ function sbsFullRow(cls, text) {
 // Context lines appear on both sides. File headers and @@ hunk headers span the
 // full width. `fileHeaders` is implied (a per-session/commit patch spans files).
 export function renderDiffSplitInto(body, text, lang) {
-  body.innerHTML = '';
+  const frag = document.createDocumentFragment();
   let oldNo = 0, newNo = 0, curLang = lang;
   let pendDel = [], pendAdd = [];
   const flush = () => {
     const n = Math.max(pendDel.length, pendAdd.length);
-    for (let i = 0; i < n; i++) body.appendChild(sbsRow(pendDel[i] || null, pendAdd[i] || null, curLang));
+    for (let i = 0; i < n; i++) frag.appendChild(sbsRow(pendDel[i] || null, pendAdd[i] || null, curLang));
     pendDel = []; pendAdd = [];
   };
   for (const line of text.split('\n')) {
@@ -154,7 +163,7 @@ export function renderDiffSplitInto(body, text, lang) {
       const m = /b\/(.+)$/.exec(line);
       const name = m ? m[1] : line.slice('diff --git '.length);
       curLang = langFor(name);
-      body.appendChild(sbsFullRow('file', name));
+      frag.appendChild(sbsFullRow('file', name));
       continue;
     }
     if (line.startsWith('diff ') || line.startsWith('index ') ||
@@ -167,7 +176,7 @@ export function renderDiffSplitInto(body, text, lang) {
       flush();
       const m = /@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
       if (m) { oldNo = +m[1]; newNo = +m[2]; }
-      body.appendChild(sbsFullRow('hunk', line));
+      frag.appendChild(sbsFullRow('hunk', line));
       continue;
     }
     if (line.startsWith('+')) { pendAdd.push({ no: newNo++, cls: 'add', text: line.slice(1) }); continue; }
@@ -175,7 +184,8 @@ export function renderDiffSplitInto(body, text, lang) {
     // context line: flush any pending del/add block, then show it on both sides
     flush();
     const t = line.slice(1);
-    body.appendChild(sbsRow({ no: oldNo++, cls: 'ctx', text: t }, { no: newNo++, cls: 'ctx', text: t }, curLang));
+    frag.appendChild(sbsRow({ no: oldNo++, cls: 'ctx', text: t }, { no: newNo++, cls: 'ctx', text: t }, curLang));
   }
   flush();
+  body.replaceChildren(frag);
 }

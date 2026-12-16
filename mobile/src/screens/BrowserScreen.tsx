@@ -17,7 +17,7 @@
 // - Touch coordinates are normalized against the *displayed image rect* (the
 //   `contain` fit of the frame inside the area), not the raw view — so taps
 //   stay accurate even when the view's aspect no longer matches the frame's.
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import {
   View, Text, TextInput, Image, Pressable, PanResponder, ActivityIndicator, Keyboard, StyleSheet,
 } from 'react-native';
@@ -35,6 +35,8 @@ type BrowserState = {
   url: string; title: string; loading: boolean; canGoBack: boolean; canGoForward: boolean;
 };
 type Frame = { seq: number; w: number; h: number; b64: string };
+type ReadyFrame = Frame & { uri: string };
+type BrowserCanvasHandle = { push: (f: ReadyFrame) => void; clear: () => void };
 type Mode = 'mobile' | 'desktop';
 
 // Capture widths, in CSS px on the desktop side. Frames are JPEG-in-base64 on a
@@ -81,14 +83,8 @@ export default function BrowserScreen({ route, navigation }: any) {
   const { conn, state } = useConnection();
   const [urlText, setUrlText] = useState('');
   const [page, setPage] = useState<BrowserState | null>(null);
-  // Double buffer: `frame` is the newest arrival (decoding on top), `shown` is
-  // the last frame that finished decoding (painted underneath). Swapping a lone
-  // Image's data-URI source blanks it for the decode gap — a visible black
-  // flash on every scroll frame. Promoting on onLoad means the old frame stays
-  // up until the new one has pixels.
-  const [frame, setFrame] = useState<Frame | null>(null);
-  const [shown, setShown] = useState<Frame | null>(null);
   const [mode, setMode] = useState<Mode>('mobile');
+  const canvasRef = useRef<BrowserCanvasHandle>(null);
   const [keys, setKeys] = useState(false); // remote-typing mode (hidden input focused)
   const [recents, setRecents] = useState<string[]>([]);
   const [urlFocused, setUrlFocused] = useState(false);
@@ -106,8 +102,7 @@ export default function BrowserScreen({ route, navigation }: any) {
   const viewRef = useRef({ w: 0, h: 0 });
   const stableView = useRef({ w: 0, h: 0 });
   const kbVisible = useRef(false);
-  const frameRef = useRef<Frame | null>(null);
-  frameRef.current = frame;
+  const frameRef = useRef<ReadyFrame | null>(null);
   const modeRef = useRef(mode);
   modeRef.current = mode;
   const connRef = useRef(conn);
@@ -232,7 +227,9 @@ export default function BrowserScreen({ route, navigation }: any) {
     const offFrame = conn.on('browser-frame', (f: Frame) => {
       if (f.seq <= lastSeq.current) return; // an out-of-order frame is stale — drop it
       lastSeq.current = f.seq;
-      setFrame(f);
+      const ready: ReadyFrame = { ...f, uri: `data:image/jpeg;base64,${f.b64}` };
+      frameRef.current = ready;
+      canvasRef.current?.push(ready);
     });
     const offState = conn.on('browser-state', (s: BrowserState & { url: string }) => {
       setPage(s);
@@ -242,13 +239,15 @@ export default function BrowserScreen({ route, navigation }: any) {
       }
     });
     return () => {
+      if (scrollTimer.current) { clearTimeout(scrollTimer.current); scrollTimer.current = null; }
+      if (blurTimer.current) { clearTimeout(blurTimer.current); blurTimer.current = null; }
       offFrame();
       offState();
       unwatch();
       conn.send('browser-close');
       opened.current = false;
-      setFrame(null);
-      setShown(null);
+      frameRef.current = null;
+      canvasRef.current?.clear();
     };
     // recentsLoaded must be a dep: it flips true asynchronously, and if focus +
     // ready happen first the early return above would otherwise be final —
@@ -301,6 +300,10 @@ export default function BrowserScreen({ route, navigation }: any) {
   // the real viewport size, so a resize can never race a touch.
   const scrollAcc = useRef({ dx: 0, dy: 0, x: 0.5, y: 0.5 });
   const scrollTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => {
+    if (blurTimer.current) { clearTimeout(blurTimer.current); blurTimer.current = null; }
+    if (scrollTimer.current) { clearTimeout(scrollTimer.current); scrollTimer.current = null; }
+  }, []);
   const flushScroll = () => {
     scrollTimer.current = null;
     const { dx, dy, x, y } = scrollAcc.current;
@@ -365,8 +368,12 @@ export default function BrowserScreen({ route, navigation }: any) {
     connRef.current?.send('browser-input', { events });
   });
 
+  const retryOpen = useCallback(() => {
+    lastCapture.current = null;
+    openBrowser();
+  }, [openBrowser]);
+
   const loading = !!page?.loading;
-  const hasPicture = !!(shown || frame);
 
   return (
     <View style={styles.fill}>
@@ -462,44 +469,13 @@ export default function BrowserScreen({ route, navigation }: any) {
         onLayout={onFrameLayout}
         {...pan.panHandlers}
       >
-        {hasPicture ? (
-          <>
-            {/* The last decoded frame stays painted underneath… */}
-            {shown && (
-              <Image
-                source={{ uri: `data:image/jpeg;base64,${shown.b64}` }}
-                style={StyleSheet.absoluteFill}
-                resizeMode="contain"
-                fadeDuration={0}
-              />
-            )}
-            {/* …while the newest one decodes invisibly on top and is promoted
-                only once it has pixels — no black flash between frames. */}
-            {frame && frame !== shown && (
-              <Image
-                source={{ uri: `data:image/jpeg;base64,${frame.b64}` }}
-                style={StyleSheet.absoluteFill}
-                resizeMode="contain"
-                fadeDuration={0}
-                onLoad={() => setShown(frame)}
-              />
-            )}
-          </>
-        ) : openError && state === 'ready' ? (
-          <ErrorState
-            title="Couldn't start the desktop browser"
-            message={openError}
-            onRetry={() => { lastCapture.current = null; openBrowser(); }}
-          />
-        ) : (
-          <View style={styles.empty}>
-            {state === 'ready' ? <ActivityIndicator color={color.muted} /> : null}
-            <Text style={styles.emptyText}>
-              {state === 'ready' ? 'Starting desktop browser…' : 'Waiting for the desktop connection…'}
-            </Text>
-          </View>
-        )}
-        {loading && hasPicture ? <ActivityIndicator style={styles.spinner} color={color.accent} /> : null}
+        <BrowserCanvas
+          ref={canvasRef}
+          openError={openError}
+          state={state}
+          loading={loading}
+          onRetry={retryOpen}
+        />
       </View>
 
       {/* Off-screen, not display:none — a hidden input can't hold the keyboard. */}
@@ -522,6 +498,68 @@ export default function BrowserScreen({ route, navigation }: any) {
     </View>
   );
 }
+
+// Isolated frame canvas: owns the 15 FPS double-buffered frame state so incoming
+// frames never re-render ScreenHeader, the address bar, or the toolbar.
+const BrowserCanvas = React.memo(React.forwardRef<BrowserCanvasHandle, {
+  openError: string | null;
+  state: string;
+  loading: boolean;
+  onRetry: () => void;
+}>(function BrowserCanvas({ openError, state, loading, onRetry }, ref) {
+  const [frame, setFrame] = useState<ReadyFrame | null>(null);
+  const [shown, setShown] = useState<ReadyFrame | null>(null);
+
+  useImperativeHandle(ref, () => ({
+    push(f: ReadyFrame) { setFrame(f); },
+    clear() { setFrame(null); setShown(null); },
+  }), []);
+
+  const hasPicture = !!(shown || frame);
+
+  return (
+    <>
+      {hasPicture ? (
+        <>
+          {/* The last decoded frame stays painted underneath… */}
+          {shown && (
+            <Image
+              source={{ uri: shown.uri }}
+              style={StyleSheet.absoluteFill}
+              resizeMode="contain"
+              fadeDuration={0}
+            />
+          )}
+          {/* …while the newest one decodes invisibly on top and is promoted
+              only once it has pixels — no black flash between frames. */}
+          {frame && frame !== shown && (
+            <Image
+              source={{ uri: frame.uri }}
+              style={StyleSheet.absoluteFill}
+              resizeMode="contain"
+              fadeDuration={0}
+              onLoad={() => setShown(frame)}
+            />
+          )}
+        </>
+      ) : openError && state === 'ready' ? (
+        <ErrorState
+          title="Couldn't start the desktop browser"
+          message={openError}
+          onRetry={onRetry}
+        />
+      ) : (
+        <View style={styles.empty}>
+          {state === 'ready' ? <ActivityIndicator color={color.muted} /> : null}
+          <Text style={styles.emptyText}>
+            {state === 'ready' ? 'Starting desktop browser…' : 'Waiting for the desktop connection…'}
+          </Text>
+        </View>
+      )}
+      {loading && hasPicture ? <ActivityIndicator style={styles.spinner} color={color.accent} /> : null}
+    </>
+  );
+}));
 
 function NavBtn(
   { icon, label, disabled, active, onPress }:

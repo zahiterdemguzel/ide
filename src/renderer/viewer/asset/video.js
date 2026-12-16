@@ -114,6 +114,8 @@ export function renderVideo(url, ext, body, registerCleanup) {
   registerCleanup && registerCleanup(() => {
     cancelAnimationFrame(raf);
     el.video.pause();
+    el.video.removeAttribute('src');
+    el.video.load();
     if (document.fullscreenElement === el.root) document.exitFullscreen();
   });
 }

@@ -82,7 +82,7 @@ function useKeyboardVisible(): boolean {
 }
 
 export default function ChatScreen({ route, navigation }: any) {
-  const { id, name } = route.params as { id: string; name?: string };
+  const { id, name, session } = route.params as { id: string; name?: string; session?: any };
   const { conn } = useConnection();
   const insets = useSafeAreaInsets();
   const keyboardVisible = useKeyboardVisible();
@@ -95,7 +95,7 @@ export default function ChatScreen({ route, navigation }: any) {
   // hiccup, half-open socket) — the fix is a snapshot refetch, never a stale chat.
   const lastSeq = useRef(0);
   const atBottom = useRef(true);
-  const expire = useRef<ReturnType<typeof setTimeout>[]>([]);
+  const expire = useRef(new Set<ReturnType<typeof setTimeout>>());
 
   const [messages, setMessages] = useState<Message[]>([]);
   // What we've sent but not yet seen come back. They're shown at the tail of the list,
@@ -103,8 +103,8 @@ export default function ChatScreen({ route, navigation }: any) {
   const [pending, setPending] = useState<Pending[]>([]);
   const [ask, setAsk] = useState<Ask | null>(null);
   const [commands, setCommands] = useState<SlashCommand[]>([]);
-  const [title, setTitle] = useState(name || 'Session');
-  const [state, setState] = useState<string>('idle');
+  const [title, setTitle] = useState(name || session?.name || session?.firstPrompt || 'Session');
+  const [state, setState] = useState<string>(session?.state || 'idle');
   const [loading, setLoading] = useState(true);
   // The snapshot fetch failed and nothing has arrived to show instead. Distinct from
   // an empty conversation: "Start the conversation" over a failed fetch is a lie.
@@ -114,7 +114,7 @@ export default function ChatScreen({ route, navigation }: any) {
   // The desktop dropped this session to stay under its session limit. Nothing is
   // behind the chat any more, so the composer goes away with it.
   const [evicted, setEvicted] = useState(false);
-  const [worktreeInfo, setWorktreeInfo] = useState<WorktreeInfo>({ worktree: '', branch: '', worktreeState: '' });
+  const [worktreeInfo, setWorktreeInfo] = useState<WorktreeInfo>(() => worktreeOf(session));
   const [merging, setMerging] = useState(false);
   const [diffOpen, setDiffOpen] = useState(false);
   // The images the model was shown — a bar button appears once there is one.
@@ -129,8 +129,8 @@ export default function ChatScreen({ route, navigation }: any) {
   // What this session is running. Both are switchable from their badge in the bar above,
   // and both can also be changed from the desktop (its own badge menu, or a `/model` /
   // `/effort` typed into its terminal) — main pushes either change, so the badges follow.
-  const [model, setModel] = useState(DEFAULT_MODEL);
-  const [effort, setEffort] = useState(DEFAULT_EFFORT);
+  const [model, setModel] = useState(session?.model || DEFAULT_MODEL);
+  const [effort, setEffort] = useState(session?.effort || DEFAULT_EFFORT);
 
   // Tappable paths and links in the messages. Paths are checked against the desktop
   // (only real files in the open folder become links) and open stacked over the chat.
@@ -211,18 +211,19 @@ export default function ChatScreen({ route, navigation }: any) {
     load();
     reload.current = () => { setLoadError(null); setLoading(true); load(); };
 
-    // The list gives us a name but never the state, and the Stop button needs it
-    // before the first status push lands. It's also where the session's model and effort
-    // come from: neither has a push to wait for until one of them changes.
-    conn.req<any[]>('get-sessions').then((all) => {
-      const s = all.find((x) => x.id === id);
-      if (!s || dropped) return;
-      setState(s.state);
-      setWorktreeInfo(worktreeOf(s));
-      setModel(s.model || DEFAULT_MODEL);
-      setEffort(s.effort || DEFAULT_EFFORT);
-      if (!name) setTitle(s.name || s.firstPrompt || 'Session');
-    }).catch(() => {});
+    // Only fetch the unpaged session list when metadata wasn't already passed via
+    // navigation (e.g. cold-opening from a notification or voice shortcut).
+    if (!session) {
+      conn.req<any[]>('get-sessions').then((all) => {
+        const s = all.find((x) => x.id === id);
+        if (!s || dropped) return;
+        setState(s.state);
+        setWorktreeInfo(worktreeOf(s));
+        setModel(s.model || DEFAULT_MODEL);
+        setEffort(s.effort || DEFAULT_EFFORT);
+        if (!name) setTitle(s.name || s.firstPrompt || 'Session');
+      }).catch(() => {});
+    }
     conn.req<SlashCommand[]>('list-slash-commands').then((c) => !dropped && setCommands(c)).catch(() => {});
     refreshStat();
 
@@ -263,12 +264,16 @@ export default function ChatScreen({ route, navigation }: any) {
       }),
     ];
     return () => { dropped = true; reload.current = null; unwatch(); offs.forEach((off) => off?.()); };
-  }, [absorb, conn, id, name, refreshStat]);
+  }, [absorb, conn, id, name, refreshStat, session]);
 
   const drop = useCallback((uuid: string) => {
     setPending((p) => p.filter((m) => m.uuid !== uuid));
   }, []);
-  useEffect(() => () => { expire.current.forEach(clearTimeout); clearTimeout(disarm.current); }, []);
+  useEffect(() => () => {
+    expire.current.forEach(clearTimeout);
+    expire.current.clear();
+    clearTimeout(disarm.current);
+  }, []);
 
   // Follow the conversation while the reader is at the bottom of it — but never yank
   // the view down while they are reading further up.
@@ -286,7 +291,11 @@ export default function ChatScreen({ route, navigation }: any) {
     if (!conn) return;
     const mine = pendingMessage(text, images.map((img) => img.uri));
     setPending((p) => [...p, mine]);
-    expire.current.push(setTimeout(() => drop(mine.uuid), PENDING_TTL_MS));
+    const timer = setTimeout(() => {
+      expire.current.delete(timer);
+      drop(mine.uuid);
+    }, PENDING_TTL_MS);
+    expire.current.add(timer);
     atBottom.current = true;
     setSending(true);
     try {
@@ -297,6 +306,8 @@ export default function ChatScreen({ route, navigation }: any) {
       await conn.req('resume-session', { id, cols: 80, rows: 30 });
       await sendPrompt(conn, id, text, paths);
     } catch (e: any) {
+      clearTimeout(timer);
+      expire.current.delete(timer);
       drop(mine.uuid);
       haptic.error();
       showError('Could not send', e);
@@ -308,7 +319,7 @@ export default function ChatScreen({ route, navigation }: any) {
   // The card goes the moment it is answered: the keystroke settles the menu, and a
   // question you have already answered has no business still sitting on screen while
   // the desktop catches up.
-  const answer = async (answers: Answer[]) => {
+  const answer = useCallback(async (answers: Answer[]) => {
     if (!conn) return;
     const prev = ask;
     setAsk(null);
@@ -320,11 +331,11 @@ export default function ChatScreen({ route, navigation }: any) {
       setAsk(prev);
       showError('Could not answer', e);
     }
-  };
+  }, [ask, conn, id]);
 
   // None of the options fit and you don't want to write one either — a fair answer to a
   // question, and better than leaving the session blocked on a card you won't fill in.
-  const skip = async () => {
+  const skip = useCallback(async () => {
     if (!conn) return;
     const prev = ask;
     setAsk(null);
@@ -334,7 +345,7 @@ export default function ChatScreen({ route, navigation }: any) {
       setAsk(prev);
       showError('Could not skip the question', e);
     }
-  };
+  }, [ask, conn, id]);
 
   const working = state === 'working';
 
@@ -465,6 +476,31 @@ export default function ChatScreen({ route, navigation }: any) {
   };
 
   const openDiff = () => { haptic.tap(); setDiffOpen(true); };
+
+  const renderMessage = useCallback(
+    ({ item }: { item: Message }) => <MessageView message={item} pending={(item as Pending).pending} />,
+    [],
+  );
+
+  const dismissDesktopError = useCallback(
+    (key: number) => setDesktopErrors((prev) => prev.filter((x) => x.key !== key)),
+    [],
+  );
+
+  const listFooter = useMemo(() => (
+    <>
+      {working && <Working />}
+      {desktopErrors.map((err) => (
+        <DesktopErrorCard
+          key={err.key}
+          error={err}
+          onDismiss={() => dismissDesktopError(err.key)}
+        />
+      ))}
+      {evicted && <EvictedCard />}
+      {ask && <AskCard ask={ask} onAnswer={answer} onSkip={skip} />}
+    </>
+  ), [working, desktopErrors, evicted, ask, answer, skip, dismissDesktopError]);
 
   return (
     <ChatLinksContext.Provider value={links}>
@@ -653,7 +689,9 @@ export default function ChatScreen({ route, navigation }: any) {
               ref={list}
               data={rows}
               keyExtractor={(m) => m.uuid}
-              renderItem={({ item }) => <MessageView message={item} pending={(item as Pending).pending} />}
+              renderItem={renderMessage}
+              windowSize={7}
+              maxToRenderPerBatch={15}
               contentContainerStyle={styles.listBody}
               // The ask card lives in the footer, so its buttons must survive an open
               // keyboard (answering right after typing a custom reply).
@@ -677,20 +715,7 @@ export default function ChatScreen({ route, navigation }: any) {
               // The ask card scrolls *with* the conversation: it grows to whatever the
               // question needs, and a reader gets back to earlier messages by scrolling
               // the one list — a pinned card would wall them off behind it.
-              ListFooterComponent={
-                <>
-                  {working && <Working />}
-                  {desktopErrors.map((err) => (
-                    <DesktopErrorCard
-                      key={err.key}
-                      error={err}
-                      onDismiss={() => setDesktopErrors((prev) => prev.filter((x) => x.key !== err.key))}
-                    />
-                  ))}
-                  {evicted && <EvictedCard />}
-                  {ask && <AskCard ask={ask} onAnswer={answer} onSkip={skip} />}
-                </>
-              }
+              ListFooterComponent={listFooter}
             />
           )}
 

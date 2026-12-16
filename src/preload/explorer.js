@@ -1,4 +1,5 @@
 const { ipcRenderer, webUtils } = require('electron');
+const { on } = require('./on');
 
 // File explorer (tree/search/read), asset viewer bytes, and the terminal-link
 // resolver + external opener.
@@ -42,5 +43,5 @@ module.exports = {
   // Fired (debounced in main) whenever the open repo changes on disk, so the tree
   // can auto-refresh without a manual refresh button. `paths` lists the
   // repo-relative files that changed (null when the watcher couldn't tell).
-  onTreeChanged: (cb) => ipcRenderer.on('tree-changed', (_e, paths) => cb(paths)),
+  onTreeChanged: (cb) => on('tree-changed', cb),
 };

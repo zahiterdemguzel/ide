@@ -23,3 +23,22 @@ test('the oldest images are dropped past the count and byte caps, keeping indexe
   store.drop('s');
   assert.deepEqual(store.list('s'), []);
 });
+
+test('global byte cap evicts oldest session images first and tracks drops', () => {
+  const store = createSeenStore({ maxImages: 10, maxBytes: 100, globalMaxBytes: 120 });
+  store.add('s1', image('a', 'x'.repeat(50)));
+  store.add('s1', image('b', 'x'.repeat(50)));
+  store.add('s2', image('c', 'x'.repeat(50)));
+  // Total would be 150 > 120, so oldest image from oldest session (s1:a) is evicted.
+  assert.deepEqual(store.list('s1').map((i) => i.label), ['b']);
+  assert.deepEqual(store.list('s2').map((i) => i.label), ['c']);
+  // Adding another 50 to s3 evicts s1:b (leaving s1 empty and removed).
+  store.add('s3', image('d', 'x'.repeat(50)));
+  assert.deepEqual(store.list('s1'), []);
+  assert.deepEqual(store.list('s2').map((i) => i.label), ['c']);
+  assert.deepEqual(store.list('s3').map((i) => i.label), ['d']);
+  // Dropping s2 frees its bytes so s3 can add without evicting s3:d.
+  store.drop('s2');
+  store.add('s3', image('e', 'x'.repeat(50)));
+  assert.deepEqual(store.list('s3').map((i) => i.label), ['d', 'e']);
+});

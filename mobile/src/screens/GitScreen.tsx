@@ -8,7 +8,7 @@
 // Results come back as a toast (with a haptic) on success and an error dialog with
 // git's stderr on failure. Anything run from a sheet closes the sheet first: neither
 // a toast nor the error dialog can show over an open Modal.
-import React, { useCallback, useContext, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useContext, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import {
   View, Text, SectionList, FlatList, Pressable, TextInput, ActivityIndicator,
   KeyboardAvoidingView, Linking, Platform, StyleSheet,
@@ -132,7 +132,7 @@ export default function GitScreen({ navigation }: any) {
   const [status, setStatus] = useState<Status | null>(null);
   const [loadError, setLoadError] = useState('');
   const [refreshing, setRefreshing] = useState(false);
-  const [msg, setMsg] = useState('');
+  const commitBarRef = useRef<CommitBarHandle>(null);
   const [busy, setBusy] = useState(false);
   const [syncing, setSyncing] = useState<'pull' | 'push' | null>(null);
   const [branchOpen, setBranchOpen] = useState(false);
@@ -237,19 +237,22 @@ export default function GitScreen({ navigation }: any) {
     afterChange();
   };
 
-  const commit = () => {
+  const commit = useCallback(async (message: string): Promise<boolean> => {
     haptic.tap();
-    setWriting(!msg.trim());
-    run('Commit', async () => {
+    const trimmed = message.trim();
+    setWriting(!trimmed);
+    let ok = false;
+    await run('Commit', async () => {
       try {
-        const r = await conn!.req<Res>('git-commit', msg.trim());
-        if (r?.ok) setMsg('');
+        const r = await conn!.req<Res>('git-commit', trimmed);
+        if (r?.ok) ok = true;
         return r;
       } finally {
         setWriting(false);
       }
     }, 'Committed');
-  };
+    return ok;
+  }, [conn, refresh]);
 
   const stageToggle = (item: Entry, staged: boolean) => {
     haptic.tap();
@@ -301,10 +304,10 @@ export default function GitScreen({ navigation }: any) {
 
   // A message typed in the commit box replaces the old one; an empty box keeps it.
   const amend = () => {
-    const text = msg.trim();
+    const text = (commitBarRef.current?.getMessage() ?? '').trim();
     run('Amend', async () => {
       const r = await conn!.req<Res>('git-amend', text);
-      if (r?.ok && text) setMsg('');
+      if (r?.ok && text) commitBarRef.current?.clear();
       return r;
     }, 'Last commit amended');
   };
@@ -355,7 +358,7 @@ export default function GitScreen({ navigation }: any) {
     }
   };
 
-  const typedMessage = msg.trim();
+  const typedMessage = (commitBarRef.current?.getMessage() ?? '').trim();
   const menuActions: SheetAction[] = [
     { key: 'fetch', label: 'Fetch', icon: 'cloud-download-outline', hint: 'Check the remote for new commits', onPress: fetchRemote },
     { key: 'stash', label: 'Stashes…', icon: 'archive-outline', hint: 'Set changes aside, or bring them back', onPress: () => menuDismiss.schedule(() => setStashOpen(true)) },
@@ -385,11 +388,11 @@ export default function GitScreen({ navigation }: any) {
 
   // Empty sections are dropped rather than shown with a "(0)": on a phone a clean tree
   // should read as one calm empty state, not as two headers with nothing under them.
-  const sections = (status?.ok ? [
+  const sections = useMemo(() => (status?.ok ? [
     { key: 'conflicts', title: 'Conflicts', data: status.conflicts, staged: false, conflict: true },
     { key: 'staged', title: 'Staged', data: status.staged, staged: true, conflict: false },
     { key: 'unstaged', title: 'Changes', data: status.unstaged, staged: false, conflict: false },
-  ] : []).filter((s) => s.data.length > 0);
+  ] : []).filter((s) => s.data.length > 0), [status]);
 
   if (!project) {
     return (
@@ -581,31 +584,13 @@ export default function GitScreen({ navigation }: any) {
             }
           />
 
-          <View style={styles.commitBar}>
-            <TextInput
-              style={styles.input}
-              placeholder="Message — Claude writes one"
-              placeholderTextColor={color.faint}
-              value={msg}
-              onChangeText={setMsg}
-              accessibilityLabel="Commit message"
-            />
-            <Pressable
-              style={({ pressed }) => [
-                styles.commit, pressed && styles.commitPressed,
-                (busy || !dirty) && styles.commitOff,
-              ]}
-              disabled={busy || !dirty}
-              onPress={commit}
-              accessibilityRole="button"
-              accessibilityLabel={writing ? 'Writing commit message' : 'Commit'}
-              accessibilityState={{ disabled: busy || !dirty, busy: writing }}
-            >
-              {writing
-                ? <ActivityIndicator size="small" color={color.muted} />
-                : <Text style={[styles.commitLabel, !dirty && styles.commitLabelOff]}>Commit</Text>}
-            </Pressable>
-          </View>
+          <CommitBar
+            ref={commitBarRef}
+            busy={busy}
+            dirty={dirty}
+            writing={writing}
+            onCommit={commit}
+          />
         </KeyboardAvoidingView>
       )}
 
@@ -642,11 +627,62 @@ export default function GitScreen({ navigation }: any) {
   );
 }
 
+type CommitBarHandle = { getMessage: () => string; clear: () => void };
+
+// Isolated commit-message input bar so typing never re-renders GitScreen or its SectionList.
+const CommitBar = React.memo(React.forwardRef<CommitBarHandle, {
+  busy: boolean;
+  dirty: boolean;
+  writing: boolean;
+  onCommit: (message: string) => Promise<boolean>;
+}>(function CommitBar({ busy, dirty, writing, onCommit }, ref) {
+  const [msg, setMsg] = useState('');
+  const msgRef = useRef('');
+  msgRef.current = msg;
+
+  useImperativeHandle(ref, () => ({
+    getMessage: () => msgRef.current,
+    clear: () => setMsg(''),
+  }), []);
+
+  const submit = () => {
+    onCommit(msgRef.current).then((ok) => { if (ok) setMsg(''); });
+  };
+
+  return (
+    <View style={styles.commitBar}>
+      <TextInput
+        style={styles.input}
+        placeholder="Message — Claude writes one"
+        placeholderTextColor={color.faint}
+        value={msg}
+        onChangeText={setMsg}
+        accessibilityLabel="Commit message"
+      />
+      <Pressable
+        style={({ pressed }) => [
+          styles.commit, pressed && styles.commitPressed,
+          (busy || !dirty) && styles.commitOff,
+        ]}
+        disabled={busy || !dirty}
+        onPress={submit}
+        accessibilityRole="button"
+        accessibilityLabel={writing ? 'Writing commit message' : 'Commit'}
+        accessibilityState={{ disabled: busy || !dirty, busy: writing }}
+      >
+        {writing
+          ? <ActivityIndicator size="small" color={color.muted} />
+          : <Text style={[styles.commitLabel, !dirty && styles.commitLabelOff]}>Commit</Text>}
+      </Pressable>
+    </View>
+  );
+}));
+
 // One changed file. Laid out like a Files-tab row (icon, name, muted folder beneath) so
 // the two lists read as the same app, with the porcelain code as a tinted letter chip and
 // the actions as full-size tap targets rather than the bare glyphs they used to be.
 // Tapping the row itself opens its diff.
-function FileRow({ item, busy, staged, conflict, onOpen, onRevert, onToggle }: {
+const FileRow = React.memo(function FileRow({ item, busy, staged, conflict, onOpen, onRevert, onToggle }: {
   item: Entry;
   busy: boolean;
   staged: boolean;
@@ -716,7 +752,7 @@ function FileRow({ item, busy, staged, conflict, onOpen, onRevert, onToggle }: {
       )}
     </Pressable>
   );
-}
+});
 
 // A changed file's diff, fetched when its row is tapped, with the row's own actions
 // pinned under it. main re-checks the path at fetch time (another session may have
@@ -829,12 +865,14 @@ function BranchSheet({ open, current, onClose, onPick, onCreate, onDelete }: {
 
   useEffect(() => {
     if (!open || !conn) return;
+    let cancelled = false;
     setQuery('');
     setLoading(true);
     conn.req<{ ok: boolean; branches: Branch[] }>('git-branches')
-      .then((r) => setBranches(r?.branches ?? []))
-      .catch(() => setBranches([]))
-      .finally(() => setLoading(false));
+      .then((r) => { if (!cancelled) setBranches(r?.branches ?? []); })
+      .catch(() => { if (!cancelled) setBranches([]); })
+      .finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
   }, [open, conn]);
 
   const q = query.trim().toLowerCase();

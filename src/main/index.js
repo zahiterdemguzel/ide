@@ -13,8 +13,10 @@ require('./instance');
 require('./shell-path').adoptLoginShellPath();
 const { createWindow } = require('./window');
 const { installCadcraftProtocol } = require('./cadcraft-protocol');
-const { startHookServer } = require('./hook-server');
+const { startHookServer, stopHookServer } = require('./hook-server');
 const { killAllSessions, persistSessions } = require('./sessions');
+const { killAllConsoles } = require('./consoles');
+const { cleanupGitTemps } = require('./git');
 const { installCrashLogging } = require('./crashlog');
 const { installQuitGuard } = require('./quit-guard');
 
@@ -123,6 +125,7 @@ app.whenReady().then(() => {
 app.on('window-all-closed', () => {
   persistSessions();
   killAllSessions();
+  killAllConsoles();
   releaseNativeRuntimes();
   if (process.platform !== 'darwin') app.quit();
 });
@@ -130,7 +133,13 @@ app.on('window-all-closed', () => {
 // macOS keeps the app alive after the window closes; persist on the real quit too
 // so an active session that was never archived still survives the next launch.
 // Also tear the engine/proxy down here so nothing leaks on the darwin quit path.
-app.on('before-quit', () => { persistSessions(); releaseNativeRuntimes(); });
+app.on('before-quit', () => {
+  persistSessions();
+  killAllConsoles();
+  stopHookServer();
+  cleanupGitTemps();
+  releaseNativeRuntimes();
+});
 
 // Release every subsystem that holds native resources or model weights in RAM: the
 // local-model engine (and its translation proxy) and the voice recognizer. Each is
@@ -144,4 +153,9 @@ function releaseNativeRuntimes() {
   // Debug adapters are child processes; don't leave them orphaned.
   try { require('./debug').stopAllDebugSessions(); } catch { /* none running */ }
   try { require('./lsp').stopAllLanguageServers(); } catch { /* none running */ }
+  // Worker threads and auxiliary HTTP servers.
+  try { require('./db').stopDbWorker(); } catch { /* never started */ }
+  try { require('./diagram').stopDiagramWorker(); } catch { /* never started */ }
+  try { require('./account-proxy').stopAccountProxy(); } catch { /* never started */ }
+  try { require('./apk-server').stopApkServer(); } catch { /* never started */ }
 }

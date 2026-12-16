@@ -18,10 +18,17 @@ const debug = debugFor('p2p');
 // A negotiation that hasn't produced an open channel by now won't: the phone gives
 // up sooner (see mobile p2p.ts) and stays on the relay, so free what we hold.
 const NEGOTIATE_TIMEOUT_MS = 20000;
+const DISCONNECT_GRACE_MS = 10000;
 
-// opts: { hub, PeerConnection, iceServers?, negotiateTimeoutMs? }
+// opts: { hub, PeerConnection, iceServers?, negotiateTimeoutMs?, disconnectGraceMs? }
 // Returns the hub's `p2p` hook: { signal(clientNo, msg, reply), release(clientNo), closeAll(), linkCount() }.
-function createP2pHost({ hub, PeerConnection, iceServers = ICE_SERVERS, negotiateTimeoutMs = NEGOTIATE_TIMEOUT_MS }) {
+function createP2pHost({
+  hub,
+  PeerConnection,
+  iceServers = ICE_SERVERS,
+  negotiateTimeoutMs = NEGOTIATE_TIMEOUT_MS,
+  disconnectGraceMs = DISCONNECT_GRACE_MS,
+}) {
   const negotiating = new Map(); // signaling client no -> peer still being set up
   const links = new Set(); // peers whose data channel is open
 
@@ -29,16 +36,22 @@ function createP2pHost({ hub, PeerConnection, iceServers = ICE_SERVERS, negotiat
     if (peer.done) return;
     peer.done = true;
     clearTimeout(peer.timer);
+    clearTimeout(peer.disconnectTimer);
+    peer.disconnectTimer = null;
     if (negotiating.get(peer.signalNo) === peer) negotiating.delete(peer.signalNo);
     links.delete(peer);
     debug('teardown', { client: peer.signalNo, reason, links: links.size });
-    if (peer.hubClient) peer.hubClient.close();
-    try { peer.channel?.close(); } catch { /* already closed */ }
+    const { hubClient, channel } = peer;
+    peer.channel = null;
+    peer.hubClient = null;
+    if (hubClient) hubClient.close();
+    try { channel?.close(); } catch { /* already closed */ }
     try { peer.pc.close(); } catch { /* already closed */ }
   }
 
-  function sendFrame(peer, frame) {
-    for (const part of splitFrame(JSON.stringify(frame))) peer.channel.sendMessage(part);
+  function sendFrame(peer, frame, json) {
+    if (!peer.channel) return;
+    for (const part of splitFrame(json !== undefined ? json : JSON.stringify(frame))) peer.channel.sendMessage(part);
   }
 
   function openLink(peer) {
@@ -47,7 +60,7 @@ function createP2pHost({ hub, PeerConnection, iceServers = ICE_SERVERS, negotiat
     negotiating.delete(peer.signalNo);
     links.add(peer);
     debug('link open', { client: peer.signalNo, links: links.size });
-    peer.hubClient = hub.connect((frame) => { if (!peer.done) sendFrame(peer, frame); });
+    peer.hubClient = hub.connect((frame, json) => { if (!peer.done) sendFrame(peer, frame, json); });
     const assemble = createFrameAssembler((text) => peer.hubClient.handle(text));
     peer.channel.onMessage((message) => assemble(typeof message === 'string' ? message : Buffer.from(message).toString()));
   }
@@ -64,7 +77,7 @@ function createP2pHost({ hub, PeerConnection, iceServers = ICE_SERVERS, negotiat
     const previous = negotiating.get(signalNo);
     if (previous) teardown(previous, 'superseded');
     const pc = new PeerConnection(`ide-phone-${signalNo}`, { iceServers });
-    const peer = { signalNo, pc, channel: null, hubClient: null, done: false, timer: null };
+    const peer = { signalNo, pc, channel: null, hubClient: null, done: false, timer: null, disconnectTimer: null };
     negotiating.set(signalNo, peer);
     peer.timer = setTimeout(() => teardown(peer, 'negotiate-timeout'), negotiateTimeoutMs);
     peer.timer.unref?.();
@@ -74,7 +87,17 @@ function createP2pHost({ hub, PeerConnection, iceServers = ICE_SERVERS, negotiat
     pc.onDataChannel((channel) => attachChannel(peer, channel));
     pc.onStateChange((state) => {
       debug('state', { client: signalNo, state });
-      if (state === 'failed' || state === 'closed') teardown(peer, state);
+      if (state === 'failed' || state === 'closed') {
+        teardown(peer, state);
+      } else if (state === 'disconnected') {
+        if (!peer.disconnectTimer && !peer.done) {
+          peer.disconnectTimer = setTimeout(() => teardown(peer, 'disconnect-timeout'), disconnectGraceMs);
+          peer.disconnectTimer.unref?.();
+        }
+      } else if (state === 'connected') {
+        clearTimeout(peer.disconnectTimer);
+        peer.disconnectTimer = null;
+      }
     });
     pc.setRemoteDescription(sdp, 'offer');
     debug('offer accepted', { client: signalNo });
@@ -107,4 +130,4 @@ function createP2pHost({ hub, PeerConnection, iceServers = ICE_SERVERS, negotiat
   };
 }
 
-module.exports = { createP2pHost, NEGOTIATE_TIMEOUT_MS };
+module.exports = { createP2pHost, NEGOTIATE_TIMEOUT_MS, DISCONNECT_GRACE_MS };

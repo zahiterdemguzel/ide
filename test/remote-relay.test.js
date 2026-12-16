@@ -214,3 +214,78 @@ test('mobile sockets are closed when their own desktop leaves, and only theirs',
     assert.equal(await Promise.race([survivor, Promise.resolve('alive')]), 'alive');
   } finally { await relay.close(); }
 });
+
+test('mobile disconnecting from an empty room cleans up the room entry', async () => {
+  const http = require('http');
+  const relay = await startRelay({ port: 0, host: '127.0.0.1' });
+  const health = () => new Promise((resolve, reject) => {
+    http.get(`http://127.0.0.1:${relay.port}/healthz`, (res) => {
+      let body = '';
+      res.on('data', (c) => { body += c; });
+      res.on('end', () => resolve(body));
+    }).on('error', reject);
+  });
+  try {
+    const mobile = await open(`ws://127.0.0.1:${relay.port}/?room=emptyroom1&role=mobile`);
+    assert.match(await health(), /rooms=1/);
+    const closed = new Promise((r) => mobile.ws.on('close', r));
+    mobile.ws.close();
+    await closed;
+    // Give the relay's server-side close handler a tick to clean up.
+    await new Promise((r) => setTimeout(r, 20));
+    assert.match(await health(), /rooms=0/);
+  } finally { await relay.close(); }
+});
+
+test('demuxer handles HTTP request head split across CRLFCRLF boundary', async () => {
+  const net = require('net');
+  const relay = await startRelay({ port: 0, host: '127.0.0.1' });
+  try {
+    const response = await new Promise((resolve, reject) => {
+      const sock = net.connect(relay.port, '127.0.0.1', () => {
+        sock.write('GET /healthz HTTP/1.1\r\nHost: relay\r');
+        setTimeout(() => sock.write('\n\r\n'), 10);
+      });
+      let out = '';
+      sock.on('data', (c) => { out += c; });
+      sock.on('end', () => resolve(out));
+      sock.on('error', reject);
+    });
+    assert.match(response, /ide-relay ok rooms=0/);
+  } finally { await relay.close(); }
+});
+
+test('tunnel aborts slow browser download when socket buffer exceeds cap', async () => {
+  const net = require('net');
+  const relay = await startRelay({ port: 0, host: '127.0.0.1', maxTunnelSocketBuffer: 1024 });
+  try {
+    const desktop = await open(`ws://127.0.0.1:${relay.port}/?room=slowroom&role=desktop&instance=win-1`);
+    const sock = net.connect(relay.port, '127.0.0.1', () => {
+      sock.pause(); // stop reading so writes pile up in the relay's socket buffer
+      sock.write('GET / HTTP/1.1\r\nHost: relay\r\nCookie: _idetunnel=slowroom.win-1.3000\r\n\r\n');
+    });
+    sock.on('error', () => {});
+
+    const opened = await desktop.next();
+    assert.equal(opened.t, 'open');
+    await desktop.next(); // request head data frame
+
+    // Flood 256KB chunks until the relay's socket writableLength exceeds 1024 bytes and aborts.
+    const big = Buffer.alloc(256 * 1024, 65).toString('base64');
+    let closedFrame = null;
+    const waitClose = (async () => {
+      while (!closedFrame) {
+        const msg = await desktop.next();
+        if (msg.t === 'close') closedFrame = msg;
+      }
+    })();
+    for (let i = 0; i < 64 && !closedFrame; i++) {
+      desktop.send({ h: opened.h, t: 'data', b: big });
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    await waitClose;
+    assert.equal(closedFrame.h, opened.h);
+    assert.equal(closedFrame.t, 'close');
+    sock.destroy();
+  } finally { await relay.close(); }
+});

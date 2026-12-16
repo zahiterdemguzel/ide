@@ -24,9 +24,10 @@ import {
   onDocumentChange, setRepoRoot, getRepoRoot, absolutePathOf, fileKeyForUri, fileKeyForPath,
   ensureModelForUri, syncFromDisk, acceptDiskVersion, keepBufferVersion, docForModel, isAbsolutePath,
 } from '../editor/documents.js';
-import { initGutter, showGutterFor, onContentChanged, invalidateGitBaselines } from '../editor/gutter.js';
+import { initGutter, showGutterFor, onContentChanged, invalidateGitBaselines, evictGitBaseline } from '../editor/gutter.js';
 import { initStatusBar, updateStatusBar, showStatusBar } from '../editor/status-bar.js';
-import { initBreadcrumbs, renderBreadcrumbs, setPlainTitle } from '../editor/breadcrumbs.js';
+import { initBreadcrumbs, renderBreadcrumbs, setPlainTitle, clearSymbolCache } from '../editor/breadcrumbs.js';
+export { invalidateGitBaselines };
 import { toggleProblems } from '../editor/problems.js';
 import { openSymbolPicker, quickPick } from '../editor/symbol-picker.js';
 import {
@@ -327,12 +328,12 @@ function hookDoc(doc) {
   if (doc.hooked) return;
   doc.hooked = true;
   applyIndentation(doc);
-  doc.model.onDidChangeContent(() => {
+  doc.model.onDidChangeContent((e) => {
     if (isDirty(doc) && tabs.tabs.some((tab) => tab.file === doc.file && tab.preview)) {
       tabs = pinTab(tabs, doc.file);
       renderTabs(tabs);
     }
-    onContentChanged(doc);
+    onContentChanged(doc, e);
     // The JSON bar is not synced here: every edit also moves the cursor, and the
     // cursor handler already re-syncs it once per frame (it scans the whole buffer).
     scheduleAutoSave(doc);
@@ -395,7 +396,11 @@ async function closeDocsFromRoot(oldRoot) {
   for (const doc of allDocs()) disposeDoc(doc);
   tabs = emptyTabs();
   activeDoc = null;
-  if (editor) editor.setModel(null);
+  if (editor) {
+    showGutterFor(null);
+    editor.setModel(null);
+  }
+  clearSymbolCache();
   renderTabs(tabs);
 }
 
@@ -451,7 +456,11 @@ export async function closeFile(file) {
   }
   if (!tabs.tabs.length) {
     renderTabs(tabs);
-    if (editor) editor.setModel(null);
+    if (editor) {
+      showGutterFor(null);
+      editor.setModel(null);
+    }
+    clearSymbolCache();
     const { closeOverlay } = await import('./center.js');
     closeOverlay();
     return true;
@@ -525,7 +534,13 @@ function scheduleAutoSave(doc) {
 }
 
 onDocumentChange((doc, reason) => {
-  if (reason === 'disposed') return;
+  if (reason === 'disposed') {
+    evictGitBaseline(doc.file);
+    clearSymbolCache(doc.model);
+    if (jsonTextCache.model === doc.model) jsonTextCache = { model: null, version: -1, text: '' };
+    if (jsonInsCache.model === doc.model) jsonInsCache = { model: null, version: -1, offset: -1, result: null };
+    return;
+  }
   if (isDirty(doc) && !tabs.tabs.some((tab) => tab.file === doc.file)) tabs = addBackgroundTab(tabs, doc.file);
   renderTabs(tabs);
   if (doc !== activeDoc) return;
@@ -539,7 +554,6 @@ onDocumentChange((doc, reason) => {
 window.api.onTreeChanged((paths) => {
   if (!editor) return;
   syncFromDisk(paths);
-  invalidateGitBaselines();
 });
 
 // ── Disk conflict bar ───────────────────────────────────────────────────────
@@ -664,12 +678,14 @@ function baseDirOf(doc) {
 // by the same pure helper the terminal uses. Monaco finds URLs itself.
 function registerLinkProvider() {
   monaco.languages.registerLinkProvider('*', {
-    provideLinks(model) {
+    provideLinks(model, token) {
       const links = [];
       const lines = Math.min(model.getLineCount(), MAX_LINK_SCAN_LINES);
       for (let ln = 1; ln <= lines; ln++) {
+        if (token && token.isCancellationRequested) return { links: [] };
         const text = model.getLineContent(ln);
         if (text.length > 2000) continue;
+        if (!text.includes('/') && !text.includes('\\') && !text.includes(':')) continue;
         for (const link of findTerminalLinks(text)) {
           if (link.kind === 'url') continue;
           links.push({
@@ -1100,6 +1116,10 @@ function exitPreviewDom() {
   if (hostEl) hostEl.style.display = '';
 }
 
+export function exitFilePreview() {
+  exitPreviewDom();
+}
+
 function exitPreview() {
   if (!previewEl) return;
   exitPreviewDom();
@@ -1123,14 +1143,33 @@ previewToggle.addEventListener('keydown', (e) => {
 // is one undoable edit; then the placeholder is selected so typing replaces it.
 
 const MAX_JSON_BAR_CHARS = 1_000_000;
+let jsonTextCache = { model: null, version: -1, text: '' };
+let jsonInsCache = { model: null, version: -1, offset: -1, result: null };
+
+function jsonModelText(model) {
+  const version = model.getVersionId();
+  if (jsonTextCache.model === model && jsonTextCache.version === version) return jsonTextCache.text;
+  const text = model.getValue();
+  jsonTextCache = { model, version, text };
+  return text;
+}
+
 function currentJsonInsertion() {
   const doc = activeDoc;
   const pos = editor && editor.getPosition();
   if (!doc || doc.readOnly || previewEl || !pos || extOf(doc.file) !== 'json') return null;
   // A huge JSON file (a lockfile) would be copied and scanned from the top on every
   // cursor move; the add-item helper isn't worth that.
-  if (doc.model.getValueLength() > MAX_JSON_BAR_CHARS) return null;
-  return jsonInsertion(doc.model.getValue(), doc.model.getOffsetAt(pos));
+  const model = doc.model;
+  if (model.getValueLength() > MAX_JSON_BAR_CHARS) return null;
+  const version = model.getVersionId();
+  const offset = model.getOffsetAt(pos);
+  if (jsonInsCache.model === model && jsonInsCache.version === version && jsonInsCache.offset === offset) {
+    return jsonInsCache.result;
+  }
+  const result = jsonInsertion(jsonModelText(model), offset);
+  jsonInsCache = { model, version, offset, result };
+  return result;
 }
 
 function syncJsonBar() {

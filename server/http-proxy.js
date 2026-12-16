@@ -60,6 +60,7 @@ function startPortForward({ targetPort, host = '0.0.0.0', now } = {}) {
       res.writeHead(502, { 'content-type': 'text/plain' });
       res.end(`Bad gateway: nothing is listening on 127.0.0.1:${targetPort} (${err.code || err.message})\n`);
     });
+    res.on('close', () => { if (!res.writableEnded) upstream.destroy(); });
     req.pipe(upstream);
   });
 
@@ -89,6 +90,8 @@ function startPortForward({ targetPort, host = '0.0.0.0', now } = {}) {
     });
     upstream.on('error', () => socket.destroy());
     socket.on('error', () => upstream.destroy());
+    upstream.on('close', () => socket.destroy());
+    socket.on('close', () => upstream.destroy());
   });
 
   return new Promise((resolve, reject) => {

@@ -12,6 +12,15 @@ let callbacks = null;
 let symbolCache = { model: null, version: -1, symbols: null };
 let refreshTimer = null;
 let request = 0;
+let lastRenderKey = '';
+
+export function clearSymbolCache(model) {
+  if (!model || symbolCache.model === model) {
+    clearTimeout(refreshTimer);
+    symbolCache = { model: null, version: -1, symbols: null };
+    lastRenderKey = '';
+  }
+}
 
 // Monaco SymbolKind → a small letter badge + colour class (no icon font needed).
 const KIND_GLYPH = {
@@ -42,19 +51,22 @@ function sep() {
 
 // Render the trail for `file` with the caret at `position` in `model`.
 export function renderBreadcrumbs(file, model, position, { dirty = false } = {}) {
-  const parts = file.split(/[\\/]/).filter(Boolean);
-  const name = parts.pop() || file;
-  const nodes = [];
-  let acc = file.startsWith('/') ? '/' : '';
-  for (const folder of parts) {
-    acc += (acc && !acc.endsWith('/') ? '/' : '') + folder;
-    const target = acc;
-    nodes.push(part(folder, 'bc-folder', () => callbacks.revealFolder(target)), sep());
-  }
-  nodes.push(part(name + (dirty ? ' •' : ''), 'bc-file'));
   const symbols = symbolCache.model === model && symbolCache.version === model.getVersionId() ? symbolCache.symbols : null;
-  if (symbols && position) {
-    for (const sym of symbolPathAt(symbols, position.lineNumber, position.column)) {
+  const path = symbols && position ? symbolPathAt(symbols, position.lineNumber, position.column) : [];
+  const renderKey = `${file}\0${dirty ? 1 : 0}\0${path.map((s) => `${s.kind}:${s.name}`).join('\0')}`;
+  if (renderKey !== lastRenderKey) {
+    lastRenderKey = renderKey;
+    const parts = file.split(/[\\/]/).filter(Boolean);
+    const name = parts.pop() || file;
+    const nodes = [];
+    let acc = file.startsWith('/') ? '/' : '';
+    for (const folder of parts) {
+      acc += (acc && !acc.endsWith('/') ? '/' : '') + folder;
+      const target = acc;
+      nodes.push(part(folder, 'bc-folder', () => callbacks.revealFolder(target)), sep());
+    }
+    nodes.push(part(name + (dirty ? ' •' : ''), 'bc-file'));
+    for (const sym of path) {
       const [glyph, cls] = KIND_GLYPH[sym.kind] || ['•', 'var'];
       const btn = part(sym.name, 'bc-symbol', () => callbacks.revealRange(sym.selectionRange || sym.range));
       const icon = document.createElement('span');
@@ -63,9 +75,9 @@ export function renderBreadcrumbs(file, model, position, { dirty = false } = {})
       btn.prepend(icon);
       nodes.push(sep(), btn);
     }
+    el.replaceChildren(...nodes);
+    el.title = file;
   }
-  el.replaceChildren(...nodes);
-  el.title = file;
   if (model && (symbolCache.model !== model || symbolCache.version !== model.getVersionId())) scheduleSymbols(file, model);
 }
 
@@ -85,6 +97,7 @@ function scheduleSymbols(file, model) {
 // Plain title (diff view, notices) — no trail.
 export function setPlainTitle(text) {
   clearTimeout(refreshTimer);
+  lastRenderKey = '';
   el.replaceChildren(document.createTextNode(text));
   el.title = '';
 }

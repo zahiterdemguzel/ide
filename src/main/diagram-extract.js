@@ -172,7 +172,8 @@ function nestDefinitions(defs) {
   const stack = [];
   for (const def of defs) {
     while (stack.length && stack[stack.length - 1].end <= def.start) stack.pop();
-    const owner = stack[stack.length - 1];
+    const owner = stack[stack.length - 1] || null;
+    def._owner = owner;
     def.parent = owner ? (owner.parent ? `${owner.parent}.${owner.name}` : owner.name) : '';
     // An out-of-line C++ definition names its owner itself; trust that over the
     // (file-level) tree position.
@@ -182,14 +183,36 @@ function nestDefinitions(defs) {
   return defs;
 }
 
-// Which definition a use site (a call, a `new`) sits inside — the caller.
-function enclosingDef(defs, offset) {
+// Innermost definition enclosing `offset`. Uses O(log N) binary search + parent
+// chain when `defs` has been nested via nestDefinitions(); falls back to a linear
+// scan for ad-hoc unsorted inputs.
+function enclosingDefNode(defs, offset) {
+  if (!defs.length) return null;
+  if ('_owner' in defs[0]) {
+    let lo = 0;
+    let hi = defs.length - 1;
+    let idx = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      if (defs[mid].start <= offset) { idx = mid; lo = mid + 1; }
+      else hi = mid - 1;
+    }
+    let cur = idx >= 0 ? defs[idx] : null;
+    while (cur && cur.end <= offset) cur = cur._owner;
+    return cur;
+  }
   let best = null;
   for (const def of defs) {
     if (def.start <= offset && offset < def.end) {
       if (!best || def.start > best.start) best = def;
     }
   }
+  return best;
+}
+
+// Which definition a use site (a call, a `new`) sits inside — the caller.
+function enclosingDef(defs, offset) {
+  const best = enclosingDefNode(defs, offset);
   return best ? (best.parent ? `${best.parent}.${best.name}` : best.name) : null;
 }
 
@@ -251,6 +274,7 @@ function flattenCaptures(matches) {
 // Build one record from flattened captures plus the original source text.
 function fromCaptures(file, lang, captures, text) {
   const defs = [];
+  const nameCaps = [];
   const calls = [];
   const news = [];
   const imports = [];
@@ -260,20 +284,7 @@ function fromCaptures(file, lang, captures, text) {
     const kind = KIND_OF_CAPTURE(cap.name);
     if (kind) { defs.push({ kind, start: cap.start, end: cap.end, line: cap.line, endLine: cap.endLine }); continue; }
     switch (cap.name) {
-      case 'name': {
-        // The name belongs to the innermost still-unnamed definition enclosing
-        // it — innermost being the one that starts latest.
-        const owner = defs
-          .filter((d) => d.start <= cap.start && cap.end <= d.end && !d.name)
-          .sort((a, b) => a.start - b.start).pop();
-        if (owner) {
-          const { owner: qual, name } = splitQualified(cap.text);
-          owner.name = name;
-          owner.nameLine = cap.line;
-          if (qual) owner.ownerOverride = qual;
-        }
-        break;
-      }
+      case 'name': nameCaps.push(cap); break;
       case 'super': supers.push({ offset: cap.start, kind: 'extends', name: cleanTypeName(cap.text) }); break;
       case 'iface': supers.push({ offset: cap.start, kind: 'implements', name: cleanTypeName(cap.text) }); break;
       case 'call': calls.push({ offset: cap.start, name: cap.text, line: cap.line }); break;
@@ -281,6 +292,31 @@ function fromCaptures(file, lang, captures, text) {
       case 'new': news.push({ offset: cap.start, name: cleanTypeName(cap.text), line: cap.line }); break;
       case 'import': imports.push({ target: cleanImport(cap.text), line: cap.line }); break;
       default: break; // helper captures (@_req) carry no meaning of their own
+    }
+  }
+
+  // Match each @name capture to the innermost still-unnamed definition enclosing
+  // it in a single sorted sweep instead of O(N^2 log N) filter+sort.
+  defs.sort((a, b) => a.start - b.start || b.end - a.end);
+  nameCaps.sort((a, b) => a.start - b.start || a.end - b.end);
+  const active = [];
+  let defIdx = 0;
+  for (const cap of nameCaps) {
+    while (defIdx < defs.length && defs[defIdx].start <= cap.start) {
+      const d = defs[defIdx++];
+      if (d.end >= cap.start) active.push(d);
+    }
+    while (active.length && active[active.length - 1].end < cap.start) active.pop();
+    let owner = null;
+    for (let i = active.length - 1; i >= 0; i--) {
+      const d = active[i];
+      if (!d.name && cap.end <= d.end) { owner = d; break; }
+    }
+    if (owner) {
+      const { owner: qual, name } = splitQualified(cap.text);
+      owner.name = name;
+      owner.nameLine = cap.line;
+      if (qual) owner.ownerOverride = qual;
     }
   }
 
@@ -298,7 +334,7 @@ function fromCaptures(file, lang, captures, text) {
   // definition containing it. Type-position captures always sit inside their own
   // declaration, so this is unambiguous.
   for (const s of supers) {
-    const owner = named.filter((d) => d.start <= s.offset && s.offset < d.end).sort((a, b) => a.start - b.start).pop();
+    const owner = enclosingDefNode(named, s.offset);
     if (!owner) continue;
     const asInterface = s.kind === 'implements' || (lang === 'c_sharp' && csharpInterface(s.name));
     const list = asInterface ? (owner.implements ||= []) : (owner.extends ||= []);

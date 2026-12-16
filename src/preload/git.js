@@ -1,4 +1,5 @@
 const { ipcRenderer } = require('electron');
+const { on } = require('./on');
 
 // The shared repo: folder picker + git porcelain for the git pane.
 module.exports = {
@@ -14,16 +15,12 @@ module.exports = {
   worktreeRemove: (opts) => ipcRenderer.invoke('worktree-remove', opts),
   // Returns an unsubscribe: the copy dialog is opened per session creation, so
   // its listener must go away with it rather than stacking one per session.
-  onWorktreeProgress: (cb) => {
-    const fn = (_e, msg) => cb(msg);
-    ipcRenderer.on('worktree-progress', fn);
-    return () => ipcRenderer.removeListener('worktree-progress', fn);
-  },
+  onWorktreeProgress: (cb) => on('worktree-progress', cb),
   openFolder: () => ipcRenderer.invoke('open-folder'),
   openFolderPath: (dir) => ipcRenderer.invoke('open-folder-path', dir),
   getRecentFolders: () => ipcRenderer.invoke('get-recent-folders'),
   removeRecentFolder: (dir) => ipcRenderer.invoke('remove-recent-folder', dir),
-  onFolderChanged: (cb) => ipcRenderer.on('folder-changed', (_e, msg) => cb(msg)),
+  onFolderChanged: (cb) => on('folder-changed', cb),
   setWindowTitle: () => ipcRenderer.invoke('set-window-title'),
   gitIsRepo: () => ipcRenderer.invoke('git-is-repo'),
   createRepo: (opts) => ipcRenderer.invoke('create-repo', opts),

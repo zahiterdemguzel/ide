@@ -138,6 +138,7 @@ export async function showAsset(file, ext) {
   // be hundreds of MB, and <video> only needs the ranges it is playing.
   if (VIDEO_EXT.has(ext)) {
     const u = await window.api.fileUrl(file);
+    if (session !== active) return;
     if (!u.ok) { assetBody.textContent = u.error || 'Could not open file'; return; }
     renderVideo(u.url, ext, assetBody, registerCleanup);
     return;
@@ -182,10 +183,16 @@ export async function showAsset(file, ext) {
   const img = new Image();
   // PNGs small enough to paint pixel-by-pixel get the editor; the rest, zoom.
   img.onload = () => {
+    img.onload = img.onerror = null;
+    if (session !== active) return;
     if (ext === 'png' && img.naturalWidth < 200 && img.naturalHeight < 200) renderPixelEditor(file, img, assetBody, assetTools, registerCleanup);
     else renderImage(file, img, ext, assetBody, assetTools, registerCleanup);
   };
-  img.onerror = () => { assetBody.textContent = 'Could not decode image'; };
+  img.onerror = () => {
+    img.onload = img.onerror = null;
+    if (session !== active) return;
+    assetBody.textContent = 'Could not decode image';
+  };
   img.src = dataUrl;
 }
 
@@ -226,9 +233,15 @@ function renderModelCoordinator(file, base64, ext, body, tools, registerCleanup)
   viewTools.className = 'asset-view-tools';
   tools.insertBefore(viewTools, tools.firstChild);
 
+  let disposed = false;
+  let gen = 0;
   let subCleanup = null;
-  const registerSub = (fn) => { subCleanup = fn; };
+  const makeRegisterSub = (myGen) => (fn) => {
+    if (disposed || myGen !== gen) { fn(); return; }
+    subCleanup = fn;
+  };
   const clear = () => {
+    gen++;
     if (subCleanup) { subCleanup(); subCleanup = null; }
     viewTools.innerHTML = '';
     body.innerHTML = '';
@@ -239,26 +252,37 @@ function renderModelCoordinator(file, base64, ext, body, tools, registerCleanup)
   // guarded so a load/parse failure shows a message instead of a blank pane.
   const showView = async () => {
     clear();
+    const myGen = gen;
     tools.classList.remove('asset-edit-mode');
     try {
       const { renderModel } = await import('./model.js');
-      renderModel(base64, ext, body, viewTools, registerSub, editable ? showEdit : null);
+      if (disposed || myGen !== gen) return;
+      renderModel(base64, ext, body, viewTools, makeRegisterSub(myGen), editable ? showEdit : null);
     } catch (e) {
+      if (disposed || myGen !== gen) return;
       body.textContent = 'Could not open 3D model: ' + (e && e.message ? e.message : e);
     }
   };
   const showEdit = async () => {
     clear();
+    const myGen = gen;
     tools.classList.add('asset-edit-mode');
     try {
       const { renderModelEditor } = await import('./model-editor.js');
-      renderModelEditor(file, base64, ext, body, viewTools, registerSub);
+      if (disposed || myGen !== gen) return;
+      renderModelEditor(file, base64, ext, body, viewTools, makeRegisterSub(myGen));
     } catch (e) {
+      if (disposed || myGen !== gen) return;
       body.textContent = 'Could not open 3D editor: ' + (e && e.message ? e.message : e);
     }
   };
 
-  registerCleanup(() => { if (subCleanup) subCleanup(); tools.classList.remove('asset-edit-mode'); });
+  registerCleanup(() => {
+    disposed = true;
+    gen++;
+    if (subCleanup) { subCleanup(); subCleanup = null; }
+    tools.classList.remove('asset-edit-mode');
+  });
   showView();
 }
 
@@ -274,22 +298,34 @@ function renderSceneCoordinator(file, body, tools, registerCleanup) {
   viewTools.className = 'asset-view-tools';
   tools.insertBefore(viewTools, tools.firstChild);
 
+  let disposed = false;
+  let gen = 0;
   let subCleanup = null;
-  const registerSub = (fn) => { subCleanup = fn; };
+  const makeRegisterSub = (myGen) => (fn) => {
+    if (disposed || myGen !== gen) { fn(); return; }
+    subCleanup = fn;
+  };
   const clear = () => {
+    gen++;
     if (subCleanup) { subCleanup(); subCleanup = null; }
     viewTools.innerHTML = '';
     body.innerHTML = '';
   };
-  registerCleanup(() => { if (subCleanup) subCleanup(); });
+  registerCleanup(() => {
+    disposed = true;
+    gen++;
+    if (subCleanup) { subCleanup(); subCleanup = null; }
+  });
 
   (async () => {
     let text;
     try {
       const r = await window.api.readText(file);
+      if (disposed) return;
       if (!r.ok) { body.textContent = r.error || 'Could not read file'; return; }
       text = r.text;
     } catch (e) {
+      if (disposed) return;
       body.textContent = 'Could not read scene: ' + (e && e.message ? e.message : e);
       return;
     }
@@ -303,19 +339,25 @@ function renderSceneCoordinator(file, body, tools, registerCleanup) {
     };
     const show2d = async () => {
       clear();
+      const myGen = gen;
       try {
         const [{ renderUiSceneEditor }, fresh] = await Promise.all([import('./ui-editor.js'), reread()]);
-        renderUiSceneEditor(file, fresh, body, viewTools, registerSub, show3d);
+        if (disposed || myGen !== gen) return;
+        renderUiSceneEditor(file, fresh, body, viewTools, makeRegisterSub(myGen), show3d);
       } catch (e) {
+        if (disposed || myGen !== gen) return;
         body.textContent = 'Could not open UI editor: ' + (e && e.message ? e.message : e);
       }
     };
     const show3d = async () => {
       clear();
+      const myGen = gen;
       try {
         const [{ renderSceneEditor }, fresh] = await Promise.all([import('./scene-editor.js'), reread()]);
-        renderSceneEditor(file, fresh, body, viewTools, registerSub, show2d);
+        if (disposed || myGen !== gen) return;
+        renderSceneEditor(file, fresh, body, viewTools, makeRegisterSub(myGen), show2d);
       } catch (e) {
+        if (disposed || myGen !== gen) return;
         body.textContent = 'Could not open scene: ' + (e && e.message ? e.message : e);
       }
     };
@@ -325,8 +367,10 @@ function renderSceneCoordinator(file, body, tools, registerCleanup) {
         import('../../shared/tscn.js'),
         import('../../shared/scene-kind.js'),
       ]);
+      if (disposed) return;
       if (sceneKind(parseTscn(text)) === '2d') { show2d(); return; }
     } catch { /* fall through to the 3D editor */ }
+    if (disposed) return;
     show3d();
   })();
 }
@@ -340,9 +384,15 @@ function renderPdfCoordinator(file, base64, ext, body, tools, registerCleanup) {
   viewTools.className = 'asset-view-tools';
   tools.insertBefore(viewTools, tools.firstChild);
 
+  let disposed = false;
+  let gen = 0;
   let subCleanup = null;
-  const registerSub = (fn) => { subCleanup = fn; };
+  const makeRegisterSub = (myGen) => (fn) => {
+    if (disposed || myGen !== gen) { fn(); return; }
+    subCleanup = fn;
+  };
   const clear = () => {
+    gen++;
     if (subCleanup) { subCleanup(); subCleanup = null; }
     viewTools.innerHTML = '';
     body.innerHTML = '';
@@ -350,29 +400,41 @@ function renderPdfCoordinator(file, base64, ext, body, tools, registerCleanup) {
 
   const showView = async () => {
     clear();
+    const myGen = gen;
     tools.classList.remove('asset-edit-mode');
     try {
       const { renderPdfView } = await import('./pdf-view.js');
-      await renderPdfView(base64, body, viewTools, registerSub, showEdit);
+      if (disposed || myGen !== gen) return;
+      await renderPdfView(base64, body, viewTools, makeRegisterSub(myGen), showEdit);
     } catch (e) {
+      if (disposed || myGen !== gen) return;
       body.textContent = 'Could not open PDF: ' + (e && e.message ? e.message : e);
     }
   };
   const showEdit = async () => {
     clear();
+    const myGen = gen;
     tools.classList.add('asset-edit-mode');
     try {
       const { renderPdfEditor } = await import('./pdf-editor.js');
-      await renderPdfEditor(file, base64, body, viewTools, registerSub, (newBase64) => {
+      if (disposed || myGen !== gen) return;
+      await renderPdfEditor(file, base64, body, viewTools, makeRegisterSub(myGen), (newBase64) => {
+        if (disposed) return;
         base64 = newBase64; // the saved bytes become the view's baseline
         showView();
       });
     } catch (e) {
+      if (disposed || myGen !== gen) return;
       body.textContent = 'Could not open PDF editor: ' + (e && e.message ? e.message : e);
     }
   };
 
-  registerCleanup(() => { if (subCleanup) subCleanup(); tools.classList.remove('asset-edit-mode'); });
+  registerCleanup(() => {
+    disposed = true;
+    gen++;
+    if (subCleanup) { subCleanup(); subCleanup = null; }
+    tools.classList.remove('asset-edit-mode');
+  });
   showView();
 }
 
@@ -386,9 +448,15 @@ function renderVectorCoordinator(file, base64, ext, body, tools, registerCleanup
   viewTools.className = 'asset-view-tools';
   tools.insertBefore(viewTools, tools.firstChild);
 
+  let disposed = false;
+  let gen = 0;
   let subCleanup = null;
-  const registerSub = (fn) => { subCleanup = fn; };
+  const makeRegisterSub = (myGen) => (fn) => {
+    if (disposed || myGen !== gen) { fn(); return; }
+    subCleanup = fn;
+  };
   const clear = () => {
+    gen++;
     if (subCleanup) { subCleanup(); subCleanup = null; }
     viewTools.innerHTML = '';
     body.innerHTML = '';
@@ -397,25 +465,36 @@ function renderVectorCoordinator(file, base64, ext, body, tools, registerCleanup
   const editable = EDITABLE_VECTOR_EXT.has(ext);
   const showView = async () => {
     clear();
+    const myGen = gen;
     tools.classList.remove('asset-edit-mode');
     try {
       const { renderVectorView } = await import('./vector-view.js');
-      renderVectorView(file, base64, ext, body, viewTools, registerSub, editable ? showEdit : null);
+      if (disposed || myGen !== gen) return;
+      renderVectorView(file, base64, ext, body, viewTools, makeRegisterSub(myGen), editable ? showEdit : null);
     } catch (e) {
+      if (disposed || myGen !== gen) return;
       body.textContent = 'Could not open vector file: ' + (e && e.message ? e.message : e);
     }
   };
   const showEdit = async () => {
     clear();
+    const myGen = gen;
     tools.classList.add('asset-edit-mode');
     try {
       const { renderVectorEditor } = await import('./vector-editor.js');
-      renderVectorEditor(file, base64, ext, body, viewTools, registerSub);
+      if (disposed || myGen !== gen) return;
+      renderVectorEditor(file, base64, ext, body, viewTools, makeRegisterSub(myGen));
     } catch (e) {
+      if (disposed || myGen !== gen) return;
       body.textContent = 'Could not open vector editor: ' + (e && e.message ? e.message : e);
     }
   };
 
-  registerCleanup(() => { if (subCleanup) subCleanup(); tools.classList.remove('asset-edit-mode'); });
+  registerCleanup(() => {
+    disposed = true;
+    gen++;
+    if (subCleanup) { subCleanup(); subCleanup = null; }
+    tools.classList.remove('asset-edit-mode');
+  });
   showView();
 }

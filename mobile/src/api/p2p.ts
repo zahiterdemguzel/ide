@@ -34,19 +34,40 @@ export function splitFrame(text: string): string[] {
   return parts;
 }
 
+const MAX_FRAME_CHARS = 16 * 1024 * 1024;
+
 function createFrameAssembler(onFrame: (text: string) => void) {
   let pending: string[] = [];
+  let pendingChars = 0;
   return (message: string) => {
     const head = message[0];
-    if (head === PART) { pending.push(message.slice(1)); return; }
+    if (head === PART) {
+      const part = message.slice(1);
+      pendingChars += part.length;
+      if (pendingChars > MAX_FRAME_CHARS) {
+        pending = [];
+        pendingChars = 0;
+        return;
+      }
+      pending.push(part);
+      return;
+    }
     if (head === LAST_PART) {
-      pending.push(message.slice(1));
+      const part = message.slice(1);
+      if (pendingChars + part.length > MAX_FRAME_CHARS) {
+        pending = [];
+        pendingChars = 0;
+        return;
+      }
+      pending.push(part);
       const frame = pending.join('');
       pending = [];
+      pendingChars = 0;
       onFrame(frame);
       return;
     }
     pending = [];
+    pendingChars = 0;
     onFrame(message);
   };
 }

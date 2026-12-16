@@ -14,7 +14,7 @@ export function renderPixelEditor(file, img, body, tools, registerCleanup) {
   const canvas = document.createElement('canvas');
   canvas.width = w; canvas.height = h;
   canvas.className = 'pixel-canvas';
-  const ctx = canvas.getContext('2d');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
   ctx.drawImage(img, 0, 0);
 
   // A pixel-boundary grid overlaid on the canvas; only shown once pixels are big

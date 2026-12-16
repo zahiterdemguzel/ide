@@ -106,6 +106,9 @@ function close() {
   window.removeEventListener('keydown', onKey, true);
   backdrop.remove();
   backdrop = null;
+  results = [];
+  input = null;
+  list = null;
 }
 
 function onKey(e) {

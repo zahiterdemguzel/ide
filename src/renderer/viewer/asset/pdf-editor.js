@@ -14,16 +14,37 @@ import { refreshGit } from '../../git-pane.js';
 const THUMB_WIDTH = 150;
 
 export async function renderPdfEditor(file, base64, body, tools, registerSub, onSaved) {
-  const doc = await openPdf(base64);
+  let destroyed = false;
+  let doc = null;
+  let onKey = null;
+  const thumbs = [];
+
+  registerSub(() => {
+    destroyed = true;
+    if (onKey) { document.removeEventListener('keydown', onKey); onKey = null; }
+    if (doc) { doc.destroy(); doc = null; }
+    for (const c of thumbs) { c.width = 0; c.height = 0; }
+    thumbs.length = 0;
+  });
+
+  const loaded = await openPdf(base64);
+  if (destroyed) { loaded.destroy(); return; }
+  doc = loaded;
   const pageCount = doc.numPages;
 
   // Thumbnails are keyed by *source* page index and rendered once — reordering
   // or rotating only moves/transforms the cached canvas, never re-renders.
-  const thumbs = [];
   for (let n = 1; n <= pageCount; n++) {
-    thumbs.push(await renderPageCanvas(await doc.getPage(n), THUMB_WIDTH));
+    if (destroyed) return;
+    const page = await doc.getPage(n);
+    if (destroyed) { page.cleanup(); return; }
+    const canvas = await renderPageCanvas(page, THUMB_WIDTH);
+    if (destroyed) { canvas.width = 0; canvas.height = 0; return; }
+    thumbs.push(canvas);
   }
   doc.destroy();
+  doc = null;
+  if (destroyed) return;
 
   let pages = makePages(pageCount);
   let selected = 0;
@@ -116,7 +137,7 @@ export async function renderPdfEditor(file, base64, body, tools, registerSub, on
   function undo() { if (undoStack.length) { redoStack.push(pages); pages = undoStack.pop(); if (selected >= pages.length) selected = pages.length - 1; paint(); } }
   function redo() { if (redoStack.length) { undoStack.push(pages); pages = redoStack.pop(); if (selected >= pages.length) selected = pages.length - 1; paint(); } }
 
-  const onKey = (e) => {
+  onKey = (e) => {
     const mod = e.ctrlKey || e.metaKey;
     if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); save(); }
     else if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); undo(); }
@@ -126,7 +147,5 @@ export async function renderPdfEditor(file, base64, body, tools, registerSub, on
     else if (e.key === 'ArrowRight' && selected < pages.length - 1) { selected++; paint(); }
   };
   document.addEventListener('keydown', onKey);
-
-  registerSub(() => document.removeEventListener('keydown', onKey));
   paint();
 }

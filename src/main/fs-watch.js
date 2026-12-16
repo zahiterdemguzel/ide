@@ -32,50 +32,96 @@ const { isNoiseEvent } = require('./fs-watch-lib');
 // that we aren't racing the writer to read a half-written file.
 const QUIET_MS = 1500;
 
-// A watcher is shared by every session on the same tree and ref-counted, since
-// sessions on one project are the normal case.
-const watchers = new Map(); // resolved repo path -> { watcher, refs, timer, onSettle }
+// A watcher is shared by every consumer on the same tree (sessions' settle
+// tracking and the explorer's tree refresh) and ref-counted, so opening a repo
+// never spawns duplicate recursive OS watchers on the same root.
+const watchers = new Map(); // resolved repo path -> { watcher, refs, timer, settleListeners, rawListeners }
 
 function settle(entry, repo) {
   clearTimeout(entry.timer);
   entry.timer = setTimeout(() => {
     entry.timer = null;
-    try { entry.onSettle(repo); } catch { /* a settle diff must never take the app down */ }
+    for (const fn of [...entry.settleListeners]) {
+      try { fn(repo); } catch { /* a settle diff must never take the app down */ }
+    }
   }, QUIET_MS);
 }
 
-// Start (or join) the watcher for `repo`. `onSettle(repo)` is called once the
-// tree has been quiet for QUIET_MS after a non-noise change. Returns a release
-// function; the watcher closes when the last holder releases it.
-function watchRepo(repo, onSettle) {
+function acquireEntry(repo) {
   const key = path.resolve(repo);
   let entry = watchers.get(key);
   if (!entry) {
-    entry = { watcher: null, refs: 0, timer: null, onSettle };
+    entry = {
+      watcher: null,
+      refs: 0,
+      timer: null,
+      settleListeners: new Set(),
+      rawListeners: new Set(),
+    };
     try {
       // Recursive watching is native on Windows and macOS and supported on Linux
       // from Node 20.13; anything older (or an OS watch limit) throws here and we
       // run without a watcher rather than walking the tree ourselves.
-      entry.watcher = fs.watch(key, { recursive: true, persistent: false }, (_ev, name) => {
-        if (name && isNoiseEvent(String(name))) return;
-        settle(entry, key);
+      entry.watcher = fs.watch(key, { recursive: true, persistent: false }, (ev, name) => {
+        for (const fn of [...entry.rawListeners]) {
+          try { fn(ev, name); } catch { /* listener error must not break other subscribers */ }
+        }
+        if (entry.settleListeners.size > 0) {
+          if (name && isNoiseEvent(String(name))) return;
+          settle(entry, key);
+        }
       });
-      entry.watcher.on('error', () => { /* the tree went away; the diff path still works */ });
+      entry.watcher.on('error', () => {
+        try { entry.watcher && entry.watcher.close(); } catch { /* already closed */ }
+        entry.watcher = null;
+      });
     } catch {
       entry.watcher = null;
     }
     watchers.set(key, entry);
   }
   entry.refs++;
+  return { key, entry };
+}
+
+function releaseEntry(key, entry) {
+  entry.refs--;
+  if (entry.refs > 0) return;
+  clearTimeout(entry.timer);
+  try { entry.watcher && entry.watcher.close(); } catch { /* already closed */ }
+  watchers.delete(key);
+}
+
+// Start (or join) the watcher for `repo`. `onSettle(repo)` is called once the
+// tree has been quiet for QUIET_MS after a non-noise change. Returns a release
+// function; the watcher closes when the last holder releases it.
+function watchRepo(repo, onSettle) {
+  const { key, entry } = acquireEntry(repo);
+  if (onSettle) entry.settleListeners.add(onSettle);
   let released = false;
   return () => {
     if (released) return;
     released = true;
-    entry.refs--;
-    if (entry.refs > 0) return;
-    clearTimeout(entry.timer);
-    try { entry.watcher && entry.watcher.close(); } catch { /* already closed */ }
-    watchers.delete(key);
+    if (onSettle) entry.settleListeners.delete(onSettle);
+    if (entry.settleListeners.size === 0 && entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    releaseEntry(key, entry);
+  };
+}
+
+// Subscribe to raw `(event, filename)` events on `repo`, sharing the same
+// ref-counted recursive watcher as `watchRepo`. Returns a release function.
+function subscribeRepo(repo, onEvent) {
+  const { key, entry } = acquireEntry(repo);
+  if (onEvent) entry.rawListeners.add(onEvent);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    if (onEvent) entry.rawListeners.delete(onEvent);
+    releaseEntry(key, entry);
   };
 }
 
@@ -94,4 +140,4 @@ function stopAll() {
   watchers.clear();
 }
 
-module.exports = { watchRepo, isWatching, stopAll, QUIET_MS };
+module.exports = { watchRepo, subscribeRepo, isWatching, stopAll, QUIET_MS };

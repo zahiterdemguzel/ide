@@ -18,7 +18,10 @@ const crypto = require('crypto');
 
 const TOKEN_TTL_MS = 5 * 60 * 1000;
 let server = null;
+let startPromise = null;
 let port = 0;
+let expireTimer = null;
+let activeStreams = 0;
 const tokens = new Map(); // token -> { absPath, name, expires }
 
 // Every address a phone on the same network might dial, private ranges first — a dev
@@ -34,14 +37,49 @@ function lanAddresses() {
   return addrs.sort((a, b) => isPrivate(b) - isPrivate(a));
 }
 
+function clearExpireTimer() {
+  if (expireTimer) {
+    clearTimeout(expireTimer);
+    expireTimer = null;
+  }
+}
+
+function stopApkServer() {
+  clearExpireTimer();
+  startPromise = null;
+  tokens.clear();
+  if (!server) return;
+  try { server.close(); } catch { /* already closing */ }
+  server = null;
+  port = 0;
+}
+
+function schedulePurge() {
+  clearExpireTimer();
+  if (!tokens.size) {
+    if (activeStreams === 0 && server) stopApkServer();
+    return;
+  }
+  let soonest = Infinity;
+  for (const e of tokens.values()) if (e.expires < soonest) soonest = e.expires;
+  const delay = Math.max(1000, soonest - Date.now() + 100);
+  expireTimer = setTimeout(() => {
+    expireTimer = null;
+    purge();
+    schedulePurge();
+  }, delay);
+  if (expireTimer.unref) expireTimer.unref();
+}
+
 function purge() {
   const now = Date.now();
   for (const [t, e] of tokens) if (e.expires < now) tokens.delete(t);
 }
 
 function ensureServer() {
-  if (server) return Promise.resolve();
-  server = http.createServer((req, res) => {
+  if (server && port) return Promise.resolve();
+  if (startPromise) return startPromise;
+  const s = http.createServer((req, res) => {
     purge();
     const m = /^\/apk\/([a-f0-9]{32})$/.exec((req.url || '').split('?')[0]);
     const entry = m && tokens.get(m[1]);
@@ -53,13 +91,32 @@ function ensureServer() {
       'Content-Length': st.size,
       'Content-Disposition': `attachment; filename="${entry.name}"`,
     });
-    fs.createReadStream(entry.absPath).on('error', () => res.destroy()).pipe(res);
+    activeStreams += 1;
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      activeStreams = Math.max(0, activeStreams - 1);
+      purge();
+      if (tokens.size === 0 && activeStreams === 0) stopApkServer();
+    };
+    const stream = fs.createReadStream(entry.absPath);
+    stream.on('error', () => { res.destroy(); finish(); });
+    res.on('close', () => { stream.destroy(); finish(); });
+    res.on('finish', finish);
+    stream.pipe(res);
   });
-  return new Promise((resolve, reject) => {
-    server.once('error', reject);
+  server = s;
+  startPromise = new Promise((resolve, reject) => {
+    s.once('error', (err) => {
+      if (server === s) server = null;
+      startPromise = null;
+      reject(err);
+    });
     // 0.0.0.0 so the phone can reach it; the token is what actually guards a file.
-    server.listen(0, '0.0.0.0', () => { port = server.address().port; resolve(); });
+    s.listen(0, '0.0.0.0', () => { port = s.address().port; resolve(); });
   });
+  return startPromise;
 }
 
 // Publish `absPath` under a fresh token. Returns one candidate URL per LAN address
@@ -68,11 +125,13 @@ function ensureServer() {
 // port-forward proxy, which rides the desktop's *outbound* relay connection and so
 // works even when inbound LAN connections are blocked).
 async function publishApk(absPath, name) {
+  purge();
   await ensureServer();
   const token = crypto.randomBytes(16).toString('hex');
   tokens.set(token, { absPath, name, expires: Date.now() + TOKEN_TTL_MS });
+  schedulePurge();
   const apkPath = `/apk/${token}`;
   return { urls: lanAddresses().map((host) => `http://${host}:${port}${apkPath}`), port, path: apkPath };
 }
 
-module.exports = { publishApk };
+module.exports = { publishApk, stopApkServer };

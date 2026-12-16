@@ -50,11 +50,45 @@ async function getLlamaInstance() {
 // enormously (10k to 40k+ tokens) between setups; a fixed size either wastes memory
 // or is too small and the CLI's context-shift fails with "context shift strategy did
 // not return a history that fits" (surfaced as an empty/502 reply).
-let loaded = null; // { name, model, chat, context, contextSize, cpu }
+let loaded = null; // { name, model, chat, sequence, context, contextSize, cpu }
+let idleTimer = null;
 
 const CTX_MIN = 8192; // floor for small prompts
 const CTX_MAX = 65536; // hard cap — beyond this local models degrade and KV memory explodes
 const CTX_RESERVE = 3072; // headroom for the model's own reply + chat-format overhead
+const IDLE_UNLOAD_MS = 5 * 60 * 1000;
+
+function clearIdleTimer() {
+  if (idleTimer) {
+    clearTimeout(idleTimer);
+    idleTimer = null;
+  }
+}
+
+function scheduleIdleUnload() {
+  clearIdleTimer();
+  if (!loaded) return;
+  idleTimer = setTimeout(() => {
+    idleTimer = null;
+    withGenLock(() => unload()).catch(() => {});
+  }, IDLE_UNLOAD_MS);
+  if (idleTimer.unref) idleTimer.unref();
+}
+
+async function disposeContext(entry) {
+  if (!entry) return;
+  const { sequence, context } = entry;
+  entry.chat = null;
+  entry.sequence = null;
+  entry.context = null;
+  entry.contextSize = 0;
+  if (sequence && typeof sequence.dispose === 'function') {
+    try { await sequence.dispose(); } catch { /* best effort */ }
+  }
+  if (context && typeof context.dispose === 'function') {
+    try { await context.dispose(); } catch { /* best effort */ }
+  }
+}
 
 async function loadModel(name) {
   if (loaded && loaded.name === name) return loaded;
@@ -65,7 +99,7 @@ async function loadModel(name) {
   }
   const llama = await getLlamaInstance();
   const model = await llama.loadModel({ modelPath: file });
-  loaded = { name, model, chat: null, context: null, contextSize: 0, cpu: false };
+  loaded = { name, model, chat: null, sequence: null, context: null, contextSize: 0, cpu: false };
   return loaded;
 }
 
@@ -94,10 +128,11 @@ function desiredContextSize(promptTokens, trainCtx) {
 // KV cache so a big context fits more often); if it won't fit, reloads the model on
 // CPU/system RAM, where a large context always fits — slower, but it actually works.
 async function ensureContext(size) {
-  if (loaded.context && loaded.contextSize >= size) return loaded.chat;
+  const oversized = loaded.contextSize > 16384 && size < loaded.contextSize * 0.5;
+  if (loaded.context && loaded.contextSize >= size && !oversized) return loaded.chat;
   const { LlamaChat } = await nlc();
   const llama = await getLlamaInstance();
-  if (loaded.context) { try { loaded.context.dispose(); } catch { /* best effort */ } loaded.context = null; loaded.chat = null; }
+  if (loaded.context) await disposeContext(loaded);
 
   let context = null;
   if (!loaded.cpu) {
@@ -113,18 +148,21 @@ async function ensureContext(size) {
     }
     context = await loaded.model.createContext({ contextSize: size });
   }
+  const sequence = context.getSequence();
   loaded.context = context;
+  loaded.sequence = sequence;
   loaded.contextSize = context.contextSize;
-  loaded.chat = new LlamaChat({ contextSequence: context.getSequence() });
+  loaded.chat = new LlamaChat({ contextSequence: sequence });
   console.error('[custom-models]', loaded.name, 'context ready:', loaded.contextSize, loaded.cpu ? '(CPU)' : '(GPU)');
   return loaded.chat;
 }
 
 async function unload() {
+  clearIdleTimer();
   const cur = loaded;
   loaded = null;
   if (!cur) return;
-  try { if (cur.context) cur.context.dispose(); } catch { /* best effort */ }
+  await disposeContext(cur);
   try { await cur.model.dispose(); } catch { /* best effort */ }
 }
 
@@ -143,66 +181,72 @@ function withGenLock(fn) {
 // response so the non-streaming path can build a one-shot Anthropic message.
 async function chat(ollamaBody = {}, { onChunk, signal } = {}) {
   const name = String(ollamaBody.model || '');
+  clearIdleTimer();
   return withGenLock(async () => {
-    const { model } = await loadModel(name);
-    const promptTokens = estimatePromptTokens(model, ollamaBody);
-    console.error('[custom-models]', name, 'incoming prompt ~', promptTokens, 'tokens');
-    if (promptTokens + CTX_RESERVE > CTX_MAX) {
-      throw new Error(`This session's prompt is ~${promptTokens} tokens, larger than the local model limit (${CTX_MAX}). Disable some MCP servers/tools for this session or use a smaller system prompt — local models can't hold a prompt this big.`);
+    clearIdleTimer();
+    try {
+      const { model } = await loadModel(name);
+      const promptTokens = estimatePromptTokens(model, ollamaBody);
+      console.error('[custom-models]', name, 'incoming prompt ~', promptTokens, 'tokens');
+      if (promptTokens + CTX_RESERVE > CTX_MAX) {
+        throw new Error(`This session's prompt is ~${promptTokens} tokens, larger than the local model limit (${CTX_MAX}). Disable some MCP servers/tools for this session or use a smaller system prompt — local models can't hold a prompt this big.`);
+      }
+      const llamaChat = await ensureContext(desiredContextSize(promptTokens, model.trainContextSize));
+      const history = buildHistory(ollamaBody.messages);
+      const functions = buildFunctions(ollamaBody.tools);
+      const toolNames = functions ? Object.keys(functions) : [];
+      const emit = (chunk) => { if (onChunk) onChunk(chunk); };
+
+      // Small models often print a tool call as JSON text instead of emitting native
+      // tool-call tokens. So when tools are offered and the reply *starts* like one, we
+      // withhold streaming it as text ('hold'); if it salvages to a real call we convert
+      // it (and never show the raw JSON), otherwise we flush it as normal text. Replies
+      // that don't look like a call stream through immediately as before.
+      let text = '';
+      let streamedLen = 0;
+      let mode = null; // null=undecided, 'stream' | 'hold'
+      const flushPending = () => {
+        const pending = text.slice(streamedLen);
+        if (!pending) return;
+        streamedLen = text.length;
+        emit({ model: name, message: { role: 'assistant', content: pending }, done: false });
+      };
+
+      const res = await llamaChat.generateResponse(history, {
+        ...buildGenOptions(ollamaBody.options),
+        functions,
+        signal,
+        stopOnAbortSignal: true,
+        onTextChunk(piece) {
+          if (!piece) return;
+          text += piece;
+          if (mode === null) {
+            if (!text.trim()) return; // wait for the first non-whitespace char to decide
+            mode = (toolNames.length && looksLikeToolCallStart(text)) ? 'hold' : 'stream';
+          }
+          if (mode === 'stream') flushPending();
+        },
+      });
+
+      let toolCalls = toToolCalls(res.functionCalls);
+      let salvaged = false;
+      if (!toolCalls.length && toolNames.length) {
+        const s = salvageToolCall(text, toolNames);
+        if (s) { toolCalls = s; salvaged = true; }
+      }
+      // Suppress the reply text only when we HELD it as a pure tool call (never streamed
+      // it). If the call was buried in prose we already streamed, keep the prose and just
+      // append the tool_use.
+      const suppressText = salvaged && mode === 'hold';
+      if (!suppressText) flushPending();
+
+      const reason = doneReason(res.metadata && res.metadata.stopReason);
+      emit({ model: name, message: { role: 'assistant', content: '', tool_calls: toolCalls.length ? toolCalls : undefined }, done: true, done_reason: reason, prompt_eval_count: 0, eval_count: 0 });
+
+      return { model: name, message: { role: 'assistant', content: suppressText ? '' : text, tool_calls: toolCalls }, done: true, done_reason: reason, prompt_eval_count: 0, eval_count: 0 };
+    } finally {
+      scheduleIdleUnload();
     }
-    const llamaChat = await ensureContext(desiredContextSize(promptTokens, model.trainContextSize));
-    const history = buildHistory(ollamaBody.messages);
-    const functions = buildFunctions(ollamaBody.tools);
-    const toolNames = functions ? Object.keys(functions) : [];
-    const emit = (chunk) => { if (onChunk) onChunk(chunk); };
-
-    // Small models often print a tool call as JSON text instead of emitting native
-    // tool-call tokens. So when tools are offered and the reply *starts* like one, we
-    // withhold streaming it as text ('hold'); if it salvages to a real call we convert
-    // it (and never show the raw JSON), otherwise we flush it as normal text. Replies
-    // that don't look like a call stream through immediately as before.
-    let text = '';
-    let streamedLen = 0;
-    let mode = null; // null=undecided, 'stream' | 'hold'
-    const flushPending = () => {
-      const pending = text.slice(streamedLen);
-      if (!pending) return;
-      streamedLen = text.length;
-      emit({ model: name, message: { role: 'assistant', content: pending }, done: false });
-    };
-
-    const res = await llamaChat.generateResponse(history, {
-      ...buildGenOptions(ollamaBody.options),
-      functions,
-      signal,
-      stopOnAbortSignal: true,
-      onTextChunk(piece) {
-        if (!piece) return;
-        text += piece;
-        if (mode === null) {
-          if (!text.trim()) return; // wait for the first non-whitespace char to decide
-          mode = (toolNames.length && looksLikeToolCallStart(text)) ? 'hold' : 'stream';
-        }
-        if (mode === 'stream') flushPending();
-      },
-    });
-
-    let toolCalls = toToolCalls(res.functionCalls);
-    let salvaged = false;
-    if (!toolCalls.length && toolNames.length) {
-      const s = salvageToolCall(text, toolNames);
-      if (s) { toolCalls = s; salvaged = true; }
-    }
-    // Suppress the reply text only when we HELD it as a pure tool call (never streamed
-    // it). If the call was buried in prose we already streamed, keep the prose and just
-    // append the tool_use.
-    const suppressText = salvaged && mode === 'hold';
-    if (!suppressText) flushPending();
-
-    const reason = doneReason(res.metadata && res.metadata.stopReason);
-    emit({ model: name, message: { role: 'assistant', content: '', tool_calls: toolCalls.length ? toolCalls : undefined }, done: true, done_reason: reason, prompt_eval_count: 0, eval_count: 0 });
-
-    return { model: name, message: { role: 'assistant', content: suppressText ? '' : text, tool_calls: toolCalls }, done: true, done_reason: reason, prompt_eval_count: 0, eval_count: 0 };
   });
 }
 

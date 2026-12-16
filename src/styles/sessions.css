@@ -46,6 +46,8 @@
   cursor: pointer;
   border-left: 2px solid transparent;
   transition: background .1s ease;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 34px;
 }
 #session-list li:hover { background: var(--bg-3); }
 #session-list li.active { background: var(--bg-3); border-left-color: var(--accent-hi); }
@@ -133,6 +135,10 @@
 .dot.bg-agents {
   border-color: color-mix(in srgb, var(--green) 28%, transparent);
   border-top-color: var(--green);
+}
+body.doc-hidden .dot.working,
+body.doc-hidden .dot.bg-agents {
+  animation-play-state: paused;
 }
 @keyframes sess-dot-spin {
   to { transform: rotate(360deg); }
@@ -397,13 +403,13 @@
 }
 /* Right-hand column of the header: icon-only actions, pushed to the edge. */
 .sessions-head-actions { display: flex; justify-content: flex-end; }
-#sessions-broadcast, #sessions-continue, #sessions-clear {
+#sessions-broadcast, #sessions-continue, #sessions-clear, #sessions-delete-archived {
   background: none; border: none; color: var(--fg-dim); cursor: pointer;
   display: inline-flex; align-items: center; padding: 4px; border-radius: 4px;
   transition: background .1s ease, color .1s ease;
 }
-#sessions-broadcast:not(:disabled):hover, #sessions-continue:not(:disabled):hover, #sessions-clear:not(:disabled):hover { color: var(--fg); background: var(--bg-3); }
-#sessions-broadcast:disabled, #sessions-continue:disabled, #sessions-clear:disabled { opacity: .35; cursor: default; }
+#sessions-broadcast:not(:disabled):hover, #sessions-continue:not(:disabled):hover, #sessions-clear:not(:disabled):hover, #sessions-delete-archived:not(:disabled):hover { color: var(--fg); background: var(--bg-3); }
+#sessions-broadcast:disabled, #sessions-continue:disabled, #sessions-clear:disabled, #sessions-delete-archived:disabled { opacity: .35; cursor: default; }
 /* Same segmented control as the git pane's Changes/History tabs, one size down:
    it picks which tree the NEXT session runs in, so naming both states beats a
    switch whose off-position has to be guessed. */

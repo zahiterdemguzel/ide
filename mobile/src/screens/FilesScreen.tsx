@@ -5,7 +5,7 @@
 // The browser is one card of rows under a breadcrumb. Opening a file pushes the
 // `FileViewer` stack screen (FileViewerScreen.tsx) over the tabs; until that route
 // is registered the same viewer renders inline here instead.
-import React, { useCallback, useContext, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   View, Text, FlatList, Pressable, TextInput, StyleSheet, ActivityIndicator,
   ScrollView, Platform, BackHandler,
@@ -31,9 +31,18 @@ import { alpha, color, radius, font } from '../theme';
 type Entry = { name: string; dir: boolean };
 type Ref = { file: string; line: number; text: string };
 type Found = { files: string[]; refs: Ref[]; refsPending: boolean; refsError?: string };
+type SearchRow = { key: string; head?: string; file?: string; line?: number; snippet?: string };
 
 const VIEWER_ROUTE = 'FileViewer';
 const PREVIEW_ROUTE = 'FilePreview';
+const ROW_HEIGHT = 50;
+const ROW_STRIDE = ROW_HEIGHT + StyleSheet.hairlineWidth;
+const RowDivider = () => <Divider inset={46} />;
+const getEntryLayout = (_data: ArrayLike<Entry> | null | undefined, index: number) => ({
+  length: ROW_HEIGHT,
+  offset: ROW_STRIDE * index,
+  index,
+});
 
 export default function FilesScreen() {
   const { conn } = useConnection();
@@ -320,6 +329,27 @@ export default function FilesScreen() {
 
   const closeInline = useCallback(() => setInlineFile(null), []);
 
+  const crumbScrollRef = useRef<ScrollView>(null);
+  useEffect(() => {
+    crumbScrollRef.current?.scrollToEnd({ animated: false });
+  }, [cwd]);
+
+  const searching = !!query.trim();
+  const searchRows = useMemo<SearchRow[]>(() => {
+    if (!searching || !found) return [];
+    const rows: SearchRow[] = [];
+    rows.push({ key: 'h-files', head: `Files (${found.files.length})` });
+    for (const f of found.files) rows.push({ key: `f-${f}`, file: f });
+    rows.push({
+      key: 'h-refs',
+      head: found.refsPending
+        ? 'References…'
+        : found.refsError ? 'References — search failed' : `References (${found.refs.length})`,
+    });
+    found.refs.forEach((m, i) => rows.push({ key: `r-${i}`, file: m.file, line: m.line, snippet: m.text }));
+    return rows;
+  }, [searching, found]);
+
   if (!project) {
     return (
       <View style={styles.fill}>
@@ -342,22 +372,6 @@ export default function FilesScreen() {
   }
 
   const crumbs = cwd ? cwd.split('/') : [];
-  const searching = !!query.trim();
-
-  // Flatten the two result sections into one list: a heading row, then its hits.
-  type SearchRow = { key: string; head?: string; file?: string; line?: number; snippet?: string };
-  const searchRows: SearchRow[] = [];
-  if (searching && found) {
-    searchRows.push({ key: 'h-files', head: `Files (${found.files.length})` });
-    for (const f of found.files) searchRows.push({ key: `f-${f}`, file: f });
-    searchRows.push({
-      key: 'h-refs',
-      head: found.refsPending
-        ? 'References…'
-        : found.refsError ? 'References — search failed' : `References (${found.refs.length})`,
-    });
-    found.refs.forEach((m, i) => searchRows.push({ key: `r-${i}`, file: m.file, line: m.line, snippet: m.text }));
-  }
 
   const renderSearch = () => {
     if (searchError) {
@@ -415,9 +429,10 @@ export default function FilesScreen() {
       <FlatList
         data={entries}
         keyExtractor={(e) => e.name}
+        getItemLayout={getEntryLayout}
         refreshing={refreshing}
         onRefresh={() => { setRefreshing(true); list(cwd); }}
-        ItemSeparatorComponent={() => <Divider inset={46} />}
+        ItemSeparatorComponent={RowDivider}
         style={styles.listOuter}
         // The card IS the content container, so it grows with the rows and scrolls
         // with them rather than clipping them at a fixed height.
@@ -471,7 +486,7 @@ export default function FilesScreen() {
             showsHorizontalScrollIndicator={false}
             style={styles.crumbBar}
             contentContainerStyle={styles.crumbs}
-            ref={(r) => r?.scrollToEnd({ animated: false })}
+            ref={crumbScrollRef}
           >
             <Pressable
               style={({ pressed }) => [styles.crumb, styles.crumbHome, pressed && styles.pressed]}

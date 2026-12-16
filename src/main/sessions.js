@@ -5,7 +5,7 @@ const path = require('path');
 const fs = require('fs');
 const execFileAsync = require('util').promisify(require('child_process').execFile);
 const { sendToRenderer } = require('./window');
-const { getRepoPath, getMainRepoPath, setActiveWorktree } = require('./repo');
+const { getRepoPath, getMainRepoPath, setActiveWorktree, onRepoChange } = require('./repo');
 const { resolveClaude, ensureFolderTrusted, runHaiku, claudeAvailable, readOauthCredsAsync } = require('./claude');
 const { installGuide } = require('./claude-install');
 const { cleanEnv } = require('./proc-env');
@@ -40,7 +40,7 @@ const { extractAgyFirstPrompt } = require('./transcript-lib');
 const { DiskBackedMap, isUnloaded } = require('./disk-backed-map');
 const { isUsageLimitStop } = require('./hook-events');
 const push = require('./push');
-const { querySessions, idleSessionIds, interruptedSessionIds } = require('./session-query-lib');
+const { querySessions, idleSessionIds, archivedSessionIds, interruptedSessionIds } = require('./session-query-lib');
 const { fileStamp, planFileChange, idsToWriteOnQuit } = require('./session-sync-lib');
 const { getProjectSettings } = require('./project-settings');
 const { createWorktree, cancelCreate, emitProgress, worktreeStatus, removeWorktree, renameSessionBranch } = require('./worktrees');
@@ -108,6 +108,31 @@ function writeSessionFileAtomic(filePath, data) {
   }
 }
 
+let tmpWriteSeq = 0;
+async function writeSessionFileAtomicAsync(filePath, data) {
+  const tmp = `${filePath}.${process.pid}.${++tmpWriteSeq}.tmp`;
+  try {
+    await fs.promises.writeFile(tmp, data);
+    await fs.promises.rename(tmp, filePath);
+  } catch (err) {
+    try { await fs.promises.unlink(tmp); } catch { /* nothing to clean up */ }
+    throw err;
+  }
+}
+
+// Per-session async write queue so concurrent runtime saves for the same session
+// execute in order and never clobber each other's temp file or final rename.
+const writeQueues = new Map(); // id -> Promise
+function enqueueSessionWrite(id, fn) {
+  const prev = writeQueues.get(id) || Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  const tracked = next.finally(() => {
+    if (writeQueues.get(id) === tracked) writeQueues.delete(id);
+  });
+  writeQueues.set(id, tracked);
+  return tracked;
+}
+
 // Delete one session's file (on kill or eviction). A missing file is fine — the
 // session may never have been written yet.
 function removeSessionFile(id) {
@@ -130,6 +155,10 @@ function currentFileStamp(id) {
   try { return fileStamp(fs.statSync(sessionFilePath(id))); } catch { return null; }
 }
 
+async function currentFileStampAsync(id) {
+  try { return fileStamp(await fs.promises.stat(sessionFilePath(id))); } catch { return null; }
+}
+
 function writeSessionFile(id, s) {
   if (s._seq === undefined) s._seq = seqCounter++;
   const data = JSON.stringify({ ...serializeSession(id, s), _seq: s._seq });
@@ -138,16 +167,26 @@ function writeSessionFile(id, s) {
   syncedStamps.set(id, currentFileStamp(id));
 }
 
+async function writeSessionFileAsync(id, s) {
+  if (s._seq === undefined) s._seq = seqCounter++;
+  const data = JSON.stringify({ ...serializeSession(id, s), _seq: s._seq });
+  await fs.promises.mkdir(sessionsDir, { recursive: true });
+  await writeSessionFileAtomicAsync(sessionFilePath(id), data);
+  persistedBytes.set(id, Buffer.byteLength(data));
+  syncedStamps.set(id, await currentFileStampAsync(id));
+}
+
 // A session with no Claude process here (archived, or restored and not yet resumed)
 // doesn't need its text-edit ops in memory — they are the heavy part of the record
 // and were just written to its file. Swap them for a disk-backed map that keeps the
 // paths (so the tracked-file list and ownership checks stay free) and reads the ops
-// back only if the session is committed, reverted or resumed. The diff stat is
-// computed first so list rows keep their numbers without a reload.
+// back only if the session is committed, reverted or resumed. Read-only inspections
+// (e.g. viewing an archived session's diff) automatically re-offload after 5s idle.
+const OFFLOAD_IDLE_MS = 5000;
 function offloadEdits(id, s) {
   if (!s || isLiveHere(s) || isUnloaded(s.edits) || !s.edits.size) return;
   sessionDiffStat(s);
-  s.edits = new DiskBackedMap(s.edits.keys(), () => readStoredEdits(id));
+  s.edits = new DiskBackedMap(s.edits.keys(), () => readStoredEdits(id), undefined, { idleUnloadMs: OFFLOAD_IDLE_MS });
 }
 
 function readStoredEdits(id) {
@@ -305,10 +344,22 @@ async function pruneIgnoredFileOps() {
 // budget. A session with a live PTY (one the user is actively running) is never
 // evicted. Evicted sessions are removed from memory, disk, and the UI so "old
 // sessions get deleted" holds at runtime, not just on disk. Returns the surviving ids.
+function measureSessionBytes(id, s) {
+  if (persistedBytes.has(id)) return persistedBytes.get(id);
+  if (isUnloaded(s.edits)) {
+    try {
+      const size = fs.statSync(sessionFilePath(id)).size;
+      persistedBytes.set(id, size);
+      return size;
+    } catch { /* fall back to serializing */ }
+  }
+  return sessionBytes(serializeSession(id, s));
+}
+
 function evictOverBudget() {
   const measured = [...sessions].map(([id, s]) => ({
     id,
-    bytes: persistedBytes.get(id) ?? sessionBytes(serializeSession(id, s)),
+    bytes: measureSessionBytes(id, s),
     evictable: !s.pty, // never evict a session the user is actively running
   }));
   const { evictedIds } = enforceLimit(measured);
@@ -365,33 +416,43 @@ function fillAgyFirstPromptSync(s) {
     if (prompt) s.firstPrompt = prompt;
   }
 }
-
-// Write one session to its own file (the common case: a single session changed). The
-// `_seq` rides along so load can restore creation order. Evicts over-budget sessions
-// after the write. A throw here must never crash the app — it's surfaced instead.
-function persistSession(id) {
-  const s = sessions.get(id);
-  if (!s) return;
-  fillAgyFirstPromptSync(s);
-  // A session with no conversation and no tracked work isn't worth saving — and
-  // resuming it later fails with "No conversation found" (see isSessionPersistable).
-  // `new-session` persists on create, so this is the no-op that keeps a never-used
-  // session off disk until its first prompt; clear any older file just in case.
-  if (!isSessionPersistable(s)) { removeSessionFile(id); return; }
-  try {
-    ensureSessionsDir();
-    writeSessionFile(id, s);
-    offloadEdits(id, s);
-    evictOverBudget();
-  } catch (err) {
-    reportSessionError('saving a session', err);
+async function fillAgyFirstPromptAsync(s) {
+  if (s && modelFamily(s.model) === 'agy' && !s.firstPrompt && s.transcript) {
+    const prompt = await readAgyFirstPrompt(s.transcript);
+    if (!s.firstPrompt && prompt) s.firstPrompt = prompt;
   }
 }
 
+// Write one session to its own file asynchronously (the common runtime case).
+// Serialized per session via writeQueues so concurrent saves never race. Evicts
+// over-budget sessions after the write. A throw here is surfaced, never fatal.
+function persistSession(id) {
+  if (persistTimers.has(id)) { clearTimeout(persistTimers.get(id)); persistTimers.delete(id); }
+  return enqueueSessionWrite(id, async () => {
+    const s = sessions.get(id);
+    if (!s) return;
+    await fillAgyFirstPromptAsync(s);
+    if (sessions.get(id) !== s) return;
+    // A session with no conversation and no tracked work isn't worth saving — and
+    // resuming it later fails with "No conversation found" (see isSessionPersistable).
+    // `new-session` persists on create, so this is the no-op that keeps a never-used
+    // session off disk until its first prompt; clear any older file just in case.
+    if (!isSessionPersistable(s)) { removeSessionFile(id); return; }
+    try {
+      await writeSessionFileAsync(id, s);
+      if (sessions.get(id) !== s) return;
+      offloadEdits(id, s);
+      evictOverBudget();
+    } catch (err) {
+      reportSessionError('saving a session', err);
+    }
+  });
+}
+
 // Flush this instance's sessions to disk (used on quit). Synchronous so it completes
-// before the process exits. Only the sessions running here and the debounced writes
-// still pending are written: every other change was saved when it happened, and
-// rewriting the whole set from this instance's copy would undo what another
+// before the process exits. Only the sessions running here and the debounced/queued
+// writes still pending are written: every other change was saved when it happened,
+// and rewriting the whole set from this instance's copy would undo what another
 // instance did since (see session-sync-lib). Evicts first so an over-budget set
 // never writes files it's about to delete. A throw here would otherwise be an
 // uncaught exception on quit — surface it.
@@ -399,7 +460,11 @@ function persistSessions() {
   try {
     evictOverBudget();
     ensureSessionsDir();
-    const entries = [...sessions].map(([id, s]) => ({ id, live: isLiveHere(s), pendingWrite: persistTimers.has(id) }));
+    const entries = [...sessions].map(([id, s]) => ({
+      id,
+      live: isLiveHere(s),
+      pendingWrite: persistTimers.has(id) || writeQueues.has(id),
+    }));
     for (const id of idsToWriteOnQuit(entries)) {
       clearTimeout(persistTimers.get(id));
       persistTimers.delete(id);
@@ -558,7 +623,7 @@ function setSessionState(id, state) {
   // keeps the line steady: Claude runs tools in parallel, so one tool finishing
   // says nothing about whether the session is still busy.
   if (state !== 'working') s.tool = null;
-  persistSession(id);
+  schedulePersist(id);
   moveToActiveAccountIfSettled(id, state);
 }
 
@@ -643,10 +708,12 @@ function pathsClaimedByOthers(self, { edits = true, fileOps = true } = {}) {
 // text edit was a real per-keystroke tax with many sessions working. The cache is
 // cleared when a .gitignore is edited (see recordSessionActivity); a path's answer
 // otherwise only changes when ignore rules do.
+const IGNORE_CACHE_MAX = 10000;
 const ignoreCache = new Map(); // absPath -> boolean
 async function isIgnored(absPath, repo) {
   if (ignoreCache.has(absPath)) return ignoreCache.get(absPath);
   const r = await git(['check-ignore', '-q', '--', absPath], { cwd: repo });
+  if (ignoreCache.size >= IGNORE_CACHE_MAX) ignoreCache.clear();
   ignoreCache.set(absPath, r.ok); // exit 0 = ignored
   return r.ok;
 }
@@ -676,7 +743,26 @@ async function isIgnored(absPath, repo) {
 // otherwise be stat'd twice per tool call, and slower tracking beats a stalled
 // hook.
 const STAMP_LIMIT = 2000;
+const STATUS_READ_CONCURRENCY = 8;
+const STATUS_CACHE_FRESH_MS = 1500;
+const STATUS_CACHE_MAX = 5000;
 const statusScans = new Map(); // repoPath -> coalescer
+const statusFileCache = new Map(); // absPath -> { size, mtimeMs, hash, text, isBinary }
+
+function pruneStatusScans(activeRepo) {
+  const referenced = new Set();
+  if (activeRepo) referenced.add(activeRepo);
+  for (const s of sessions.values()) {
+    const cwd = sessionCwd(s);
+    if (cwd) referenced.add(cwd);
+  }
+  for (const key of [...statusScans.keys()]) {
+    if (!referenced.has(key)) statusScans.delete(key);
+  }
+  if (statusFileCache.size > STATUS_CACHE_MAX / 2) statusFileCache.clear();
+}
+
+onRepoChange((active) => pruneStatusScans(active));
 
 // A snapshot is `{ codes, contents }`: the porcelain map every caller has always
 // used, plus the TEXT of each dirty file at that instant. The text is what lets a
@@ -691,52 +777,55 @@ function scanStatus(repo) {
     if (!r.ok) return { codes, contents };
     const lines = r.stdout.split('\n').filter(Boolean);
     const capture = lines.length <= LIMITS.maxFiles;
-    let budget = LIMITS.maxTotalBytes;
-    for (const line of lines) {
+    const needStat = capture || lines.length <= STAMP_LIMIT;
+    const limit = createLimiter(STATUS_READ_CONCURRENCY);
+    const entries = lines.map((line) => {
       const rel = line.slice(3);
-      const abs = path.resolve(repo, rel);
-      let stamp = null;
-      if (capture) {
-        const buf = await readCapped(abs, Math.min(LIMITS.maxFileBytes, budget));
-        if (buf) {
-          budget -= buf.length;
-          // The hash replaces the old size+mtime stamp for captured files: a
-          // rewrite that preserves both (`sed -i` swapping equal-length text
-          // within one mtime tick) was invisible to a stamp and so was dropped
-          // from the session's file list entirely.
-          stamp = ':' + hashContent(buf);
-          if (!looksBinary(buf)) contents.set(rel, buf.toString('utf8'));
+      return { xy: line.slice(0, 2), rel, abs: path.resolve(repo, rel) };
+    });
+    const stats = needStat
+      ? await Promise.all(entries.map((e) => limit(() => fs.promises.stat(e.abs).catch(() => null))))
+      : entries.map(() => null);
+    const now = Date.now();
+    let budget = LIMITS.maxTotalBytes;
+    const readTasks = [];
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      const st = stats[i];
+      if (capture && st && st.size <= LIMITS.maxFileBytes && st.size <= budget) {
+        budget -= st.size;
+        const cached = statusFileCache.get(e.abs);
+        // Re-read if size/mtime changed or if modified recently (<1500ms) so a
+        // same-size rewrite within one mtime tick (e.g. `sed -i`) is never missed.
+        if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs && (now - st.mtimeMs >= STATUS_CACHE_FRESH_MS)) {
+          codes.set(e.rel, e.xy + ':' + cached.hash);
+          if (!cached.isBinary && cached.text !== null) contents.set(e.rel, cached.text);
+          continue;
         }
+        readTasks.push(limit(async () => {
+          let buf = null;
+          try { buf = await fs.promises.readFile(e.abs); } catch { buf = null; }
+          if (buf && buf.length <= LIMITS.maxFileBytes) {
+            const hash = hashContent(buf);
+            const isBinary = looksBinary(buf);
+            const text = isBinary ? null : buf.toString('utf8');
+            if (statusFileCache.size >= STATUS_CACHE_MAX) statusFileCache.clear();
+            statusFileCache.set(e.abs, { size: st.size, mtimeMs: st.mtimeMs, hash, text, isBinary });
+            codes.set(e.rel, e.xy + ':' + hash);
+            if (!isBinary) contents.set(e.rel, text);
+          } else {
+            const fallback = lines.length <= STAMP_LIMIT ? ':' + (st ? `${st.size}:${st.mtimeMs}` : '-') : '';
+            codes.set(e.rel, e.xy + fallback);
+          }
+        }));
+      } else {
+        const stamp = lines.length <= STAMP_LIMIT ? ':' + (st ? `${st.size}:${st.mtimeMs}` : '-') : '';
+        codes.set(e.rel, e.xy + stamp);
       }
-      // Not captured: too many dirty paths, too big, binary past the budget, or
-      // gone from disk (a deletion, which the status code already reports).
-      if (stamp == null) stamp = lines.length <= STAMP_LIMIT ? ':' + await contentStamp(abs) : '';
-      codes.set(rel, line.slice(0, 2) + stamp);
     }
+    if (readTasks.length) await Promise.all(readTasks);
     return { codes, contents };
   };
-}
-
-// The file's bytes, or null when it's missing or larger than `max` — stat'd
-// first so a huge file is never read just to be thrown away. Async because a scan
-// runs on nearly every Bash/MCP hook and can read up to LIMITS.maxTotalBytes: done
-// synchronously it froze the main process (and every terminal's output with it)
-// once a session's subagents started running tools in parallel.
-async function readCapped(abs, max) {
-  try {
-    if (max <= 0 || (await fs.promises.stat(abs)).size > max) return null;
-    return await fs.promises.readFile(abs);
-  } catch { return null; }
-}
-
-// size+mtime of a path, or `-` when it isn't there (a deletion, which the status
-// code already tells us about). The fallback identity for files whose content the
-// snapshot didn't capture.
-async function contentStamp(abs) {
-  try {
-    const st = await fs.promises.stat(abs);
-    return st.size + ':' + st.mtimeMs;
-  } catch { return '-'; }
 }
 
 function statusSnapshot(repo) {
@@ -786,9 +875,10 @@ function sessionCwd(s) {
 // caller knows a cached snapshot is now stale.
 async function unstageToolStaged(before, after, repo) {
   const paths = newlyStagedPaths(before, after);
-  for (const rel of paths) {
-    const r = await git(['reset', '-q', 'HEAD', '--', rel], { cwd: repo });
-    if (!r.ok) await git(['rm', '--cached', '-r', '-f', '-q', '--', rel], { cwd: repo });
+  for (let i = 0; i < paths.length; i += 100) {
+    const chunk = paths.slice(i, i + 100);
+    const r = await git(['reset', '-q', 'HEAD', '--', ...chunk], { cwd: repo });
+    if (!r.ok) await git(['rm', '--cached', '-r', '-f', '-q', '--', ...chunk], { cwd: repo });
   }
   return paths.length > 0;
 }
@@ -843,7 +933,8 @@ async function applyFsDiff(s, base, after, { deferToOpenWindows = false } = {}) 
     // it recorded first), the change is theirs — don't attribute it to this
     // Bash/MCP tool. See per-session commit "Known ceilings".
     if (claimed.has(abs)) continue;
-    if (fs.existsSync(abs)) {
+    const exists = await fs.promises.access(abs).then(() => true, () => false);
+    if (exists) {
       // A text-edit tool that ran INSIDE this window already recorded the change
       // exactly, so deriving a second op from the same bytes would double it.
       // Ops from an EARLIER window must not count: the guard here used to be a
@@ -935,9 +1026,9 @@ function accountMoveView(id, s) {
 
 // The `env` block of the user's Claude settings: the CLI applies it over the
 // process env, so a base URL set there would bypass the account proxy.
-function claudeSettingsEnv(configDir) {
+async function claudeSettingsEnv(configDir) {
   const file = path.join(configDir || path.join(require('os').homedir(), '.claude'), 'settings.json');
-  try { return JSON.parse(fs.readFileSync(file, 'utf8')).env || {}; } catch { return {}; }
+  try { return JSON.parse(await fs.promises.readFile(file, 'utf8')).env || {}; } catch { return {}; }
 }
 
 // Routes a Claude session's API traffic through this instance's account proxy
@@ -952,12 +1043,13 @@ async function accountProxyRoute(s, spawnEnv, configDir) {
   // An API-key session goes through the proxy only to be metered against its
   // spending limit; it still moves accounts by restart (viaAccountProxy stays off).
   const account = s.accountId ? accounts.accountById(s.accountId) : null;
+  const settingsEnv = await claudeSettingsEnv(configDir);
   if (isApiKeyAccount(account)) {
-    if (!canMeterThroughProxy(spawnEnv, claudeSettingsEnv(configDir))) return {};
+    if (!canMeterThroughProxy(spawnEnv, settingsEnv)) return {};
     const port = await ensureAccountProxy();
     return port ? proxyRouteEnv(port, account.id) : {};
   }
-  if (!canRouteThroughProxy(spawnEnv, claudeSettingsEnv(configDir))) return {};
+  if (!canRouteThroughProxy(spawnEnv, settingsEnv)) return {};
   const port = await ensureAccountProxy();
   if (!port) return {};
   s.viaAccountProxy = true;
@@ -1751,14 +1843,19 @@ bridge.handle('new-session', guard('creating a session', async (_e, { cols, rows
     s.baseBranch = r.baseBranch;
     s.worktreeState = 'ready';
   }
-  sessions.get(id).pty = await spawnPty(id, cols, rows, false);
+  const p = await spawnPty(id, cols, rows, false);
+  const created = sessions.get(id);
+  if (!created || created.suspended) {
+    try { p.kill(); } catch { /* already gone */ }
+    return { id, canceled: true };
+  }
+  created.pty = p;
   persistSession(id);
   broadcastSessions();
   // `effort` rides back so the creating client's badge opens on the level the session
   // actually spawned at: the clamp is decided here, and the sessions-changed
   // broadcast only builds rows the client doesn't have yet — it never re-reads them
   // onto a row this call is about to create.
-  const created = sessions.get(id);
   return {
     id, repo, model: created.model, effort: created.effort,
     // The tree this session ended up in, so the client can draw it as a worktree
@@ -1849,6 +1946,36 @@ bridge.handle('archive-idle-sessions', guard('archiving idle sessions', async ()
   return { archived };
 }, { archived: 0 }));
 
+// The "delete archived" button: permanently remove every archived session of the open
+// project. A worktree session whose branch holds unmerged work or a dirty tree is
+// KEPT (never silently thrown away, as with a single close); only clean ones go.
+// The renderer asks the user to approve before calling this.
+async function deleteArchivedSession(id) {
+  const { worktree, branch, baseBranch } = sessions.get(id);
+  if (!worktree) { destroySession(id, { broadcast: false }); return true; }
+  const st = await worktreeStatus({ dir: worktree, branch, baseBranch });
+  if (st.exists && (!st.merged || st.dirty)) return false;
+  destroySession(id, { broadcast: false });
+  await removeWorktree({ dir: worktree, branch, deleteBranch: true });
+  statusScans.delete(worktree);
+  return true;
+}
+
+bridge.handle('delete-archived-sessions', guard('deleting archived sessions', async () => {
+  const repo = getMainRepoPath();
+  if (!repo) return { deleted: 0, kept: 0 };
+  const rows = [...sessions].map(([id, s]) => ({ id, repo: s.repo, archived: s.archived }));
+  let deleted = 0;
+  let kept = 0;
+  for (const id of archivedSessionIds(rows, repo)) {
+    // Re-check: the session may have been restored while an earlier one was removed.
+    if (!sessions.get(id)?.archived) continue;
+    if (await deleteArchivedSession(id)) deleted++; else kept++;
+  }
+  if (deleted) broadcastSessions();
+  return { deleted, kept };
+}, { deleted: 0, kept: 0 }));
+
 // The "continue" button: type "continue" into every interrupted session of the open
 // project. A session restored from disk has no PTY yet, so it is resumed first and
 // the prompt waits for the resumed CLI to finish repainting (as after an account move).
@@ -1917,15 +2044,23 @@ async function resumeStoppedSession(id) {
   if (s.spawning) { await s.spawning; return !!s.pty; }
   s.suspended = false;
   s.archived = false;
+  if (s.edits instanceof DiskBackedMap) s.edits.pin();
   s.spawning = spawnPty(id, undefined, undefined, true);
+  let p;
   try {
-    s.pty = await s.spawning;
+    p = await s.spawning;
   } finally {
     s.spawning = null;
   }
+  const cur = sessions.get(id);
+  if (!cur || cur.suspended) {
+    try { p.kill(); } catch { /* already gone */ }
+    return false;
+  }
+  cur.pty = p;
   persistSession(id);
   broadcastSessions();
-  return !!s.pty;
+  return !!cur.pty;
 }
 
 async function waitUntilResumed(id, resumedAt) {
@@ -1955,12 +2090,20 @@ bridge.handle('resume-session', guard('restoring a session', async (_e, { id, co
   if (s.spawning) { await s.spawning; return { ok: !!s.pty, repo: getRepoPath() }; }
   s.suspended = false;
   s.archived = false;
+  if (s.edits instanceof DiskBackedMap) s.edits.pin();
   s.spawning = spawnPty(id, cols, rows, true);
+  let p;
   try {
-    s.pty = await s.spawning;
+    p = await s.spawning;
   } finally {
     s.spawning = null;
   }
+  const cur = sessions.get(id);
+  if (!cur || cur.suspended) {
+    try { p.kill(); } catch { /* already gone */ }
+    return { ok: false, repo: getRepoPath() };
+  }
+  cur.pty = p;
   persistSession(id);
   broadcastSessions();
   return { ok: true, repo: getRepoPath() };
@@ -1986,7 +2129,14 @@ function respawnSession(id, s, context) {
   try { s.pty.kill(); } catch { /* already gone */ }
   s.pty = null;
   spawnPty(id, cols, rows, true)
-    .then((p) => { const cur = sessions.get(id); if (cur) cur.pty = p; })
+    .then((p) => {
+      const cur = sessions.get(id);
+      if (!cur || cur.suspended) {
+        try { p.kill(); } catch { /* already gone */ }
+        return;
+      }
+      cur.pty = p;
+    })
     .catch((err) => {
       // The replacement never arrived, so no predecessor exit will come along to clear
       // the flag (see spawnPty's onExit) — do it here, or this session could never be
@@ -2191,7 +2341,8 @@ bridge.on('pty-resize', guardOn('resizing a session', (_e, { id, cols, rows }) =
 }));
 // Tear the session down. Shared by the plain `kill-session` path and by
 // `close-session`, which wraps it in the worktree lifecycle.
-function destroySession(id) {
+// `broadcast: false` lets a bulk delete push the list once at the end.
+function destroySession(id, { broadcast = true } = {}) {
   const s = sessions.get(id);
   if (!s) return false;
   // A session still copying its worktree has no PTY yet — stop the walker, or it
@@ -2204,7 +2355,7 @@ function destroySession(id) {
   chat.forget(id);
   if (persistTimers.has(id)) { clearTimeout(persistTimers.get(id)); persistTimers.delete(id); }
   removeSessionFile(id);
-  broadcastSessions();
+  if (broadcast) broadcastSessions();
   return true;
 }
 
@@ -2231,6 +2382,7 @@ bridge.handle('close-session', guard('closing a session', async (_e, { id, force
   destroySession(id);
   if (force === 'keep') return { ok: true, kept: true, worktree, branch };
   await removeWorktree({ dir: worktree, branch, deleteBranch: true });
+  statusScans.delete(worktree);
   return { ok: true, cleaned: true };
 }, { ok: false }));
 

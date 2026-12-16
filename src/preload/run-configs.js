@@ -1,4 +1,5 @@
 const { ipcRenderer } = require('electron');
+const { on } = require('./on');
 
 // VS Code launch.json / tasks.json run toolbar.
 module.exports = {
@@ -7,7 +8,7 @@ module.exports = {
   // Tasks the folder asks to start on open (`runOptions.runOn: "folderOpen"`).
   // Returned rather than run, so the renderer can ask before executing them.
   getAutoTasks: () => ipcRenderer.invoke('get-auto-tasks'),
-  onRunConfigsChanged: (cb) => ipcRenderer.on('run-configs-changed', () => cb()),
+  onRunConfigsChanged: (cb) => on('run-configs-changed', () => cb()),
   // A phone ran a config: main pushes the resolved specs for us to open as tabs.
-  onRunSpecs: (cb) => ipcRenderer.on('run-specs', (_e, msg) => cb(msg)),
+  onRunSpecs: (cb) => on('run-specs', cb),
 };

@@ -6,24 +6,39 @@
 // dependency so they can be driven from plain node; `electron` is only required
 // when the IPC handlers register (see registerIpc at the bottom).
 
-const { callMessages, runCli, readOauthToken, activeConfigDir, CC_IDENTITY } = require('./claude');
+const { callMessages, runCli, readOauthTokenAsync, activeConfigDir, CC_IDENTITY } = require('./claude');
 const lib = require('./ai-assist-lib');
 
-// readOauthToken shells out to the macOS Keychain synchronously — far too slow
-// to run per keystroke — so keep the token for a while and re-read on a 401,
-// or as soon as the user switches to another account.
+// Keep the token for a while and re-read asynchronously on a 401, or as soon
+// as the user switches to another account. Concurrent callers share one
+// in-flight Keychain read.
 const TOKEN_TTL_MS = 2 * 60 * 1000;
 let cachedToken = null;
 let cachedTokenAt = 0;
 let cachedTokenConfigDir = null;
+let pendingToken = null;
+let pendingTokenConfigDir = null;
+
 function currentToken() {
   const configDir = activeConfigDir();
-  if (!cachedToken || Date.now() - cachedTokenAt > TOKEN_TTL_MS || configDir !== cachedTokenConfigDir) {
-    cachedToken = readOauthToken(configDir);
+  if (cachedToken && Date.now() - cachedTokenAt <= TOKEN_TTL_MS && configDir === cachedTokenConfigDir) {
+    return Promise.resolve(cachedToken);
+  }
+  if (pendingToken && pendingTokenConfigDir === configDir) return pendingToken;
+  const req = readOauthTokenAsync(configDir).then((token) => {
+    cachedToken = token;
     cachedTokenAt = Date.now();
     cachedTokenConfigDir = configDir;
-  }
-  return cachedToken;
+    return token;
+  }).finally(() => {
+    if (pendingToken === req) {
+      pendingToken = null;
+      pendingTokenConfigDir = null;
+    }
+  });
+  pendingToken = req;
+  pendingTokenConfigDir = configDir;
+  return req;
 }
 function dropCachedToken() { cachedToken = null; cachedTokenAt = 0; }
 
@@ -39,7 +54,7 @@ async function callWithModelFallback(role, request) {
     : lib.MODEL_ORDER[role];
   let lastFailure = null;
   for (const model of order) {
-    const token = currentToken();
+    const token = await currentToken();
     if (!token) return { ok: false, errorType: 'no_token', message: 'No Claude Code OAuth token' };
     const result = await callMessages({ ...request, token, model, extra: lib.requestExtrasFor(model) });
     if (result.ok) {
@@ -60,8 +75,8 @@ function noteOutcome(result) {
   if (result.aborted) return;
   lastCallOk = !!result.ok;
 }
-function status() {
-  return { tokenPresent: !!currentToken(), lastCallOk, models: { ...workingModel } };
+async function status() {
+  return { tokenPresent: !!(await currentToken()), lastCallOk, models: { ...workingModel } };
 }
 
 // Ghost-text completion at the cursor. Resolves { text, model, ms }; text is ''
@@ -70,7 +85,7 @@ async function completeCode({ language, path, prefix = '', suffix = '', snippets
   const startedAt = Date.now();
   const empty = (extra = {}) => ({ text: '', model: null, ms: Date.now() - startedAt, ...extra });
   if (lib.shouldSkipCompletion({ prefix, suffix })) return empty({ skipped: true });
-  if (!currentToken()) return empty({ error: 'no_token' });
+  if (!(await currentToken())) return empty({ error: 'no_token' });
   const prompt = lib.buildCompletionPrompt({ language, path, prefix, suffix, snippets });
   const result = await callWithModelFallback('complete', {
     system: prompt.system,
@@ -102,7 +117,7 @@ async function editCode({ language, path, instruction, selection = '', prefix = 
   const indent = baseIndent !== undefined ? baseIndent : lib.commonIndent(selection);
   let raw;
   let model;
-  if (currentToken()) {
+  if (await currentToken()) {
     const result = await callWithModelFallback('edit', {
       system: prompt.system,
       messages: [{ role: 'user', content: prompt.user }],
