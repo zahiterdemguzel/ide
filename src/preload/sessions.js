@@ -36,6 +36,7 @@ module.exports = {
   revertSession: (id) => ipcRenderer.invoke('revert-session', id),
   sessionDiff: (id) => ipcRenderer.invoke('session-diff', id),
   sessionDiffStat: (id) => ipcRenderer.invoke('session-diff-stat', id),
+  sessionChangeStory: (id) => ipcRenderer.invoke('session-change-story', id),
   onSessionMeta: (cb) => on('session-meta', cb),
   onSessionImage: (cb) => on('session-image', cb),
   onSessionName: (cb) => on('session-name', cb),

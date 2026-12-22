@@ -73,8 +73,8 @@ const CODEX_MODELS = [
 // model; its effort level rides separately (the effort badge) and main joins the two into
 // the id `agy models` lists (see agyModelWithEffort in src/main/agy-lib.js).
 const AGY_MODELS = [
-  { id: 'agy:gemini-4-neon', name: 'Gemini 4 Neon (Antigravity)' },
-  { id: 'agy:gemini-4-hydrogen', name: 'Gemini 4 Hydrogen (Antigravity)' },
+  { id: 'agy:gemini-4-neon', name: 'Neon (Antigravity)' },
+  { id: 'agy:gemini-4-hydrogen', name: 'Hydrogen (Antigravity)' },
   // Orchestrator mode: Neon plans, Hydrogen executes. Its stops are baked into the one id.
   { id: 'agy:gemini-pro-orchestrator-neon', name: 'Orchestrator: Neon + Hydrogen (Antigravity)' },
 ];

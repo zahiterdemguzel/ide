@@ -30,7 +30,7 @@ const { cleanEffort, effortArgs, codexEffortValue, codexEffortKeys, defaultEffor
 const { feedSessionCommand } = require('./session-cmd-parse');
 const { editOp, diffStat } = require('./edit-ops');
 const { LIMITS, hashContent, looksBinary, deriveOp } = require('./fs-content');
-const { bulkDirs, isUnderBulkDir, isUnderIgnored, tracksFs, editedFilePath, pendingEditChange, changedPaths, serialFsPlan, turnFsPlan, newlyStagedPaths, statusCode, isInsideRepo, TEXT_EDIT_TOOLS, TURN_END_EVENTS } = require('./fs-track');
+const { bulkDirs, isUnderBulkDir, isUnderIgnored, tracksFs, editedFilePath, pendingEditChange, changedPaths, serialFsPlan, turnFsPlan, newlyStagedPaths, statusCode, isInsideRepo, otherClaim, existingFileAction, TEXT_EDIT_TOOLS, TURN_END_EVENTS } = require('./fs-track');
 const { watchRepo, stopAll } = require('./fs-watch');
 const { settleTarget, sameTree } = require('./fs-watch-lib');
 const { git } = require('./git');
@@ -214,10 +214,17 @@ function offloadEdits(id, s) {
 // Append through set(), never `get(path).push(op)`: an offloaded DiskBackedMap only
 // knows it was modified (and must not idle-unload back to the older file) when a
 // write goes through set().
+// Monotonic across all sessions; each recorded text op stamps its path with the
+// next value (runtime-only `s.editStamps`), so a filesystem window can tell
+// whether another session edited a path while the window was open.
+let editClock = 0;
+
 function appendEditOp(s, filePath, op) {
   const ops = s.edits.get(filePath) || [];
   ops.push(op);
   s.edits.set(filePath, ops);
+  if (!s.editStamps) s.editStamps = new Map();
+  s.editStamps.set(filePath, ++editClock);
 }
 
 function readStoredEdits(id) {
@@ -860,7 +867,7 @@ function statusSnapshot(repo) {
 function fsBaseline(s, snap) {
   const editCounts = new Map();
   for (const [abs, ops] of s.edits) editCounts.set(abs, ops.length);
-  return { snap, editCounts };
+  return { snap, editCounts, clock: editClock };
 }
 
 // The tree a session actually works in: its own worktree when it has one, else
@@ -903,6 +910,24 @@ async function unstageToolStaged(before, after, repo) {
 // Text edits other sessions have in flight (Pre seen, Post not yet), as absolute
 // paths. The file already holds the edit, but the owning session records it only
 // at its Post — so without this a diff closing in between would take it.
+// Other sessions' claims, shaped for fs-track.otherClaim. Only `keys()` and the
+// runtime stamps are read, so an archived session's disk-backed ops stay on disk.
+function claimsOfOthers(self) {
+  const editStamps = new Map();
+  for (const [, o] of sessions) {
+    if (o === self) continue;
+    for (const abs of o.edits.keys()) {
+      const t = (o.editStamps && o.editStamps.get(abs)) || 0;
+      editStamps.set(abs, Math.max(editStamps.get(abs) || 0, t));
+    }
+  }
+  return {
+    fileOps: pathsClaimedByOthers(self, { edits: false, fileOps: true }),
+    pending: pendingEditsOfOthers(self),
+    editStamps,
+  };
+}
+
 function pendingEditsOfOthers(self) {
   const out = new Set();
   for (const [, o] of sessions) {
@@ -934,8 +959,7 @@ async function applyFsDiff(s, base, after, { deferToOpenWindows = false } = {}) 
   const repoPath = sessionCwd(s);
   const before = base.snap;
   let changed = false;
-  const claimed = pathsClaimedByOthers(s);
-  for (const abs of pendingEditsOfOthers(s)) claimed.add(abs);
+  const claims = claimsOfOthers(s);
   const deferred = deferToOpenWindows ? openWindowPathsOfOthers(s, repoPath, after) : new Set();
   const touched = changedPaths(before.codes, after.codes);
   const bulky = bulkDirs(touched);
@@ -945,11 +969,12 @@ async function applyFsDiff(s, base, after, { deferToOpenWindows = false } = {}) 
     if (deferred.has(rel)) continue;
     const abs = path.resolve(repoPath, rel);
     // The status snapshot is global, so a file ANOTHER session changed during
-    // this tool's window shows up here too. If that session already owns the path
-    // (its exact text edits, a text edit it has in flight, or a filesystem change
-    // it recorded first), the change is theirs — don't attribute it to this
-    // Bash/MCP tool. See per-session commit "Known ceilings".
-    if (claimed.has(abs)) continue;
+    // this tool's window shows up here too. If that session owns the change (a
+    // text edit it recorded or has in flight inside this window, or a filesystem
+    // change it recorded first), it's theirs — don't attribute it to this
+    // Bash/MCP tool. See per-session commit "Known ceilings" and otherClaim.
+    const claim = otherClaim(abs, claims, base.clock || 0);
+    if (claim === 'blocked') continue;
     const exists = await fs.promises.access(abs).then(() => true, () => false);
     if (exists) {
       // A text-edit tool that ran INSIDE this window already recorded the change
@@ -964,17 +989,23 @@ async function applyFsDiff(s, base, after, { deferToOpenWindows = false } = {}) 
       // would have produced (see fs-content.js) — so the per-session commit takes
       // only this session's change instead of the whole file.
       const op = await windowOp(repoPath, rel, before, after);
-      if (op) {
+      const action = existingFileAction(op, s.edits.has(abs), claim);
+      if (action === 'op') {
         appendEditOp(s, abs, op);
         s.fileOps.delete(abs); // an exact op supersedes a whole-file record
         changed = true;
-      } else if (!s.edits.has(abs)) {
-        // Binary, oversized, or past the capture budget: all we honestly know is
-        // that the path changed.
+      } else if (action === 'opaque') {
+        // No hunk (binary, oversized, past the capture budget) for a file the
+        // session already holds ops for: replaying those older ops alone would
+        // silently drop this change, so force the whole-file fallback.
+        appendEditOp(s, abs, { t: 'opaque' });
+        changed = true;
+      } else if (action === 'fileop') {
+        // All we honestly know is that the path changed.
         s.fileOps.set(abs, 'add');
         changed = true;
       }
-    } else {
+    } else if (claim === 'none') {
       s.edits.delete(abs); // the tool moved/removed it, so any recorded text ops are void
       // A file that was only ever untracked and is now gone never reached HEAD —
       // there is nothing to commit as a deletion, so just forget it.

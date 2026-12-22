@@ -256,4 +256,33 @@ function isUnderIgnored(rel, ignoredEntries) {
   return false;
 }
 
-module.exports = { bulkDirs, isUnderBulkDir, isUnderIgnored, isBulkVcsCommand, tracksFs, editedFilePath, pendingEditChange, changedPaths, serialFsPlan, turnFsPlan, newlyStagedPaths, statusCode, isInsideRepo, TEXT_EDIT_TOOLS, TURN_END_EVENTS };
+// How a filesystem window may treat a path ANOTHER session already claims.
+// `claims` is { fileOps: Set<abs>, pending: Set<abs>, editStamps: Map<abs, clock> }
+// — the other sessions' path-level records, their text edits still in flight,
+// and, per path they hold text edits for, the edit clock of their latest one.
+// A path-level or in-flight claim always blocks. A text-edit claim blocks only
+// when that session recorded an edit to the path INSIDE this window (its stamp is
+// newer than the window's opening `windowClock`): otherwise the before/after
+// delta can only be this session's own change, and blocking it used to drop a
+// shell edit to any file another session had ever touched with Edit/Write.
+// Returns 'none' | 'idle-edits' | 'blocked'.
+function otherClaim(abs, claims, windowClock) {
+  if (claims.fileOps.has(abs) || claims.pending.has(abs)) return 'blocked';
+  if (!claims.editStamps.has(abs)) return 'none';
+  return claims.editStamps.get(abs) > windowClock ? 'blocked' : 'idle-edits';
+}
+
+// What to record for a path that changed in a window and still exists:
+// 'op' (an exact hunk), 'fileop' (whole-file path record), 'opaque' (append an
+// un-replayable op, so commit/diff fall back to the whole working file instead of
+// replaying the session's older ops and silently missing this change), or 'skip'.
+// Without an exact hunk a path another session holds text edits for is skipped:
+// a whole-file record would sweep that session's hunks into this one.
+function existingFileAction(op, hasOwnEdits, claim) {
+  if (claim === 'blocked') return 'skip';
+  if (op) return 'op';
+  if (claim === 'idle-edits') return 'skip';
+  return hasOwnEdits ? 'opaque' : 'fileop';
+}
+
+module.exports = { bulkDirs, isUnderBulkDir, isUnderIgnored, isBulkVcsCommand, tracksFs, editedFilePath, pendingEditChange, changedPaths, serialFsPlan, turnFsPlan, newlyStagedPaths, statusCode, isInsideRepo, otherClaim, existingFileAction, TEXT_EDIT_TOOLS, TURN_END_EVENTS };

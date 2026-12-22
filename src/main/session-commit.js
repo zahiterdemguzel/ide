@@ -460,4 +460,4 @@ bridge.handle('revert-session', guard('reverting a session', (_e, id) => repoWri
 
 // Exported for session-merge.js, so a worktree merge authors its commit message
 // through the same model + timeout + fallback policy as an ordinary commit.
-module.exports = { sessionCommitMessage };
+module.exports = { sessionCommitMessage, sessionEntries, boundGit };

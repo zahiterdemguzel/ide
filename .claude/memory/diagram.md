@@ -19,6 +19,8 @@ Parsing a whole project and running a graph layout are both CPU-bound, so both r
 | `src/renderer/shared/diagram-view.js` | **Pure.** Viewport math, edge paths, label fitting, search matching, breadcrumbs. |
 | `src/styles/diagram.css` | Panel + diagram styling. All colours from theme variables. |
 
+The worker also serves `story` (via `diagramStory` in `diagram.js`) for the [Change story](change-story.md): it re-uses the indexed records of every unchanged file and builds a before-graph and an after-graph for one session's changed files.
+
 **Two IPC channels, because they cost very different amounts.** `diagram-build` is the only call that touches disk; `diagram-layout` re-projects the index already in the worker's memory. That split is what makes flipping a pass switch instant — it never re-parses a file. Builds go through `createCoalescer` ([`concurrency.js`](architecture.md#concurrency-helpers)), so a burst of opens and ⟳ clicks costs at most two index passes; a `force` request in the burst is tracked as a sticky flag so the ⟳'s promise of a fresh read survives being coalesced with a plain open.
 
 ## Languages

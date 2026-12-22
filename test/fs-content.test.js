@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const { hashContent, looksBinary, deriveOp, MAX_HUNK_BYTES } = require('../src/main/fs-content');
-const { replayEdits, inverseEdits, diffStat } = require('../src/main/edit-ops');
+const { replayEdits, inverseEdits, diffStat, commitContent } = require('../src/main/edit-ops');
 
 // A derived op is only useful if replaying it onto the pre-image reproduces the
 // post-image exactly — that round trip is what the per-session commit relies on.
@@ -120,4 +120,13 @@ test('files without trailing newlines round-trip', () => {
 
 test('CRLF content round-trips', () => {
   roundTrip('alpha\r\nbeta\r\n', 'alpha\r\nBETA\r\n');
+});
+
+test('a shell edit to a file another session already edited replays as only its own hunk', () => {
+  const head = 'one\ntwo\nthree\nfour\nfive\n';
+  const sessionA = [{ t: 'edit', old: 'one\n', new: 'one\nA-added\n', all: false }]; // Edit tool
+  const working = replayEdits(head, sessionA).content;
+  const sessionB = deriveOp(working, working.replace('four', 'FOUR')); // sed -i in B's window
+  assert.deepStrictEqual(commitContent(head, [sessionB], working), 'one\ntwo\nthree\nFOUR\nfive\n');
+  assert.deepStrictEqual(commitContent(head, sessionA, working), working);
 });

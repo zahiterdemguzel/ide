@@ -108,4 +108,9 @@ bridge.handle('diagram-layout', (_e, opts) => call('layout', opts || {}));
 // Switching projects invalidates every parse — the next open re-indexes.
 onRepoChange(() => { if (worker) call('reset', {}); });
 
-module.exports = { stopDiagramWorker };
+// Structural replay of one agent's change (change-story.js gathers the files).
+function diagramStory(files) {
+  return call('story', { repo: getRepoPath(), files });
+}
+
+module.exports = { stopDiagramWorker, diagramStory };

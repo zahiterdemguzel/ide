@@ -1,0 +1,131 @@
+/* Change story: the Diff dialog's animated replay (renderer/change-story/player.js).
+   Every motion is a CSS transition on a data-state change, so stepping backwards
+   animates exactly like stepping forwards. Colours: green = new, yellow = changed,
+   red = removed, dim = context that already existed. */
+
+#session-diff-panel.story { width: min(1400px, 100%); height: min(88%, 100%); }
+#session-diff-panel.story #session-diff-body { overflow: hidden; font-family: inherit; }
+
+.cs-player { display: flex; flex-direction: column; height: 100%; outline: none; font-size: 12px; }
+
+.cs-agentbar {
+  display: flex; align-items: center; gap: 8px; padding: 6px 12px;
+  border-bottom: 1px solid var(--border); background: var(--bg-2);
+}
+.cs-agent-label { color: var(--fg-dim); }
+.cs-agent-select {
+  max-width: 320px; background: var(--bg-3); color: var(--fg); border: 1px solid var(--border);
+  border-radius: 4px; padding: 3px 6px; font-size: 12px;
+}
+.cs-go, .cs-all, .cs-speed, .cs-fit, .cs-btn {
+  background: var(--bg-3); color: var(--fg); border: 1px solid var(--border); border-radius: 4px;
+  padding: 3px 10px; font-size: 12px; cursor: pointer; transition: background .12s ease, border-color .12s ease;
+}
+.cs-go:hover, .cs-all:hover, .cs-speed:hover, .cs-fit:hover, .cs-btn:hover:not(:disabled) { border-color: var(--accent-hi); }
+.cs-go { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+.cs-all.active { background: var(--accent-hi); color: var(--on-accent); }
+.cs-btn:disabled, .cs-all:disabled { opacity: .4; cursor: default; }
+.cs-summary { margin-left: auto; color: var(--fg-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.cs-main { flex: 1; display: flex; min-height: 0; }
+.cs-stage {
+  position: relative; flex: 1; min-width: 0; overflow: hidden; cursor: grab;
+  background:
+    radial-gradient(circle at 1px 1px, color-mix(in srgb, var(--fg-dim) 22%, transparent) 1px, transparent 0) 0 0 / 22px 22px,
+    var(--bg);
+}
+.cs-stage.is-panning { cursor: grabbing; }
+.cs-svg { width: 100%; height: 100%; display: block; }
+
+.cs-caption {
+  position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%);
+  max-width: 80%; padding: 8px 16px; border-radius: 18px;
+  background: color-mix(in srgb, var(--bg-2) 92%, transparent); border: 1px solid var(--border);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, .35); font-size: 13px; font-weight: 500;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: none;
+  animation: cs-caption-in .35s ease;
+}
+.cs-caption:empty { display: none; }
+.cs-caption[data-kind^="node-add"], .cs-caption[data-kind="file-add"], .cs-caption[data-kind="edge-add"] { border-color: var(--green); }
+.cs-caption[data-kind="node-modify"], .cs-caption[data-kind="file-touch"] { border-color: var(--yellow); }
+.cs-caption[data-kind$="remove"] { border-color: var(--red); }
+@keyframes cs-caption-in { from { opacity: 0; transform: translate(-50%, 6px); } }
+.cs-notice { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--fg-dim); font-size: 13px; }
+.cs-notice[hidden] { display: none; }
+
+/* Step list (the whole change as text; click to jump, double-click to open). */
+.cs-steps {
+  width: 300px; margin: 0; padding: 6px 0; list-style: none; overflow: auto;
+  border-left: 1px solid var(--border); background: var(--bg-2);
+}
+.cs-step {
+  display: flex; gap: 8px; padding: 4px 12px; cursor: pointer; color: var(--fg-dim);
+  border-left: 2px solid transparent; line-height: 1.4;
+}
+.cs-step:hover { background: var(--bg-3); }
+.cs-step.done { color: var(--fg); }
+.cs-step.current { background: var(--list-sel); border-left-color: var(--accent-hi); color: var(--fg); }
+.cs-step-icon { width: 12px; flex: none; text-align: center; font-weight: 700; }
+.step-file-add .cs-step-icon, .step-node-add .cs-step-icon, .step-edge-add .cs-step-icon { color: var(--green); }
+.step-file-touch .cs-step-icon, .step-node-modify .cs-step-icon { color: var(--yellow); }
+.step-file-remove .cs-step-icon, .step-node-remove .cs-step-icon, .step-edge-remove .cs-step-icon { color: var(--red); }
+
+.cs-controls {
+  display: flex; align-items: center; gap: 6px; padding: 6px 12px;
+  border-top: 1px solid var(--border); background: var(--bg-2);
+}
+.cs-btn { padding: 3px 8px; min-width: 30px; }
+.cs-play { background: var(--accent); color: var(--on-accent); border-color: var(--accent); min-width: 40px; }
+.cs-progress { flex: 1; accent-color: var(--accent-hi); }
+.cs-counter { color: var(--fg-dim); font-variant-numeric: tabular-nums; min-width: 64px; text-align: right; }
+
+/* --- the diagram --- */
+.cs-card > rect { fill: var(--bg-2); stroke: var(--border); stroke-width: 1.2; }
+.cs-card.is-context > rect { fill: color-mix(in srgb, var(--bg-2) 60%, transparent); stroke-dasharray: 5 4; }
+.cs-card.is-context { opacity: .7; }
+.cs-card-title { fill: var(--fg); font-size: 12px; font-weight: 600; }
+.cs-card-dir { fill: var(--fg-dim); font-size: 9.5px; }
+
+.cs-card, .cs-node {
+  transform-box: fill-box; transform-origin: center;
+  transition: opacity .45s ease, transform .5s cubic-bezier(.2, 1.4, .4, 1);
+}
+.cs-card > rect, .cs-node > rect { transition: stroke .4s ease, fill .4s ease, stroke-width .4s ease; }
+.cs-node > rect { fill: var(--bg-3); stroke: color-mix(in srgb, var(--fg-dim) 50%, transparent); stroke-width: 1; }
+.cs-node.is-row > rect { fill: transparent; stroke: transparent; }
+.cs-node-name, .cs-type-name { fill: var(--fg); font-size: 11.5px; font-family: Consolas, monospace; }
+.cs-type-name { font-weight: 600; }
+.cs-node.is-row .cs-node-name, .cs-node.is-row .cs-type-name { font-size: 11px; font-weight: 400; }
+.cs-kind-tag { fill: var(--fg-dim); font-size: 9.5px; text-transform: uppercase; letter-spacing: .04em; }
+.cs-node.is-link { cursor: pointer; }
+.cs-node.kind-external > rect, .cs-node.kind-package > rect { stroke-dasharray: 3 3; }
+
+[data-state="hidden"].cs-node, [data-state="hidden"].cs-card { opacity: 0; transform: scale(.55); pointer-events: none; }
+[data-state="new"].cs-node > rect, [data-state="new"].cs-card > rect { stroke: var(--green); stroke-width: 2; fill: color-mix(in srgb, var(--green) 14%, var(--bg-3)); }
+[data-state="new"].cs-node.is-row > rect { fill: color-mix(in srgb, var(--green) 18%, transparent); stroke: transparent; }
+[data-state="changed"].cs-node > rect, [data-state="changed"].cs-card > rect { stroke: var(--yellow); stroke-width: 2; fill: color-mix(in srgb, var(--yellow) 12%, var(--bg-3)); }
+[data-state="changed"].cs-node.is-row > rect { fill: color-mix(in srgb, var(--yellow) 18%, transparent); stroke: transparent; }
+[data-state="gone"].cs-node, [data-state="gone"].cs-card { opacity: .4; }
+[data-state="gone"].cs-node > rect, [data-state="gone"].cs-card > rect { stroke: var(--red); stroke-dasharray: 4 3; fill: color-mix(in srgb, var(--red) 10%, var(--bg-3)); }
+[data-state="gone"] text { text-decoration: line-through; }
+[data-state="changed"].cs-card > rect { fill: var(--bg-2); }
+[data-state="new"].cs-card > rect { fill: color-mix(in srgb, var(--green) 6%, var(--bg-2)); }
+
+.cs-node.is-current, .cs-card.is-current { animation: cs-pop .7s ease; }
+.cs-node.is-current > rect { filter: drop-shadow(0 0 8px color-mix(in srgb, var(--accent-hi) 70%, transparent)); }
+@keyframes cs-pop { 0% { transform: scale(1); } 35% { transform: scale(1.06); } 100% { transform: scale(1); } }
+
+/* Edges draw themselves in: the dash offset runs from the full path length to 0. */
+.cs-edge {
+  fill: none; stroke: color-mix(in srgb, var(--fg-dim) 70%, transparent); stroke-width: 1.4;
+  stroke-dashoffset: 0; transition: stroke-dashoffset .9s ease, opacity .4s ease, stroke .4s ease;
+}
+.cs-edge[data-state="hidden"] { stroke-dashoffset: var(--len); opacity: 0; }
+.cs-edge[data-state="new"] { stroke: var(--green); stroke-width: 2; }
+.cs-edge[data-state="gone"] { stroke: var(--red); opacity: .55; }
+.cs-edge.is-current { stroke-width: 3; filter: drop-shadow(0 0 6px color-mix(in srgb, var(--green) 60%, transparent)); }
+.cs-edge.rel-imports { stroke-width: 1.2; }
+.cs-edge.rel-extends, .cs-edge.rel-implements { stroke-width: 2; }
+.cs-arrow-shown { fill: var(--fg-dim); }
+.cs-arrow-new { fill: var(--green); }
+.cs-arrow-gone { fill: var(--red); }

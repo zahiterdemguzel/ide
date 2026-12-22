@@ -234,3 +234,34 @@ test('isUnderIgnored: matches ignored files and anything inside ignored folders'
   assert.ok(!isUnderIgnored('LibraryNotes.md', ignored), 'a name prefix is not a folder');
   assert.ok(!isUnderIgnored('Assets/Plugins/cached.txt', ignored));
 });
+
+const { otherClaim, existingFileAction } = require('../src/main/fs-track');
+
+test('otherClaim: path-level and in-flight claims always block', () => {
+  const claims = { fileOps: new Set(['/r/a']), pending: new Set(['/r/b']), editStamps: new Map() };
+  assert.strictEqual(otherClaim('/r/a', claims, 10), 'blocked');
+  assert.strictEqual(otherClaim('/r/b', claims, 10), 'blocked');
+  assert.strictEqual(otherClaim('/r/c', claims, 10), 'none');
+});
+
+test('otherClaim: a text-edit claim blocks only when edited inside the window', () => {
+  const claims = { fileOps: new Set(), pending: new Set(), editStamps: new Map([['/r/a', 5], ['/r/b', 12], ['/r/c', 0]]) };
+  assert.strictEqual(otherClaim('/r/a', claims, 10), 'idle-edits'); // edited before the window opened
+  assert.strictEqual(otherClaim('/r/b', claims, 10), 'blocked');    // edited while it was open
+  assert.strictEqual(otherClaim('/r/c', claims, 10), 'idle-edits'); // restored session, no stamp
+});
+
+test('existingFileAction: a shell edit to a file another session edited earlier keeps its hunk', () => {
+  const op = { t: 'edit', old: 'a', new: 'b', all: false };
+  assert.strictEqual(existingFileAction(op, false, 'idle-edits'), 'op');
+  assert.strictEqual(existingFileAction(op, true, 'none'), 'op');
+  assert.strictEqual(existingFileAction(op, false, 'blocked'), 'skip');
+});
+
+test('existingFileAction: no hunk never sweeps in another session and never drops own change', () => {
+  assert.strictEqual(existingFileAction(null, false, 'idle-edits'), 'skip');
+  assert.strictEqual(existingFileAction(null, false, 'none'), 'fileop');
+  // The session already holds ops: an un-derivable change must force the
+  // whole-file fallback instead of vanishing behind the older ops' clean replay.
+  assert.strictEqual(existingFileAction(null, true, 'none'), 'opaque');
+});

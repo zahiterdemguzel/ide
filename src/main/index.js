@@ -35,6 +35,7 @@ require('./explorer');
 require('./cad');
 require('./db');
 require('./diagram'); // project structure diagrams (lazy — the worker spawns on first open)
+require('./change-story'); // animated per-session change replay (uses the diagram worker)
 require('./run-configs');
 require('./agents');
 require('./quick-prompts');

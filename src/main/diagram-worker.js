@@ -5,6 +5,7 @@ const { shouldSkipDir } = require('./search-ignore');
 const { QUERIES, langForPath, flattenCaptures, fromCaptures, extractGdscript } = require('./diagram-extract');
 const { buildGraph, projectView } = require('./diagram-lib');
 const { toElk, fromElk } = require('./diagram-elk');
+const { buildStory } = require('./change-story-lib');
 
 // --- diagram panel (worker side) ---
 // Parsing a whole project with tree-sitter and running an ELK layout over the
@@ -27,6 +28,7 @@ const parsers = new Map();   // lang -> { parser, query }
 const cache = new Map();     // absPath -> { key, record }
 let graph = null;            // last buildGraph() result
 let graphRepo = null;
+let graphRecords = [];       // the per-file records `graph` was built from
 
 function wasmDir() {
   // Resolved from this file so it works in dev and inside an asar-packed build.
@@ -76,7 +78,10 @@ async function extractFile(repo, file, warnings) {
   let text;
   try { text = await fs.promises.readFile(abs, 'utf8'); }
   catch { return null; }
+  return extractText(file, text, warnings);
+}
 
+async function extractText(file, text, warnings) {
   if (file.lang === 'gdscript') return extractGdscript(file.path, text);
 
   const { parser, query } = await ensureParser(file.lang);
@@ -130,6 +135,7 @@ async function build(repo, { force = false } = {}) {
 
   graph = buildGraph(records, { warnings });
   graphRepo = repo;
+  graphRecords = records;
   return graph;
 }
 
@@ -151,7 +157,33 @@ async function layout(opts) {
   return { ok: true, diagram: fromElk(laidOut, view, edgeMeta) };
 }
 
+// One agent's change as a story: the project graph with the changed files at
+// their "before" text vs at their "after" text. Every other file comes from the
+// (mtime-cached) index of the disk, so names resolve exactly as in the panel.
+async function story({ repo, files }) {
+  await build(repo);
+  const changed = new Set(files.map((f) => f.path));
+  const rest = graphRecords.filter((r) => !changed.has(r.path));
+  const warnings = [];
+  async function side(key) {
+    const out = [];
+    for (const f of files) {
+      const lang = langForPath(f.path);
+      if (!lang || f[key] == null) continue;
+      try {
+        const rec = await extractText({ path: f.path, lang }, f[key], warnings);
+        if (rec) out.push(rec);
+      } catch (e) { warnings.push(`${f.path}: ${e.message}`); }
+    }
+    return out;
+  }
+  const before = buildGraph([...rest, ...(await side('before'))]);
+  const after = buildGraph([...rest, ...(await side('after'))]);
+  return { ok: true, story: { ...buildStory(before, after, files), warnings } };
+}
+
 const methods = {
+  story,
   // Indexing and drawing are separate calls on purpose: `build` is the only one
   // that touches the disk, so the renderer can re-`layout` on every pass toggle
   // without paying for a re-parse.
@@ -171,6 +203,7 @@ const methods = {
     cache.clear();
     graph = null;
     graphRepo = null;
+    graphRecords = [];
     return { ok: true };
   },
 };

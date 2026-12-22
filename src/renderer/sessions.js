@@ -223,6 +223,7 @@ const diffDialogStat = document.getElementById('session-diff-stat');
 const diffDialogBody = document.getElementById('session-diff-body');
 const diffModeUnifiedBtn = document.getElementById('sdiff-mode-unified');
 const diffModeSplitBtn = document.getElementById('sdiff-mode-split');
+const diffModeStoryBtn = document.getElementById('sdiff-mode-story');
 
 // Lucide "archive" icon — used both on the session-bar archive button and on
 // each sidebar row's archive/close button.
@@ -1787,13 +1788,21 @@ function updateSessionHeadButtons() {
 // any click outside the panel (so they can go straight to committing), on Escape,
 // and when the session changes.
 let diffDialogId = null;
-let diffMode = 'unified';   // 'unified' (single column) | 'split' (side-by-side); persists across opens
+let diffTextMode = 'unified'; // 'unified' (single column) | 'split' (side-by-side); persists across opens
+let diffMode = diffTextMode;  // diffTextMode, or 'story' (the animated replay) for this open only
 let diffPatchText = null;   // the open dialog's patch, kept so the mode toggle re-renders without re-fetching
+let storyPlayer = null;     // the Story mode's player, alive while that mode is showing
+
+function destroyStoryPlayer() {
+  storyPlayer?.destroy();
+  storyPlayer = null;
+}
 
 function closeDiffDialog() {
   if (diffDialogId === null) return;
   diffDialogId = null;
   diffPatchText = null;
+  destroyStoryPlayer();
   diffOverlay.hidden = true;
   diffDialogBody.innerHTML = '';
   document.removeEventListener('mousedown', onDiffOutside, true);
@@ -1804,7 +1813,11 @@ function closeDiffDialog() {
 function renderDiffDialog() {
   diffModeUnifiedBtn.classList.toggle('active', diffMode === 'unified');
   diffModeSplitBtn.classList.toggle('active', diffMode === 'split');
+  diffModeStoryBtn.classList.toggle('active', diffMode === 'story');
   diffPanel.classList.toggle('split', diffMode === 'split');
+  diffPanel.classList.toggle('story', diffMode === 'story');
+  if (diffMode === 'story') { showStory(diffDialogId); return; }
+  destroyStoryPlayer();
   if (diffPatchText == null) return;
   if (diffMode === 'split') renderDiffSplitInto(diffDialogBody, diffPatchText, null);
   else renderDiffInto(diffDialogBody, diffPatchText, null, true);
@@ -1813,7 +1826,35 @@ function renderDiffDialog() {
 function setDiffMode(mode) {
   if (diffMode === mode) return;
   diffMode = mode;
+  if (mode !== 'story') diffTextMode = mode;
   renderDiffDialog();
+}
+
+// Story mode: the session's change replayed as an animated diagram. The player
+// can step through every agent that changed something, one after another, and
+// jump to whichever agent it is showing.
+function storyAgents() {
+  return [...sessions.values()]
+    .filter((s) => !s.archived && s.diffStat && s.diffStat.files > 0)
+    .map((s) => ({ id: s.id, name: s.name || s.label?.textContent || s.id, additions: s.diffStat.additions, deletions: s.diffStat.deletions }));
+}
+
+async function showStory(id) {
+  if (storyPlayer) { if (storyPlayer.agentId !== id) storyPlayer.show(id); return; }
+  diffDialogBody.innerHTML = '';
+  const { createStoryPlayer } = await import('./change-story/player.js');
+  if (diffMode !== 'story' || diffDialogId === null || storyPlayer) return;
+  storyPlayer = createStoryPlayer(diffDialogBody, {
+    agents: storyAgents,
+    loadStory: (sid) => window.api.sessionChangeStory(sid),
+    goToAgent: (sid) => { closeDiffDialog(); selectSession(sid); },
+    openFile: async (file, line) => {
+      closeDiffDialog();
+      const { openFromTree } = await import('./viewer/center.js');
+      openFromTree(file, { line });
+    },
+  });
+  storyPlayer.show(id);
 }
 
 function onDiffOutside(e) {
@@ -1822,11 +1863,13 @@ function onDiffOutside(e) {
 }
 function onDiffKey(e) { if (e.key === 'Escape') { e.stopPropagation(); closeDiffDialog(); } }
 
-async function openDiffDialog() {
+async function openDiffDialog({ story = false } = {}) {
   const id = activeId;
   const s = sessions.get(id);
   if (!s) return;
   diffDialogId = id;
+  diffMode = story ? 'story' : diffTextMode;
+  if (story) { diffOverlay.hidden = false; renderDiffDialog(); }
   diffOverlay.hidden = false;
   diffDialogStat.textContent = '';
   diffDialogBody.innerHTML = '<div class="editor-notice">…</div>';
@@ -1837,6 +1880,11 @@ async function openDiffDialog() {
   if (diffDialogId !== id) return; // closed or switched while the diff was computing
   // Keep the button's badge in agreement with what the dialog actually shows.
   if (r) { s.diffStat = { additions: r.additions, deletions: r.deletions, files: r.files }; renderCommitButton(s); renderRevertButton(s); renderDiffButton(s); renderRowDiff(s); }
+  if (diffMode === 'story') {
+    diffDialogStat.innerHTML = r && r.files ? `<span class="sdiff-add">+${r.additions}</span><span class="sdiff-del">-${r.deletions}</span>` : '';
+    diffPatchText = r && r.ok ? r.patch : null;
+    return;
+  }
   if (!r || !r.ok || !r.files) {
     diffPatchText = null;
     diffDialogStat.textContent = '';
@@ -1856,6 +1904,22 @@ sessionDiffBtn.onclick = () => { if (diffDialogId === null) openDiffDialog(); el
 document.getElementById('session-diff-close').onclick = closeDiffDialog;
 diffModeUnifiedBtn.onclick = () => setDiffMode('unified');
 diffModeSplitBtn.onclick = () => setDiffMode('split');
+diffModeStoryBtn.onclick = () => setDiffMode('story');
+
+// Right-click (or Force Click on macOS) on Diff plays the change as a story.
+function openDiffStory() {
+  if (sessionDiffBtn.disabled) return;
+  if (diffDialogId === null) openDiffDialog({ story: true });
+  else setDiffMode('story');
+}
+sessionDiffBtn.addEventListener('contextmenu', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  openDiffStory();
+});
+window.api.onSessionForceClick(({ x, y }) => {
+  if (sessionDiffBtn.contains(document.elementFromPoint(x, y))) openDiffStory();
+});
 
 document.getElementById('new-session').onclick = () => newSession();
 // Holding it instead records the task by voice (see voice.js).
