@@ -1,16 +1,15 @@
 import { t } from '../i18n/index.js';
-import {
-  sanitizePromptMap, promptsForProject, withProjectPrompts,
-} from './shared/quick-prompts.js';
 
 // --- Quick prompts ---
 // Per-project canned messages ("improve this UI", "make this model more
 // realistic"), edited under Settings → Sessions and sent from the up-arrow tab at
 // the bottom centre of the session view: hovering the tab unfolds the list, a click
-// types the prompt into the active session and submits it. Keyed by the open
-// project's root so every worktree session of a project shares one list.
+// types the prompt into the active session and submits it. Stored in the project itself
+// (.vscode/quick-prompts.json, read and written by main/quick-prompts.js).
 
-const STORE_KEY = 'ide.quickPrompts';
+// Where the prompts of every project lived before they moved into the projects.
+const LEGACY_STORE_KEY = 'ide.quickPrompts';
+const NO_PROJECT = { project: null, exists: false, unreadable: false, prompts: [] };
 
 const picker = document.getElementById('quick-prompts');
 const pickerList = document.getElementById('quick-prompts-list');
@@ -19,29 +18,38 @@ const settingsGroup = document.getElementById('quick-prompts-settings');
 const settingsList = document.getElementById('quick-prompts-rows');
 const settingsProject = document.getElementById('quick-prompts-project');
 const settingsProjectPrefix = document.getElementById('quick-prompts-for');
+const settingsUnreadable = document.getElementById('quick-prompts-unreadable');
 const settingsAddBtn = document.getElementById('quick-prompts-add');
 
-let projectRoot = null;
+// The open project's prompts file as main last reported it.
+let stored = NO_PROJECT;
 let submitPrompt = () => false;
 
-function readMap() {
-  try { return sanitizePromptMap(JSON.parse(localStorage.getItem(STORE_KEY) || '{}')); }
-  catch { return {}; }
-}
-
-function writeMap(map) {
+async function saveCurrentPrompts(prompts) {
+  const { project } = stored;
+  if (!project) return;
   try {
-    if (Object.keys(map).length) localStorage.setItem(STORE_KEY, JSON.stringify(map));
-    else localStorage.removeItem(STORE_KEY);
-  } catch { /* storage unavailable: the edit just doesn't persist */ }
+    const saved = await window.api.saveQuickPrompts({ project, prompts });
+    if (saved.project !== stored.project) return;
+    stored = saved;
+    renderPicker();
+  } catch (err) { console.error('[quick-prompts save]', err); }
 }
 
-const currentPrompts = () => promptsForProject(readMap(), projectRoot);
-
-function saveCurrentPrompts(list) {
-  if (!projectRoot) return;
-  writeMap(withProjectPrompts(readMap(), projectRoot, list));
-  renderPicker();
+// Move a project's prompts out of the app's storage the first time it is opened.
+// A project that already has a file wins: the old entry is just dropped then.
+async function moveLegacyPromptsIntoProject(current) {
+  let legacy;
+  try { legacy = JSON.parse(localStorage.getItem(LEGACY_STORE_KEY)); } catch { return current; }
+  const prompts = legacy?.[current.project];
+  if (!Array.isArray(prompts) || current.unreadable) return current;
+  const moved = await window.api.saveQuickPrompts({ project: current.project, prompts, onlyIfMissing: true });
+  // A failed write (read-only folder) keeps the old entry for the next try.
+  if (moved.project !== current.project || (prompts.length && !moved.exists)) return moved;
+  delete legacy[current.project];
+  if (Object.keys(legacy).length) localStorage.setItem(LEGACY_STORE_KEY, JSON.stringify(legacy));
+  else localStorage.removeItem(LEGACY_STORE_KEY);
+  return moved;
 }
 
 // --- Picker (bottom centre of the session view) ---
@@ -55,7 +63,7 @@ function translatedEl(tag, className, key) {
 }
 
 function renderPicker() {
-  const prompts = currentPrompts();
+  const { prompts } = stored;
   pickerList.replaceChildren();
   if (!prompts.length) pickerList.append(translatedEl('div', 'qp-empty', 'quickPrompts.empty'));
   for (const text of prompts) {
@@ -141,28 +149,40 @@ function addSettingsRow(text = '', after = null) {
   return input;
 }
 
-// Rebuilt on every settings open and project change, which also drops rows left
-// blank last time (they were never saved).
-export function renderQuickPromptSettings() {
+function renderSettingsRows() {
+  const { project, unreadable, prompts } = stored;
   settingsList.replaceChildren();
-  settingsAddBtn.disabled = !projectRoot;
-  settingsProjectPrefix.hidden = !projectRoot;
-  if (projectRoot) {
+  settingsAddBtn.disabled = !project || unreadable;
+  settingsProjectPrefix.hidden = !project;
+  settingsUnreadable.hidden = !unreadable;
+  if (project) {
     delete settingsProject.dataset.i18n;
-    settingsProject.textContent = projectRoot.split(/[\\/]/).filter(Boolean).pop();
+    settingsProject.textContent = project.split(/[\\/]/).filter(Boolean).pop();
   } else {
     settingsProject.dataset.i18n = 'settings.quickPromptsNoProject';
     settingsProject.textContent = t('settings.quickPromptsNoProject');
   }
-  if (!projectRoot) return;
-  for (const text of currentPrompts()) addSettingsRow(text);
+  for (const text of prompts) addSettingsRow(text);
 }
 
-// Re-read the open project. Called on startup and on every folder change.
+// Re-read the open project's file and redraw if it differs from what is shown: it
+// can change outside the app (git pull, an editor). Called on startup, on every
+// folder change, when settings open and when the picker is hovered.
 export async function refreshQuickPrompts() {
-  try { projectRoot = await window.api.getMainRepoPath(); } catch { projectRoot = null; }
+  let latest;
+  try { latest = await moveLegacyPromptsIntoProject(await window.api.getQuickPrompts()); }
+  catch (err) { console.error('[quick-prompts load]', err); latest = NO_PROJECT; }
+  if (JSON.stringify(latest) === JSON.stringify(stored)) return;
+  stored = latest;
   renderPicker();
-  renderQuickPromptSettings();
+  renderSettingsRows();
+}
+
+// Drawn from memory first so the dialog opens complete; the redraw also drops rows
+// left blank last time (they were never saved).
+export function openQuickPromptSettings() {
+  renderSettingsRows();
+  refreshQuickPrompts();
 }
 
 // `submit(text)` types a prompt into the active session and presses Enter; it is
@@ -175,5 +195,8 @@ export function initQuickPrompts({ submit }) {
     if (e.key === 'Escape' && picker.contains(document.activeElement)) document.activeElement.blur();
   });
   pickerHandle.onclick = () => pickerList.querySelector('.qp-item')?.focus();
+  picker.addEventListener('mouseenter', refreshQuickPrompts);
+  renderPicker();
+  renderSettingsRows();
   refreshQuickPrompts();
 }

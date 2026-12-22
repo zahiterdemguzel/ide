@@ -22,7 +22,7 @@ import { initCustomModels, refreshCustomModels } from './custom-models.js';
 import { initVoice, refreshVoiceSection } from './voice.js';
 import { initEditorSettingsSection, refreshEditorSettingsSection } from './editor/settings-section.js';
 import { initSettingsNav } from './settings-nav.js';
-import { renderQuickPromptSettings } from './quick-prompts.js';
+import { openQuickPromptSettings } from './quick-prompts.js';
 import { initAgentsSettings, refreshAgentsSettings } from './agents-settings.js';
 
 // Theme registry — the source of truth for the dropdown. Each id must have a
@@ -524,7 +524,7 @@ export function initSettings() {
     effortStepBox.checked = isEffortStepButtonsEnabled();
     osNotifyBox.checked = isOsNotificationsEnabled();
     refreshEditorSettingsSection();
-    renderQuickPromptSettings();
+    openQuickPromptSettings();
     refreshAgentsSettings();
     resetSettingsNav();
     dialog.showModal();

@@ -37,6 +37,7 @@ require('./db');
 require('./diagram'); // project structure diagrams (lazy — the worker spawns on first open)
 require('./run-configs');
 require('./agents');
+require('./quick-prompts');
 require('./debug'); // the DAP debugger (adapters spawn only when a debug session starts)
 require('./lsp'); // language servers for the editor (each spawns when a file of its language opens)
 require('./runners');

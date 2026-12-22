@@ -3,23 +3,28 @@
 Per-project canned messages the user sends to sessions over and over ("improve
 this UI", "make this model more realistic").
 
-**Files.** `src/renderer/quick-prompts.js` (settings editor + picker DOM, storage),
-`src/renderer/shared/quick-prompts.js` (pure list/map helpers, tested in
-`test/quick-prompts.test.mjs`), `src/styles/quick-prompts.css`. Markup: `#quick-prompts`
+**Files.** `src/renderer/quick-prompts.js` (settings editor + picker DOM),
+`src/main/quick-prompts.js` (file IO + IPC), `src/main/quick-prompts-lib.js` (pure
+parse/serialize, tested in `test/quick-prompts-lib.test.js`), `src/preload/quick-prompts.js`, `src/styles/quick-prompts.css`. Markup: `#quick-prompts`
 inside `#center-body` (after `#seen-panel`) and `#quick-prompts-settings` at the end of
 the Settings → Sessions page.
 
-**Storage.** `localStorage` `ide.quickPrompts` = `{ [projectRoot]: string[] }`, keyed
-by `window.api.getMainRepoPath()` so every worktree session of a project shares one
-list. Renderer-only (main never needs it), so it rides the normal
-`storage-sync.js` mirror into `settings.json` (see [settings.md](settings.md)). An
-emptied list removes the project's key; blank/duplicate rows are never stored.
+**Storage.** `<project>/.vscode/quick-prompts.json`, a JSON array of strings, so the list
+belongs to the project and can be committed. It sits in the project root
+(`getMainRepoPath()`), so every worktree session shares one list. Blank/duplicate rows are
+never stored; an emptied list stays as `[]`, and no file is created for a project that
+never had prompts. A file that isn't a JSON array (e.g. a merge conflict) is reported as
+`unreadable`: it is never overwritten, and settings shows a notice with Add disabled.
+The file is re-read on project change, settings open and picker hover (no watcher).
+
+**Migration.** Prompts used to live in `localStorage` `ide.quickPrompts`
+(`{ [projectRoot]: string[] }`). Opening a project moves its entry into the file and
+drops the entry; an existing file wins.
 
 **Settings editor.** One text input per prompt plus ×, and an Add prompt button;
 Enter in a row opens the next one. Every keystroke saves (normalized) and re-renders
-the picker. `renderQuickPromptSettings()` rebuilds the rows on each settings open and
-project change, which also drops rows left blank. With no project open, Add is
-disabled and the label says to open one.
+the picker. `openQuickPromptSettings()` rebuilds the rows on each settings open,
+which also drops rows left blank. With no project open, Add is disabled and the label says to open one.
 
 **Picker.** A small up-chevron tab docked to the bottom centre of the terminal (shifted
 left by half the Seen-by-AI column when that is open). Pure CSS hover / `:focus-within`

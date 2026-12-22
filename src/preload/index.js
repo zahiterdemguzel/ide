@@ -11,6 +11,7 @@ contextBridge.exposeInMainWorld('api', {
   ...require('./diagram'),
   ...require('./run-configs'),
   ...require('./agents'),
+  ...require('./quick-prompts'),
   ...require('./debug'),
   ...require('./lsp'),
   ...require('./runners'),
