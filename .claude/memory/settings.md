@@ -478,7 +478,9 @@ properties, scoped to `html[data-theme="<id>"]`. `settings.js` sets
 1. Add a `[data-theme="<id>"] { … }` block in `src/styles/themes.css` with the
    full variable set.
 2. Add `{ id: '<id>', name: '<Display Name>' }` to the `THEMES` array in
-   `src/renderer/settings.js` (this array drives the dropdown).
+   `src/renderer/settings.js` (this array drives the theme cards).
+3. For a light theme, also add the id to the light list in `syncAppearance()`
+   (`viewer/asset/dwg-editor.js`); the DWG editor only knows light or dark.
 
 `dark` is the base `:root` palette and needs no `themes.css` block.
 
