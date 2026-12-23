@@ -197,6 +197,8 @@ async function sessionEntries(s, repoPath) {
 // uncommitted. That's cheaper than the hook-derived entry replay AND strictly more
 // accurate (it can't miss a tool we don't track), which is why worktree sessions
 // switch their filesystem tracking off entirely.
+// `settled` says there is nothing left to merge. It is only ever true when git
+// confirmed it, so a failed call can't pass for "all merged".
 async function worktreeDiff(s, withPatch) {
   const empty = { patch: '', additions: 0, deletions: 0, files: 0 };
   const g = boundGit(s.worktree);
@@ -210,9 +212,23 @@ async function worktreeDiff(s, withPatch) {
   await g(['add', '-A', '-N']);
   const stat = await g(['diff', '--numstat', base]);
   const totals = sumNumstat(stat.ok ? stat.stdout : '');
-  if (!withPatch) return { patch: '', ...totals };
+  if (!withPatch) {
+    const settled = stat.ok && (totals.files === 0 || await worktreeLanded(s, g));
+    return { patch: '', ...totals, settled };
+  }
   const patch = await g(['diff', base]);
   return { patch: patch.ok ? patch.stdout : '', ...totals };
+}
+
+// Merging targets the branch the project has checked out, which may not be the one
+// the session was cut from. After such a merge the diff against the fork point is
+// still non-empty, so ask whether the project's HEAD already contains the work.
+async function worktreeLanded(s, g) {
+  const clean = await g(['diff', '--quiet', 'HEAD']);
+  if (!clean.ok) return false;
+  const projectHead = await git(['rev-parse', '-q', '--verify', 'HEAD'], { cwd: s.repo });
+  if (!projectHead.ok) return false;
+  return (await g(['merge-base', '--is-ancestor', 'HEAD', projectHead.stdout.trim()])).ok;
 }
 
 // Render this session's combined changes (its entries vs HEAD) without touching

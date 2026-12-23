@@ -491,6 +491,8 @@ body.doc-hidden .dot.bg-agents {
   flex: none; color: var(--accent); opacity: .8;
   display: inline-flex; align-items: center;
 }
+/* Nothing to merge: untouched so far, or everything already landed. */
+.sess-wt.settled { color: var(--fg-dim); }
 
 /* Worktree mode is on and a worktree session is selected: the git pane, the file
    explorer and the run toolbar are all showing that worktree rather than the

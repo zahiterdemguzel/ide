@@ -14,6 +14,7 @@ import { compileQuery, matchesTerms } from './shared/name-match.js';
 import { nextSessionId } from './shared/session-cycle.js';
 import { reconcileArchived } from './shared/session-archive.js';
 import { canSplitSession, splitAfterClick, splitPartner, splitStillValid } from './shared/session-split.js';
+import { nothingToMerge } from './shared/worktree-mark.js';
 import { BROADCAST_KINDS, DEFAULT_BROADCAST_KINDS, countByKind, broadcastTargetIds } from './shared/session-broadcast.js';
 import {
   getSessionModel, getSubagentModel, setSessionModel, getSessionEffort, setSessionEffort,
@@ -846,7 +847,8 @@ function renderMergeButton(s) {
     sessionMergeBtn.title = t('worktree.missing');
     return;
   }
-  const n = s.diffStat ? s.diffStat.files : s.fileCount;
+  const changed = s.diffStat ? s.diffStat.files : s.fileCount;
+  const n = nothingToMerge(s) ? 0 : changed;
   sessionMergeBtn.disabled = n === 0;
   sessionMergeLabel.textContent = n
     ? t('worktree.mergeN').replace('{n}', String(n))
@@ -888,7 +890,9 @@ function renderRowDiff(s) {
   applyScope(s); // rows built after a scope was set still need the highlight
   if (s.wtMark) {
     s.wtMark.style.display = s.worktree ? '' : 'none';
-    s.wtMark.title = s.branch || '';
+    const settled = nothingToMerge(s);
+    s.wtMark.classList.toggle('settled', settled);
+    s.wtMark.title = [s.branch, settled && t('worktree.nothingToMerge')].filter(Boolean).join(' · ');
   }
   const el = s.diffBadge;
   if (!el) return;
@@ -1408,6 +1412,9 @@ export async function restoreSessions() {
   // launch. An archived row keeps its tracked-file-count fallback and gets a real
   // stat only when it's unarchived.
   refreshAllDiffStats();
+  // The branch glyph's color needs a stat for every live worktree row, not just the
+  // selected one. Once per launch; main limits how many run at a time.
+  for (const s of sessions.values()) if (s.worktree && !s.archived) refreshDiffStat(s.id);
 }
 
 // Build a live row for a session that was created on another client (a paired
@@ -1455,6 +1462,7 @@ function syncSessions(list) {
         s.branch = meta.branch || '';
         s.worktreeState = meta.worktreeState || '';
         renderRowDiff(s);
+        if (s.worktree && !s.archived) refreshDiffStat(s.id);
         if (activeId === s.id) updateSessionBar();
       }
       const next = reconcileArchived(s.archived, s.pendingArchived, meta.archived);
