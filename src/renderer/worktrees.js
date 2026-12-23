@@ -162,7 +162,8 @@ async function ensureCopyChoice() {
 
 // Progress while the copy runs. Cancel is only armed once the first progress
 // event names the session id — before that there is nothing to cancel yet.
-function openProgressDialog() {
+// `sessionId` lets Cancel work before the first progress message names the session.
+export function openProgressDialog(sessionId = null) {
   const wrap = document.createElement('div');
   wrap.className = 'wt-progress';
   const bar = document.createElement('div');
@@ -177,7 +178,7 @@ function openProgressDialog() {
   file.className = 'wt-progress-file';
   wrap.append(bar, line, file);
 
-  let id = null;
+  let id = sessionId;
   let closeDialog = () => {};
   const off = window.api.onWorktreeProgress((msg) => {
     id = msg.id;

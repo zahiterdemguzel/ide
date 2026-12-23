@@ -81,10 +81,12 @@ class DiskBackedMap extends Map {
     this.pin();
     return super.clear();
   }
-  values() { this.ensureLoaded(); return super.values(); }
-  entries() { this.ensureLoaded(); return super.entries(); }
+  // Iteration reads each value through get(): a caller awaiting between steps can
+  // outlast the idle unload, and a native iterator would then yield undefined.
+  * entries() { for (const key of super.keys()) yield [key, this.get(key)]; }
+  * values() { for (const key of super.keys()) yield this.get(key); }
   forEach(fn, thisArg) { this.ensureLoaded(); return super.forEach(fn, thisArg); }
-  [Symbol.iterator]() { this.ensureLoaded(); return super[Symbol.iterator](); }
+  [Symbol.iterator]() { return this.entries(); }
 }
 
 // True when `map` is a DiskBackedMap whose values haven't been read back yet.

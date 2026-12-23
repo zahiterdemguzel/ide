@@ -66,5 +66,6 @@ test('worktreeMode distinguishes ordinary, ready, missing and pending sessions',
   assert.equal(worktreeMode({ worktree: '' }), '');
   assert.equal(worktreeMode({ worktree: '/w', worktreeState: 'ready' }), 'ready');
   assert.equal(worktreeMode({ worktree: '/w', worktreeState: 'missing' }), 'missing');
+  assert.equal(worktreeMode({ worktree: '/w', worktreeState: 'removed' }), 'removed');
   assert.equal(worktreeMode({ worktree: '/w', worktreeState: 'creating' }), 'pending');
 });

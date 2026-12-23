@@ -590,6 +590,7 @@ export default function ChatScreen({ route, navigation }: any) {
                 <Text style={styles.commitText} numberOfLines={1}>
                   {merging ? 'Merging…'
                     : wtMode === 'missing' ? 'Worktree missing'
+                    : wtMode === 'removed' ? 'Restore to merge'
                       : wtMode === 'pending' ? 'Worktree not ready'
                         : `Merge ${filesLabel}`}
                 </Text>

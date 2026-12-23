@@ -919,6 +919,17 @@
           <div class="settings-group">
             <div class="settings-group-title" data-i18n="settings.worktrees">Worktrees</div>
             <div class="settings-card">
+              <label class="settings-row">
+                <span class="settings-label">
+                  <span data-i18n="settings.worktreeCleanup">Delete worktree</span>
+                  <small class="settings-desc" data-i18n="settings.worktreeCleanupDesc">When a session's worktree folder is removed from disk. Archiving keeps its branch and saves uncommitted changes to it, so restoring the session brings them back.</small>
+                </span>
+                <select id="settings-worktree-cleanup">
+                  <option value="never" data-i18n="settings.worktreeCleanup.never">Never</option>
+                  <option value="archive" data-i18n="settings.worktreeCleanup.archive">When archived</option>
+                  <option value="delete" data-i18n="settings.worktreeCleanup.delete">When the session is deleted</option>
+                </select>
+              </label>
               <div class="settings-row">
                 <span class="settings-label">
                   <span data-i18n="settings.worktreeCopy">Files copied to new worktrees</span>

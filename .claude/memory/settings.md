@@ -388,6 +388,10 @@ on/off toggles wired in `src/renderer/settings.js`:
   `sessions.js` owns it (`localStorage` `ide.sessionContextBadgeMode`,
   `getContextBadgeMode()` / `setContextBadgeMode()`, cleaned by
   `cleanContextBadgeMode`); disabled while the badge toggle is off.
+- **Delete worktree** (`#settings-worktree-cleanup`, under Worktrees, default
+  **When archived**) — `never` / `archive` / `delete` in `localStorage`
+  `ide.worktreeCleanup`; main reads it from the mirrored settings store. See
+  [worktrees.md](worktrees.md#when-the-folder-is-deleted).
 - **Track every tool call** (`#settings-tool-hooks`, default **on**) — same
   push-to-main, apply-at-spawn shape as the token meter (`localStorage`
   `ide.toolHooks`, `isToolHooksEnabled()` / `setToolHooksEnabled()`, IPC

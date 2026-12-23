@@ -26,11 +26,12 @@ Both of those depend on the `folder-changed` payload arriving **whole**: `onFold
 | `worktree` | absolute path of its checkout, `''` for an ordinary session |
 | `branch` | the branch its work lives on (`ide/sess-<id8>`) |
 | `baseBranch` | the branch it was created from, and merges back into |
-| `worktreeState` | `'ready'` · `'missing'` (directory gone from disk) · `''` |
+| `worktreeState` | `'ready'` · `'missing'` (directory gone from disk) · `'removed'` (deleted by archiving, rebuilt on restore) · `''` |
+| `archiveCommit` | the safekeeping commit made when archiving, unwound on restore (`''` if the tree was clean) |
 
 `sessionCwd(s)` = `worktree || repo`, and is what `spawnPty` and every git call use. A `'missing'` worktree falls back to the project, so the session degrades to "works, but no longer isolated" instead of failing to spawn.
 
-All four fields are persisted (`session-persist.js`). A snapshot caught mid-copy (`'preparing'`) deserializes as `'missing'` — it describes a half-seeded tree. `isSessionPersistable()` accepts a worktree session with no prompt and no edits: the record is the only thing pointing at a real directory and branch.
+All of these fields are persisted (`session-persist.js`). A snapshot caught mid-copy (`'preparing'`) deserializes as `'missing'` — it describes a half-seeded tree. `isSessionPersistable()` accepts a worktree session with no prompt and no edits: the record is the only thing pointing at a real directory and branch.
 
 ## Creating one
 
@@ -100,9 +101,19 @@ Worktree sessions skip **all** of `trackFsChanges()` — the `s.edits` op log an
 
 **Hooks stay installed** (`--settings hooksSettings(id)` is untouched): status dots, the session name, the tool line, the token meter, mobile chat and transcripts all still work. Only the attribution — which is also the expensive half, the repeated O(worktree) status scans — is skipped.
 
+## When the folder is deleted
+
+Settings → Sessions → Worktrees → **Delete worktree** (`ide.worktreeCleanup`, read in main through `cleanupMode()`): `never`, `archive` (default) or `delete`. It covers every way of archiving, the bulk clean and the phone included. Trees of sessions archived before the setting existed are not swept.
+
+- **Archive** (`parkWorktree` in `sessions.js`, in the background; `s.parking` is what a restore or delete waits on): wait for the PTY to exit, commit anything uncommitted onto the session's branch (`snapshotWorktree`, `--no-verify`), mark `worktreeState: 'removed'`, then delete the folder. The branch always stays. Only ignored files are lost. If the branch can't hold the work (another branch checked out, merge in progress, nested repository, commit failed) the folder is **kept** and the user is told.
+- **Restore** (`respawnStopped` → `restoreWorktree`): the folder is rebuilt at the **same path**, because Claude looks conversations up by cwd. `worktree add` from the branch, re-copy the project's *ignored* files only, then `reset --mixed` the safekeeping commit so the changes are uncommitted again. On failure or Cancel the session goes back to the archive and the branch is untouched.
+- `'removed'` is set *before* deleting, so a half-deleted folder is never mistaken for the session's work. Quitting mid-delete leaves files behind until the session is restored or deleted.
+- An archived session's diff is read from the branch in the project (`worktreeDiff`).
+- **Never** closes the session without asking and leaves folder and branch alone.
+
 ## Closing
 
-`close-session` decides the fate of the checkout **before** tearing anything down (once the record is gone, nothing can describe what would be lost). Merged (an ancestor of its fork point *or* of the project's current HEAD, since the merge target follows HEAD) **and** clean → worktree and branch are removed silently. Anything else is reported as `unmerged` with nothing touched, and the user picks: keep the worktree, delete anyway, or cancel. The directory is deleted by `discardWorktree`: only once the session's PTY has exited (waits up to 10 s, `s.ptyExited`), with retries, because Windows keeps a running process's cwd locked. If it still can't be deleted, the user gets an error dialog naming the folder and the branch is kept. `kill-session` remains the dumb path (remote/back-compat) and just cancels an in-flight copy.
+`close-session` decides the fate of the checkout **before** tearing anything down (once the record is gone, nothing can describe what would be lost). With the folder already gone, the branch is still checked (`holdsWork`), so an archived session's unmerged work is never dropped silently. Merged (an ancestor of its fork point *or* of the project's current HEAD, since the merge target follows HEAD) **and** clean → worktree and branch are removed silently. Anything else is reported as `unmerged` with nothing touched, and the user picks: keep the worktree, delete anyway, or cancel. The directory is deleted by `discardWorktree`: only once the session's PTY has exited (waits up to 10 s, `s.ptyExited`), with retries, because Windows keeps a running process's cwd locked. If it still can't be deleted, the user gets an error dialog naming the folder and the branch is kept. `kill-session` remains the dumb path (remote/back-compat) and just cancels an in-flight copy.
 
 ## Everything that walks the project must skip `.claude/worktrees`
 

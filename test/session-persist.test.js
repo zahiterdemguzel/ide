@@ -43,6 +43,7 @@ test('serializeSession: drops runtime-only fields and flattens the Maps', () => 
     branch: '',
     baseBranch: '',
     worktreeState: '',
+    archiveCommit: '',
   });
   assert.equal('pty' in out, false);
   assert.equal('preStatus' in out, false);
@@ -254,6 +255,13 @@ test('deserializeSession: restores the worktree fields', () => {
 
 // A snapshot taken mid-copy describes a tree missing most of its dependencies.
 // Resuming into it would run the session against a half-seeded checkout.
+test('an archived session whose folder was deleted keeps what restoring it needs', () => {
+  const s = { ...liveSession(), worktree: '/w', branch: 'ide/x', baseBranch: 'main', worktreeState: 'removed', archiveCommit: 'abc123' };
+  const out = deserializeSession(serializeSession('id', s));
+  assert.equal(out.worktreeState, 'removed');
+  assert.equal(out.archiveCommit, 'abc123');
+});
+
 test('deserializeSession: a half-copied worktree reopens as missing, not ready', () => {
   assert.equal(deserializeSession({ worktree: '/w', worktreeState: 'preparing' }).worktreeState, 'missing');
 });

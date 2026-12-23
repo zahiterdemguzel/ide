@@ -71,6 +71,8 @@ function serializeSession(id, s) {
     branch: s.branch || '',
     baseBranch: s.baseBranch || '',
     worktreeState: s.worktreeState || '',
+    // The commit holding what was uncommitted when archiving deleted the folder.
+    archiveCommit: s.archiveCommit || '',
   };
 }
 
@@ -129,6 +131,7 @@ function deserializeSession(obj) {
     // run the session against a tree missing most of its dependencies — so it
     // reopens as 'missing' and the UI offers to rebuild or drop it.
     worktreeState: obj.worktreeState === 'preparing' ? 'missing' : (obj.worktreeState || ''),
+    archiveCommit: obj.archiveCommit || '',
   };
 }
 

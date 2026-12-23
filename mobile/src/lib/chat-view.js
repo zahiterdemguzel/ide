@@ -123,11 +123,12 @@ export function conflictPrompt(r) {
  * Which merge state a worktree session is in, so the bar can say why Merge is off.
  * '' for an ordinary session (no worktree) — it gets Commit/Revert instead.
  * @param {{ worktree?: string, worktreeState?: string } | null | undefined} s
- * @returns {'' | 'ready' | 'missing' | 'pending'}
+ * @returns {'' | 'ready' | 'missing' | 'removed' | 'pending'}
  */
 export function worktreeMode(s) {
   if (!s || !s.worktree) return '';
   if (s.worktreeState === 'missing') return 'missing';
+  if (s.worktreeState === 'removed') return 'removed';
   if (s.worktreeState === 'ready') return 'ready';
   return 'pending';
 }

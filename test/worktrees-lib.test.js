@@ -5,6 +5,7 @@ const {
   WORKTREES_REL, worktreeName, branchNameFor, worktreesRoot, worktreePath,
   branchSlug, titledBranchFor,
   isUnder, retargetLink, copyRoots, applySkipList, prescanRows, isMergeConflict, removeVerdict,
+  cleanupMode, holdsWork,
 } = require('../src/main/worktrees-lib');
 
 const ID = '9f1c2b3a-4d5e-6f70-8192-a3b4c5d6e7f8';
@@ -201,6 +202,20 @@ test('removeVerdict: recoverable states warn but are allowed', () => {
 
 test('removeVerdict: a clean merged worktree removes with no warning', () => {
   assert.deepEqual(removeVerdict({}), { allow: true, reason: '', warn: [] });
+});
+
+test('cleanupMode: a saved mode is honoured, anything else deletes on archive', () => {
+  for (const mode of ['never', 'archive', 'delete']) assert.equal(cleanupMode({ 'ide.worktreeCleanup': mode }), mode);
+  assert.equal(cleanupMode({}), 'archive');
+  assert.equal(cleanupMode(null), 'archive');
+  assert.equal(cleanupMode({ 'ide.worktreeCleanup': 'bogus' }), 'archive');
+});
+
+test('holdsWork: an unmerged branch counts even when its folder is gone', () => {
+  assert.equal(holdsWork({ exists: false, branchExists: true, merged: false }), true);
+  assert.equal(holdsWork({ exists: false, branchExists: true, merged: true }), false);
+  assert.equal(holdsWork({ exists: true, branchExists: true, merged: true, dirty: true }), true);
+  assert.equal(holdsWork({ exists: false, branchExists: false }), false);
 });
 
 test('retargetLink: links into the project lead to the worktree copy, others are kept', () => {

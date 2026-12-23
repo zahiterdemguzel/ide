@@ -113,8 +113,11 @@ const STORE = {
   // Mirrored to main (settings store), which reads the same key — see GPT_VIA_CLAUDE_CODE_KEY.
   gptViaClaudeCode: 'ide.gptViaClaudeCode',
   toolHooks: 'ide.toolHooks',
+  // Read by main (cleanupMode in worktrees-lib.js) when a session is archived or deleted.
+  worktreeCleanup: 'ide.worktreeCleanup',
 };
 const DEFAULT_THEME = 'dark';
+const DEFAULT_WORKTREE_CLEANUP = 'archive';
 
 // The per-session token/cost meter (Claude statusLine). Default on; stored here
 // but *applied in main* at spawn time, so the value is pushed over IPC. A live
@@ -352,6 +355,7 @@ export function initSettings() {
   const statusLineBox = document.getElementById('settings-statusline');
   const contextBadgeBox = document.getElementById('settings-context-badge');
   const contextBadgeModeSel = document.getElementById('settings-context-badge-mode');
+  const worktreeCleanupSel = document.getElementById('settings-worktree-cleanup');
   const toolHooksBox = document.getElementById('settings-tool-hooks');
   const gptViaClaudeCodeBox = document.getElementById('settings-gpt-via-claude-code');
   const quickEffortBox = document.getElementById('settings-quick-effort');
@@ -411,6 +415,7 @@ export function initSettings() {
     contextBadgeModeSel.disabled = !contextBadgeBox.checked;
   };
   contextBadgeModeSel.onchange = () => setContextBadgeMode(contextBadgeModeSel.value);
+  worktreeCleanupSel.onchange = () => localStorage.setItem(STORE.worktreeCleanup, worktreeCleanupSel.value);
   toolHooksBox.onchange = () => setToolHooksEnabled(toolHooksBox.checked);
   gptViaClaudeCodeBox.onchange = () => {
     setGptViaClaudeCode(gptViaClaudeCodeBox.checked);
@@ -525,6 +530,7 @@ export function initSettings() {
     statusLineBox.checked = isStatusLineEnabled();
     contextBadgeBox.checked = isContextBadgeEnabled();
     contextBadgeModeSel.value = getContextBadgeMode();
+    worktreeCleanupSel.value = localStorage.getItem(STORE.worktreeCleanup) || DEFAULT_WORKTREE_CLEANUP;
     contextBadgeModeSel.disabled = !contextBadgeBox.checked;
     toolHooksBox.checked = isToolHooksEnabled();
     gptViaClaudeCodeBox.checked = isGptViaClaudeCode();

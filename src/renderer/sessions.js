@@ -27,7 +27,7 @@ import {
   DEFAULT_QUICK_MODELS, normalizeQuickModels, parseQuickModels, quickModelButtonLabel, initQuickModelGestures,
 } from './shared/quick-models.js';
 import { t } from '../i18n/index.js';
-import { isWorktreeMode, prepareWorktree } from './worktrees.js';
+import { isWorktreeMode, openProgressDialog, prepareWorktree } from './worktrees.js';
 import { initHoldToTalk, startRowDictation, toggleSessionDictation, stopSessionDictation } from './voice.js';
 import { showSeenImagesFor, clearSeenImages } from './seen-images.js';
 import { showQuickPromptsFor } from './quick-prompts.js';
@@ -503,7 +503,8 @@ async function setArchived(id, archived) {
   if (archived) { markArchived(s); collapseSplitWithout(id); }
   else {
     s.pendingArchived = false;
-    await resumeSessionUI(s);
+    const r = await resumeSessionUI(s);
+    if (r?.restoreFailed) { applyTabFilter(); return; }
     s.archived = false;
   }
   applyTabFilter();
@@ -841,10 +842,10 @@ function renderMergeButton(s) {
     sessionMergeLabel.textContent = t('worktree.merging');
     return;
   }
-  if (s.worktreeState === 'missing') {
+  if (s.worktreeState === 'missing' || s.worktreeState === 'removed') {
     sessionMergeBtn.disabled = true;
     sessionMergeLabel.textContent = t('worktree.merge');
-    sessionMergeBtn.title = t('worktree.missing');
+    sessionMergeBtn.title = t(s.worktreeState === 'removed' ? 'worktree.removed' : 'worktree.missing');
     return;
   }
   const changed = s.diffStat ? s.diffStat.files : s.fileCount;
@@ -1153,7 +1154,16 @@ function resumeSessionUI(s) {
 async function resumeSignedIn(s) {
   if (modelFamily(s.model) !== 'ollama' && !(await ensureSignedInAccount(s.model))) return { ok: false };
   const term = rebuildTerminalUI(s);
-  return window.api.resumeSession(s.id, { cols: term.cols || 80, rows: term.rows || 24 });
+  // Archiving deleted this session's worktree, so main rebuilds it first.
+  const closeProgress = s.worktreeState === 'removed' ? openProgressDialog(s.id) : null;
+  let r;
+  try { r = await window.api.resumeSession(s.id, { cols: term.cols || 80, rows: term.rows || 24 }); }
+  finally { closeProgress?.(); }
+  if (r?.restoreFailed) { // main put it back in the archive
+    s.archived = true;
+    suspendSessionUI(s, { notifyMain: false });
+  }
+  return r;
 }
 
 // Build the sidebar row (dot + label + restore/close buttons) and wire its
@@ -1535,7 +1545,7 @@ async function closeSession(id) {
     cancelValue: null,
     buttons: [
       { label: t('worktree.cancel'), value: null, variant: 'secondary' },
-      { label: t('worktree.keepWorktree'), value: 'keep', variant: 'primary' },
+      { label: t(r.exists ? 'worktree.keepWorktree' : 'worktree.keepBranch'), value: 'keep', variant: 'primary' },
       { label: t('worktree.deleteAnyway'), value: 'delete', variant: 'danger' },
     ],
   });

@@ -65,6 +65,20 @@ test('DiskBackedMap: idleUnloadMs allows read-only re-offload and reloads on dem
   assert.equal(isUnloaded(map), false);
 });
 
+test('DiskBackedMap: an unload in the middle of an iteration reloads the remaining values', () => {
+  const stored = [['/a', [1]], ['/b', [2]]];
+  const iterations = { iterator: (m) => m, entries: (m) => m.entries(), values: (m) => m.values() };
+  for (const [name, iterate] of Object.entries(iterations)) {
+    const map = new DiskBackedMap(['/a', '/b'], counted(stored), () => [], { idleUnloadMs: 1000 });
+    const seen = [];
+    for (const item of iterate(map)) {
+      seen.push(item);
+      assert.equal(map.unload(), true);
+    }
+    assert.deepEqual(seen, name === 'values' ? [[1], [2]] : stored, name);
+  }
+});
+
 test('DiskBackedMap: mutations prevent unloading', () => {
   const load = counted([['/a', [1]]]);
   const map = new DiskBackedMap(['/a'], load, () => [], { idleUnloadMs: 1000 });

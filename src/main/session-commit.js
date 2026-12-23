@@ -234,34 +234,37 @@ async function sessionEntries(s, repoPath) {
 // confirmed it, so a failed call can't pass for "all merged".
 async function worktreeDiff(s, withPatch) {
   const empty = { patch: '', additions: 0, deletions: 0, files: 0 };
-  const g = boundGit(s.worktree);
-  const mb = await g(['merge-base', s.baseBranch || 'HEAD', 'HEAD']);
+  // Archiving deleted the folder: all the work is on the branch, read from the project.
+  const folderGone = s.worktreeState === 'removed';
+  const g = boundGit(folderGone ? s.repo : s.worktree);
+  const tip = folderGone ? s.branch : 'HEAD';
+  const range = (base) => (folderGone ? [base, tip] : [base]);
+  const mb = await g(['merge-base', s.baseBranch || 'HEAD', tip]);
   const base = mb.ok ? mb.stdout.trim() : '';
   if (!base) return empty;
   // Intent-to-add, so files the session created but never committed show up in the
   // diff instead of being invisible untracked entries. It records paths only, no
   // content, and this index belongs to the session's own worktree — a merge in the
   // same tree stages everything fully anyway, so the two can't disagree.
-  await g(['add', '-A', '-N']);
-  const stat = await g(['diff', '--numstat', base]);
+  if (!folderGone) await g(['add', '-A', '-N']);
+  const stat = await g(['diff', '--numstat', ...range(base)]);
   const totals = sumNumstat(stat.ok ? stat.stdout : '');
   if (!withPatch) {
-    const settled = stat.ok && (totals.files === 0 || await worktreeLanded(s, g));
+    const settled = stat.ok && (totals.files === 0 || await worktreeLanded(s, g, tip));
     return { patch: '', ...totals, settled };
   }
-  const patch = await g(['diff', base]);
+  const patch = await g(['diff', ...range(base)]);
   return { patch: patch.ok ? patch.stdout : '', ...totals };
 }
 
 // Merging targets the branch the project has checked out, which may not be the one
 // the session was cut from. After such a merge the diff against the fork point is
 // still non-empty, so ask whether the project's HEAD already contains the work.
-async function worktreeLanded(s, g) {
-  const clean = await g(['diff', '--quiet', 'HEAD']);
-  if (!clean.ok) return false;
+async function worktreeLanded(s, g, tip) {
+  if (tip === 'HEAD' && !(await g(['diff', '--quiet', 'HEAD'])).ok) return false;
   const projectHead = await git(['rev-parse', '-q', '--verify', 'HEAD'], { cwd: s.repo });
   if (!projectHead.ok) return false;
-  return (await g(['merge-base', '--is-ancestor', 'HEAD', projectHead.stdout.trim()])).ok;
+  return (await g(['merge-base', '--is-ancestor', tip, projectHead.stdout.trim()])).ok;
 }
 
 // Render this session's combined changes (its entries vs HEAD) without touching
@@ -274,7 +277,7 @@ async function sessionDiff(s, repoPath, withPatch) {
   // No folder open (fresh launch before a project is picked): there is no repo to
   // diff against, so report "no change" instead of letting path.relative(null) throw.
   if (!repoPath) return { patch: '', additions: 0, deletions: 0, files: 0 };
-  if (s && s.worktree && s.worktreeState === 'ready') return worktreeDiff(s, withPatch);
+  if (s && s.worktree && (s.worktreeState === 'ready' || s.worktreeState === 'removed')) return worktreeDiff(s, withPatch);
   const { entries } = await sessionEntries(s, repoPath);
   return entriesToDiff(entries, withPatch, repoPath);
 }

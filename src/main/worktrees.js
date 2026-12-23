@@ -175,6 +175,36 @@ async function prescan() {
 // In-flight copies, so a cancel from the renderer can reach the walker.
 const copyTokens = new Map(); // session id -> { canceled }
 
+// Copy the seed roots into a fresh checkout, reporting progress as it goes.
+async function seedTree({ id, main, dir, roots, skip, token, onProgress }) {
+  const limit = createLimiter(FS_CONCURRENCY);
+  const measured = await Promise.all(roots.map((r) => measure(
+    path.join(main, r.path.split('/').join(path.sep)),
+    { files: 0, bytes: 0 },
+    limit,
+  )));
+  const total = measured.reduce((a, m) => ({ files: a.files + m.files, bytes: a.bytes + m.bytes }), { files: 0, bytes: 0 });
+
+  let files = 0, bytes = 0, last = 0, current = '';
+  const tick = (f, b) => {
+    files += f; bytes += b;
+    // ~10 updates/sec: a progress bar doesn't need 30k IPC messages.
+    const now = Date.now();
+    if (now - last < 100) return;
+    last = now;
+    if (onProgress) onProgress({ id, files, bytes, totalFiles: total.files, totalBytes: total.bytes, current });
+  };
+  const retarget = (target) => retargetLink(target, main, dir, skip);
+  for (const r of roots) {
+    if (token.canceled) throw new Error(CANCELED);
+    current = r.path;
+    const rel = r.path.split('/').join(path.sep);
+    await copyEntry(path.join(main, rel), path.join(dir, rel), token, tick, limit, retarget);
+  }
+  if (onProgress) onProgress({ id, files, bytes, totalFiles: total.files, totalBytes: total.bytes, current: '', done: true });
+  return { files, bytes };
+}
+
 // Create and seed a worktree for a session. Returns the paths the session record
 // needs, or `{ ok: false, code }` — never a half-built tree: any failure past the
 // `worktree add` rolls the whole thing back.
@@ -204,36 +234,92 @@ async function createWorktree({ id, skip = [], onProgress } = {}) {
     if (token.canceled) throw new Error(CANCELED);
     const { ok, roots, stderr } = await seedRoots(main, skip);
     if (!ok) throw new Error(stderr || 'status failed');
-    const limit = createLimiter(FS_CONCURRENCY);
-    const measured = await Promise.all(roots.map((r) => measure(
-      path.join(main, r.path.split('/').join(path.sep)),
-      { files: 0, bytes: 0 },
-      limit,
-    )));
-    const total = measured.reduce((a, m) => ({ files: a.files + m.files, bytes: a.bytes + m.bytes }), { files: 0, bytes: 0 });
-
-    let files = 0, bytes = 0, last = 0, current = '';
-    const tick = (f, b) => {
-      files += f; bytes += b;
-      // ~10 updates/sec: a progress bar doesn't need 30k IPC messages.
-      const now = Date.now();
-      if (now - last < 100) return;
-      last = now;
-      if (onProgress) onProgress({ id, files, bytes, totalFiles: total.files, totalBytes: total.bytes, current });
-    };
-    const retarget = (target) => retargetLink(target, main, dir, skip);
-    for (const r of roots) {
-      if (token.canceled) throw new Error(CANCELED);
-      current = r.path;
-      const rel = r.path.split('/').join(path.sep);
-      await copyEntry(path.join(main, rel), path.join(dir, rel), token, tick, limit, retarget);
-    }
-    if (onProgress) onProgress({ id, files, bytes, totalFiles: total.files, totalBytes: total.bytes, current: '', done: true });
+    const { files, bytes } = await seedTree({ id, main, dir, roots, skip, token, onProgress });
     return { ok: true, worktree: dir, branch, baseBranch: base, main, files, bytes };
   } catch (e) {
     const canceled = e && e.message === CANCELED;
     await rollback(main, dir, branch);
     return { ok: false, code: canceled ? 'canceled' : 'copy', stderr: canceled ? '' : String(e && e.message || e) };
+  } finally {
+    copyTokens.delete(id);
+  }
+}
+
+// --- archive: folder deleted, branch kept ---
+
+const pathExists = (p) => fs.promises.lstat(longPath(p)).then(() => true, () => false);
+
+// Put everything uncommitted in the tree onto the session's branch, so deleting the
+// folder loses nothing but ignored files. Returns `commit` ('' when the tree was
+// clean) for restoreWorktree to unwind. `ok: false` means the tree is in a state the
+// branch can't fully represent, and the caller must keep the folder.
+async function snapshotWorktree({ dir, branch, title }) {
+  return repoWrite(async () => {
+    const g = (args) => git(args, { cwd: dir });
+    const head = await g(['rev-parse', '--abbrev-ref', 'HEAD']);
+    if (!head.ok) return { ok: false, stderr: head.stderr };
+    if (head.stdout.trim() !== branch) return { ok: false, stderr: `The worktree is no longer on its own branch (${branch}).` };
+    if ((await g(['rev-parse', '-q', '--verify', 'MERGE_HEAD'])).ok) return { ok: false, stderr: 'A merge is still in progress in the worktree.' };
+    const status = await g(['status', '--porcelain=v1', '--untracked-files=all']);
+    if (!status.ok) return { ok: false, stderr: status.stderr };
+    if (!status.stdout.trim()) return { ok: true, commit: '' };
+
+    const add = await g(['add', '-A']);
+    if (!add.ok) return { ok: false, stderr: add.stderr };
+    // A repository cloned inside the tree is recorded as a bare link, not its files.
+    const staged = await g(['diff', '--cached', '--raw', 'HEAD']);
+    const nestedRepo = /^:\d+ 160000 /m.test(staged.stdout);
+    // Hooks are skipped: this is a safekeeping commit, unwound on restore.
+    const commit = !staged.ok || nestedRepo
+      ? { ok: false, stderr: nestedRepo ? 'The worktree contains another git repository.' : staged.stderr }
+      : await g(['commit', '--no-verify', '-m', `WIP: ${title || branch} (saved when the session was archived)`]);
+    if (!commit.ok) {
+      await g(['reset', '-q']);
+      return { ok: false, stderr: commit.stderr };
+    }
+    const sha = await g(['rev-parse', 'HEAD']);
+    return { ok: true, commit: sha.stdout.trim() };
+  });
+}
+
+// Bring an archived session's worktree back at the same path (its conversation is
+// looked up by that path) from the branch that was kept.
+async function restoreWorktree({ id, main, dir, branch, commit = '', skip = [], onProgress } = {}) {
+  const token = { canceled: false };
+  copyTokens.set(id, token);
+  try {
+    // Leftovers of a deletion that was interrupted; the work is on the branch.
+    const leftover = await removeDir(dir);
+    if (leftover) return { ok: false, stderr: leftover };
+    await git(['worktree', 'prune'], { cwd: main });
+    await ensureWorktreesDir(main);
+    const add = await git(['worktree', 'add', dir, branch], { cwd: main });
+    if (!add.ok) return { ok: false, stderr: add.stderr };
+    try {
+      const { ok, roots, stderr } = await seedRoots(main, skip);
+      if (!ok) throw new Error(stderr || 'status failed');
+      // Ignored files only: untracked ones came back with the branch, and the
+      // project's current untracked files are not this session's. Nor may a copy
+      // overwrite something the branch tracks.
+      const missing = [];
+      for (const r of roots) {
+        if (r.ignored && !(await pathExists(path.join(dir, ...r.path.split('/'))))) missing.push(r);
+      }
+      await seedTree({ id, main, dir, roots: missing, skip, token, onProgress });
+      if (token.canceled) throw new Error(CANCELED);
+      if (commit) {
+        const head = await git(['rev-parse', 'HEAD'], { cwd: dir });
+        if (head.stdout.trim() === commit) {
+          const undo = await git(['reset', '-q', '--mixed', 'HEAD~1'], { cwd: dir });
+          if (!undo.ok) throw new Error(undo.stderr);
+        }
+      }
+      return { ok: true };
+    } catch (e) {
+      await rollback(main, dir, ''); // the branch holds the work: never delete it here
+      const canceled = e && e.message === CANCELED;
+      return { ok: false, canceled, stderr: canceled ? '' : String(e && e.message || e) };
+    }
   } finally {
     copyTokens.delete(id);
   }
@@ -325,15 +411,19 @@ async function removeWorktree({ dir, branch, deleteBranch = false, main = getMai
 // `live` is supplied by the caller (sessions.js knows which trees still have a
 // running PTY or console); everything else is read from git here.
 async function worktreeStatus({ dir, branch, baseBranch, live = false, main = getMainRepoPath() } = {}) {
-  const out = { exists: false, dirty: false, dirtyFiles: 0, unmerged: 0, unpushed: 0, merged: false, live };
+  const out = { exists: false, branchExists: false, dirty: false, dirtyFiles: 0, unmerged: 0, unpushed: 0, merged: false, live };
   if (!main || !dir) return { ...out, verdict: removeVerdict(out) };
   out.exists = await fs.promises.access(longPath(path.join(dir, '.git'))).then(() => true, () => false);
-  if (!out.exists) return { ...out, verdict: removeVerdict(out) };
-  const st = await git(['status', '--porcelain=v1', '--untracked-files=normal'], { cwd: dir });
-  const dirtyLines = st.ok ? st.stdout.split('\n').filter((l) => l.trim()) : [];
-  out.dirty = dirtyLines.length > 0;
-  out.dirtyFiles = dirtyLines.length;
-  if (branch && baseBranch) {
+  if (branch) out.branchExists = (await git(['rev-parse', '-q', '--verify', `refs/heads/${branch}`], { cwd: main })).ok;
+  if (out.exists) {
+    const st = await git(['status', '--porcelain=v1', '--untracked-files=normal'], { cwd: dir });
+    const dirtyLines = st.ok ? st.stdout.split('\n').filter((l) => l.trim()) : [];
+    out.dirty = dirtyLines.length > 0;
+    out.dirtyFiles = dirtyLines.length;
+  }
+  // The branch is checked even with the folder gone: an archived session's work
+  // lives only there.
+  if (out.branchExists && baseBranch) {
     const ahead = await git(['rev-list', '--count', `${baseBranch}..${branch}`], { cwd: main });
     out.unmerged = ahead.ok ? Number(ahead.stdout.trim()) || 0 : 0;
     // Merged means "this work is already somewhere the project keeps", which is
@@ -370,5 +460,6 @@ const emitProgress = (msg) => sendToRenderer('worktree-progress', msg);
 
 module.exports = {
   worktreeSupport, createWorktree, cancelCreate, removeWorktree, worktreeStatus, renameSessionBranch,
+  snapshotWorktree, restoreWorktree,
   emitProgress, worktreeName,
 };

@@ -43,7 +43,8 @@ const push = require('./push');
 const { querySessions, idleSessionIds, archivedSessionIds, interruptedSessionIds } = require('./session-query-lib');
 const { fileStamp, planFileChange, idsToWriteOnQuit } = require('./session-sync-lib');
 const { getProjectSettings } = require('./project-settings');
-const { createWorktree, cancelCreate, emitProgress, worktreeStatus, removeWorktree, renameSessionBranch } = require('./worktrees');
+const { createWorktree, cancelCreate, emitProgress, worktreeStatus, removeWorktree, renameSessionBranch, snapshotWorktree, restoreWorktree } = require('./worktrees');
+const { cleanupMode, holdsWork } = require('./worktrees-lib');
 const { createCoalescer, createLimiter } = require('./concurrency');
 const { createPtyBatcher } = require('./pty-batch');
 const { processListCommand, parseProcessList, hasBackgroundWork } = require('./background-work-lib');
@@ -342,7 +343,8 @@ function loadPersistedSessions() {
       // A worktree the user (or a cleanup script) deleted between runs: the record
       // still names it, but there is nothing there. Mark it rather than resuming
       // into a directory that no longer exists — the row disables Merge and says so.
-      if (entry.worktree && !fs.existsSync(path.join(entry.worktree, '.git'))) entry.worktreeState = 'missing';
+      // ('removed' is different: archiving deleted the folder, and restoring rebuilds it.)
+      if (entry.worktree && entry.worktreeState !== 'removed' && !fs.existsSync(path.join(entry.worktree, '.git'))) entry.worktreeState = 'missing';
       entry._seq = obj._seq || 0;
       sessions.set(obj.id, entry);
       // Restored sessions have no process yet; their ops were just parsed from this
@@ -902,7 +904,7 @@ function sessionCwd(s) {
   // A worktree whose directory is gone (deleted outside the app) is not somewhere
   // we can spawn or run git — fall back to the project so the session degrades to
   // "works, but no longer isolated" instead of failing to start at all.
-  if (s && s.worktree && s.worktreeState !== 'missing') return s.worktree;
+  if (s && s.worktree && s.worktreeState !== 'missing' && s.worktreeState !== 'removed') return s.worktree;
   return (s && s.repo) || getRepoPath();
 }
 
@@ -1924,12 +1926,70 @@ async function waitForPtyExit(s) {
 async function discardWorktree(s) {
   const { repo, worktree, branch } = s;
   if (!worktree) return true;
+  await s.parking; // archiving may still be deleting this same folder
   if (getRepoPath() === worktree) setActiveWorktree(null); // its watchers hold the folder open
   await waitForPtyExit(s);
   const r = await removeWorktree({ dir: worktree, branch, deleteBranch: true, main: repo || undefined });
   statusScans.delete(worktree);
   if (!r.ok) reportSessionError('removing a session worktree', `Could not delete ${worktree}. Close anything still using it and delete the folder by hand.\n\n${r.stderr || ''}`);
   return r.ok;
+}
+
+// Archiving deletes the worktree folder (the default; see cleanupMode) and keeps the
+// branch, with anything uncommitted saved onto it first. Runs behind the archive,
+// which has already returned: `s.parking` is what a restore or delete waits on.
+function parkWorktree(id) {
+  const s = sessions.get(id);
+  if (!s || !s.worktree || s.parking || cleanupMode(readStore()) !== 'archive') return;
+  s.parking = deleteArchivedTree(id, s)
+    .catch((err) => reportSessionError('removing an archived session worktree', err))
+    .finally(() => { s.parking = null; });
+}
+
+async function deleteArchivedTree(id, s) {
+  await waitForPtyExit(s);
+  const stillArchived = () => sessions.get(id) === s && s.archived;
+  if (!stillArchived() || s.worktreeState !== 'ready') return;
+  const saved = await snapshotWorktree({ dir: s.worktree, branch: s.branch, title: s.name });
+  if (!saved.ok) throw new Error(`The worktree was kept because its changes could not be saved to its branch: ${s.worktree}\n\n${saved.stderr || ''}`);
+  s.archiveCommit = saved.commit;
+  // Marked before the first file goes: a half-deleted tree must never be taken for
+  // the session's work. Restoring clears any leftovers and rebuilds from the branch.
+  s.worktreeState = 'removed';
+  await persistSession(id);
+  if (getRepoPath() === s.worktree) setActiveWorktree(null); // its watchers hold the folder open
+  broadcastSessions();
+  const r = await removeWorktree({ dir: s.worktree, main: s.repo || undefined });
+  statusScans.delete(s.worktree);
+  if (!r.ok) throw new Error(`Could not fully delete ${s.worktree}. The session's work is safe on branch ${s.branch}. Close anything still using the folder and delete it by hand.\n\n${r.stderr || ''}`);
+}
+
+// Respawn a stopped session's CLI, first rebuilding a worktree that archiving deleted.
+// Resolves to null when the session was archived again or closed meanwhile.
+async function respawnStopped(id, s, cols, rows) {
+  await s.parking;
+  if (s.worktreeState === 'removed') {
+    if (sessions.get(id) !== s || s.suspended) return null;
+    const skip = getProjectSettings(s.repo).worktreeSkip || [];
+    const r = await restoreWorktree({
+      id, main: s.repo, dir: s.worktree, branch: s.branch, commit: s.archiveCommit, skip, onProgress: emitProgress,
+    });
+    if (!r.ok) {
+      s.suspended = true;
+      s.archived = true;
+      persistSession(id);
+      broadcastSessions();
+      throw Object.assign(new Error(r.stderr || 'The worktree could not be restored'), { worktreeRestore: true, canceled: !!r.canceled });
+    }
+    s.worktreeState = 'ready';
+    s.archiveCommit = '';
+    await persistSession(id);
+    // Archived again while the folder was being rebuilt: that archive found nothing
+    // to delete yet, so its cleanup is owed now.
+    if (sessions.get(id) === s && s.archived) parkWorktree(id);
+  }
+  if (sessions.get(id) !== s || s.suspended) return null;
+  return spawnPty(id, cols, rows, true);
 }
 
 bridge.handle('new-session', guard('creating a session', async (_e, { cols, rows, model: requestedModel, subagentModel, effort, forceMainTree }) => {
@@ -1995,6 +2055,7 @@ bridge.handle('new-session', guard('creating a session', async (_e, { cols, rows
   if (!created || created.suspended) {
     try { p.kill(); } catch { /* already gone */ }
     if (!created && !starting.keepWorktree) await discardWorktree(starting);
+    if (created) parkWorktree(id);
     return { id, canceled: true };
   }
   created.pty = p;
@@ -2050,6 +2111,7 @@ function archiveSession(id) {
   if (s.pty) { try { s.pty.kill(); } catch { /* already gone */ } s.pty = null; }
   releaseArchivedMemory(id, s);
   persistSession(id); // writes the record, then parks its edit ops on disk (offloadEdits)
+  parkWorktree(id);
   return true;
 }
 
@@ -2100,10 +2162,11 @@ bridge.handle('archive-idle-sessions', guard('archiving idle sessions', async ()
 // The renderer asks the user to approve before calling this.
 async function deleteArchivedSession(id) {
   const s = sessions.get(id);
+  await s.parking;
   const { repo, worktree, branch, baseBranch } = s;
-  if (!worktree) { destroySession(id, { broadcast: false }); return true; }
+  if (!worktree || keepsTreeOnDelete(s)) { destroySession(id, { broadcast: false }); return true; }
   const st = await worktreeStatus({ dir: worktree, branch, baseBranch, main: repo || undefined });
-  if (st.exists && (!st.merged || st.dirty)) return false;
+  if (holdsWork(st)) return false;
   destroySession(id, { broadcast: false });
   await discardWorktree(s);
   return true;
@@ -2194,7 +2257,7 @@ async function resumeStoppedSession(id) {
   s.suspended = false;
   s.archived = false;
   if (s.edits instanceof DiskBackedMap) s.edits.pin();
-  s.spawning = spawnPty(id, undefined, undefined, true);
+  s.spawning = respawnStopped(id, s);
   let p;
   try {
     p = await s.spawning;
@@ -2243,10 +2306,14 @@ bridge.handle('resume-session', guard('restoring a session', async (_e, { id, co
   s.suspended = false;
   s.archived = false;
   if (s.edits instanceof DiskBackedMap) s.edits.pin();
-  s.spawning = spawnPty(id, cols, rows, true);
+  s.spawning = respawnStopped(id, s, cols, rows);
   let p;
   try {
     p = await s.spawning;
+  } catch (err) {
+    if (!err.worktreeRestore) throw err;
+    if (!err.canceled) reportSessionError('restoring a session worktree', err);
+    return { ok: false, restoreFailed: true };
   } finally {
     s.spawning = null;
   }
@@ -2515,6 +2582,12 @@ function destroySession(id, { broadcast = true } = {}) {
 
 bridge.on('kill-session', guardOn('closing a session', (_e, { id }) => { destroySession(id); }));
 
+// The 'never' setting leaves the folder and branch alone when a session is deleted.
+// A tree archiving already removed has no folder left to keep.
+function keepsTreeOnDelete(s) {
+  return cleanupMode(readStore()) === 'never' && s.worktreeState !== 'removed';
+}
+
 // Closing a worktree session decides what happens to its tree. Merged and clean
 // means the worktree has nothing the project doesn't already have, so it goes
 // away silently — that's the "auto-clean on close" contract. Anything else is
@@ -2525,11 +2598,13 @@ bridge.on('kill-session', guardOn('closing a session', (_e, { id }) => { destroy
 bridge.handle('close-session', guard('closing a session', async (_e, { id, force } = {}) => {
   const s = sessions.get(id);
   if (!s) return { ok: true };
+  await s.parking;
+  if (s.worktree && keepsTreeOnDelete(s)) force = 'keep';
   const { repo, worktree, branch, baseBranch } = s;
   if (!worktree) { destroySession(id); return { ok: true }; }
   if (!force) {
     const st = await worktreeStatus({ dir: worktree, branch, baseBranch, main: repo || undefined });
-    if (st.exists && (!st.merged || st.dirty)) {
+    if (holdsWork(st)) {
       return { ok: false, code: 'unmerged', worktree, branch, ...st };
     }
   }

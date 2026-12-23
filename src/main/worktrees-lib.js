@@ -156,7 +156,24 @@ function removeVerdict({ live = false, dirty = false, unmerged = 0, unpushed = 0
   return { allow: true, reason: warn[0] || '', warn };
 }
 
+// When a session's worktree is deleted from disk (Settings → Sessions → Worktrees):
+// 'archive' on archiving the session, 'delete' only on deleting it, 'never' at all.
+const CLEANUP_KEY = 'ide.worktreeCleanup';
+const DEFAULT_CLEANUP = 'archive';
+const CLEANUP_MODES = ['never', 'archive', 'delete'];
+function cleanupMode(store) {
+  const value = store && store[CLEANUP_KEY];
+  return CLEANUP_MODES.includes(value) ? value : DEFAULT_CLEANUP;
+}
+
+// Would deleting this session's tree and branch lose work? Takes a worktreeStatus
+// result. The branch alone can hold work: archiving removes the folder but keeps it.
+function holdsWork({ exists = false, branchExists = false, merged = false, dirty = false } = {}) {
+  return (exists || branchExists) && (!merged || dirty);
+}
+
 module.exports = {
+  cleanupMode, holdsWork,
   WORKTREES_REL, WORKTREES_GITIGNORE,
   worktreeName, branchNameFor, worktreesRoot, worktreePath,
   branchSlug, titledBranchFor,
