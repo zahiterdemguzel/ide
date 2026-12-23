@@ -915,6 +915,19 @@
               </label>
             </div>
           </div>
+          <div class="settings-group">
+            <div class="settings-group-title" data-i18n="settings.worktrees">Worktrees</div>
+            <div class="settings-card">
+              <div class="settings-row">
+                <span class="settings-label">
+                  <span data-i18n="settings.worktreeCopy">Files copied to new worktrees</span>
+                  <small class="settings-desc" data-i18n="settings.worktreeCopyDesc">Large files git does not track, such as node_modules, that new worktree sessions in this project get a copy of.</small>
+                  <small id="worktree-copy-status" class="settings-desc"></small>
+                </span>
+                <button id="worktree-copy-change" type="button" class="settings-secondary" data-i18n="settings.worktreeCopyChange" disabled>Choose files…</button>
+              </div>
+            </div>
+          </div>
           <div class="settings-group" id="quick-prompts-settings">
             <div class="settings-group-title" data-i18n="settings.quickPrompts">Quick prompts</div>
             <div class="settings-card qp-card">

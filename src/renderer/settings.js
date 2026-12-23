@@ -23,6 +23,7 @@ import { initVoice, refreshVoiceSection } from './voice.js';
 import { initEditorSettingsSection, refreshEditorSettingsSection } from './editor/settings-section.js';
 import { initSettingsNav } from './settings-nav.js';
 import { openQuickPromptSettings } from './quick-prompts.js';
+import { refreshWorktreeCopySetting } from './worktrees.js';
 import { initAgentsSettings, refreshAgentsSettings } from './agents-settings.js';
 
 // Theme registry — the source of truth for the dropdown. Each id must have a
@@ -525,6 +526,7 @@ export function initSettings() {
     osNotifyBox.checked = isOsNotificationsEnabled();
     refreshEditorSettingsSection();
     openQuickPromptSettings();
+    refreshWorktreeCopySetting();
     refreshAgentsSettings();
     resetSettingsNav();
     dialog.showModal();

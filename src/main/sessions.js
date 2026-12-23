@@ -1872,7 +1872,7 @@ bridge.on('set-statusline-enabled', (_e, on) => statusline.setEnabled(on));
 // shape as the token meter: off narrows the next session's tool hooks.
 bridge.on('set-tool-hooks-enabled', (_e, on) => hookServer.setDetailedToolHooks(on));
 
-bridge.handle('new-session', guard('creating a session', async (_e, { cols, rows, model: requestedModel, subagentModel, effort, skip, forceMainTree }) => {
+bridge.handle('new-session', guard('creating a session', async (_e, { cols, rows, model: requestedModel, subagentModel, effort, forceMainTree }) => {
   const id = crypto.randomUUID();
   // A GPT pick runs on the route Settings chooses (Codex CLI by default, or Claude
   // Code), whichever form the client sent — the phone may not know the setting.
@@ -1899,6 +1899,7 @@ bridge.handle('new-session', guard('creating a session', async (_e, { cols, rows
   // — the merge-conflict hand-off needs a session in the main tree.
   const useWorktree = !forceMainTree && !!(repo && getProjectSettings(repo).useWorktrees);
   if (useWorktree) {
+    const skip = getProjectSettings(repo).worktreeSkip || [];
     const r = await createWorktree({ id, skip, onProgress: emitProgress });
     const s = sessions.get(id);
     if (!s) return { id, canceled: true }; // closed while the copy ran

@@ -1,4 +1,5 @@
-import { t } from '../i18n/index.js';
+import { t, setTranslatedText } from '../i18n/index.js';
+import { noticeDialog } from './shared/confirm.js';
 import { openDialog } from './shared/dialog.js';
 
 // --- worktree mode toggle (sessions pane header) ---
@@ -16,6 +17,7 @@ const segs = [...toggle.querySelectorAll('.wt-seg')];
 
 let projectRoot = null;
 let enabled = false;
+let disabledReason = ''; // a REASON_KEY key while `enabled` is false
 let mode = false; // true = new sessions get their own worktree
 
 // Why the toggle is inert, in the user's words. A project with no commit can't
@@ -33,6 +35,7 @@ function paint() {
 
 function setEnabled(on, reason) {
   enabled = on;
+  disabledReason = on ? '' : reason;
   toggle.classList.toggle('disabled', !on);
   for (const seg of segs) seg.disabled = !on;
   toggle.title = on ? t('worktree.toggleTitle') : t(REASON_KEY[reason] || 'worktree.needsRepo');
@@ -80,7 +83,8 @@ for (const seg of segs) {
 // `git worktree add` gives the new checkout every TRACKED file and nothing else.
 // What makes a project actually runnable — node_modules, .env, build output — is
 // untracked or ignored, so it has to be copied. That copy can be minutes and
-// gigabytes, which is why it gets a pre-scan (drop what you don't need) and a
+// gigabytes, which is why the first one gets a pre-scan (drop what you
+// don't need; the answer is saved per project) and every one gets a
 // progress dialog (see it move, and stop it).
 
 export function isWorktreeMode() {
@@ -95,19 +99,9 @@ function fmtBytes(n) {
   return `${v < 10 ? v.toFixed(1) : Math.round(v)} ${units[i]}`;
 }
 
-// Remember what the user unchecked, per project: a developer who never wants
-// node_modules copied shouldn't re-uncheck it for every session.
-const skipMemory = new Map(); // project root -> string[]
-
-// Ask which heavy directories to carry over. Returns the skip list, or null if
-// the user backed out (in which case no session is created at all).
-async function askSkipList() {
-  const scan = await window.api.worktreePrescan();
-  const rows = (scan && scan.rows) || [];
-  // Nothing heavy enough to be worth a decision: copy it all, silently.
-  if (!scan || !scan.ok || !rows.length) return [];
-
-  const remembered = new Set(skipMemory.get(projectRoot) || []);
+// The heavy directories as checkboxes; ticked means copied. Returns the list
+// element and a reader for the unticked paths.
+function buildCopyList(rows) {
   const list = document.createElement('div');
   list.className = 'wt-scan-list';
   const boxes = rows.map((r) => {
@@ -115,7 +109,7 @@ async function askSkipList() {
     row.className = 'wt-scan-row';
     const box = document.createElement('input');
     box.type = 'checkbox';
-    box.checked = !remembered.has(r.path);
+    box.checked = !r.skipped;
     box.dataset.path = r.path;
     const name = document.createElement('span');
     name.className = 'wt-scan-path';
@@ -128,20 +122,42 @@ async function askSkipList() {
     list.append(row);
     return box;
   });
+  return { list, skippedPaths: () => boxes.filter((b) => !b.checked).map((b) => b.dataset.path) };
+}
 
-  const chosen = await openDialog({
-    title: t('worktree.scanTitle'),
-    body: t('worktree.scanBody'),
+// Ask which heavy directories new worktrees carry over, and save the answer for
+// the scanned project. False if the user backed out.
+async function chooseCopiedFiles(scan, { title, body, confirmLabel }) {
+  const { list, skippedPaths } = buildCopyList(scan.rows);
+  const skip = await openDialog({
+    title,
+    body,
     content: list,
     cancelValue: null,
     buttons: [
       { label: t('worktree.cancel'), value: null, variant: 'secondary' },
-      { label: t('worktree.create'), value: () => boxes.filter((b) => !b.checked).map((b) => b.dataset.path), variant: 'primary' },
+      { label: confirmLabel, value: skippedPaths, variant: 'primary' },
     ],
   });
-  if (chosen == null) return null;
-  skipMemory.set(projectRoot, chosen);
-  return chosen;
+  if (skip == null) return false;
+  await window.api.setProjectSetting({ repo: scan.repo, key: 'worktreeSkip', value: skip });
+  return true;
+}
+
+// The first worktree session of a project asks what to copy; later ones reuse the
+// saved answer. False if the user backed out (then no session is created at all).
+async function ensureCopyChoice() {
+  const { worktreeSkip } = await window.api.getProjectSettings(projectRoot);
+  if (worktreeSkip) return true;
+  const scan = await window.api.worktreePrescan();
+  // Nothing heavy enough to be worth a decision: copy it all, silently. Nothing is
+  // saved, so the question still comes up once there is something to decide.
+  if (!scan?.ok || !scan.rows.length) return true;
+  return chooseCopiedFiles(scan, {
+    title: t('worktree.scanTitle'),
+    body: t('worktree.scanBody'),
+    confirmLabel: t('worktree.create'),
+  });
 }
 
 // Progress while the copy runs. Cancel is only armed once the first progress
@@ -186,13 +202,62 @@ function openProgressDialog() {
   return () => { off?.(); closeDialog('done'); };
 }
 
-// The whole pre-session flow: ask what to skip, then show progress while main
-// builds the tree. Returns { skip } to pass to new-session, or null to abort.
+// The whole pre-session flow: settle what to copy, then show progress while main
+// builds the tree. Returns { done } to close the progress, or null to abort.
 export async function prepareWorktree() {
-  const skip = await askSkipList();
-  if (skip == null) return null;
-  return { skip, done: openProgressDialog() };
+  if (!(await ensureCopyChoice())) return null;
+  return { done: openProgressDialog() };
 }
+
+// --- Settings → Sessions → files copied to new worktrees ---
+
+const copyStatus = document.getElementById('worktree-copy-status');
+const copyChangeBtn = document.getElementById('worktree-copy-change');
+
+function renderCopyStatus(skip) {
+  if (!skip) setTranslatedText(copyStatus, 'settings.worktreeCopyUnset');
+  else if (!skip.length) setTranslatedText(copyStatus, 'settings.worktreeCopyAll');
+  else setTranslatedText(copyStatus, 'settings.worktreeCopySkipping', { paths: skip.join(', ') });
+}
+
+// Called each time the settings dialog opens. The sizes are only scanned when the
+// button is pressed: walking node_modules is too slow to do on every open.
+export async function refreshWorktreeCopySetting() {
+  copyChangeBtn.disabled = true;
+  await refreshWorktreeToggle();
+  if (!projectRoot || !enabled) {
+    setTranslatedText(copyStatus, projectRoot ? REASON_KEY[disabledReason] || 'worktree.needsRepo' : 'worktree.needsFolder');
+    return;
+  }
+  const { worktreeSkip } = await window.api.getProjectSettings(projectRoot);
+  renderCopyStatus(worktreeSkip);
+  copyChangeBtn.disabled = false;
+}
+
+async function changeCopiedFiles() {
+  copyChangeBtn.disabled = true;
+  setTranslatedText(copyStatus, 'settings.worktreeCopyScanning');
+  try {
+    const scan = await window.api.worktreePrescan();
+    const title = t('settings.worktreeCopy');
+    if (!scan.ok) {
+      await noticeDialog({ title, message: scan.stderr });
+      return;
+    }
+    if (!scan.rows.length) {
+      const okButton = { label: t('warn.ok'), value: true, variant: 'primary' };
+      await openDialog({ title, body: t('settings.worktreeCopyNothing'), buttons: [okButton] });
+      return;
+    }
+    await chooseCopiedFiles(scan, { title, body: t('settings.worktreeCopyBody'), confirmLabel: t('settings.worktreeCopySave') });
+  } catch (err) {
+    console.error('[worktree copy setting]', err);
+  } finally {
+    await refreshWorktreeCopySetting();
+  }
+}
+
+copyChangeBtn.onclick = changeCopiedFiles;
 
 // --- the active-tree chip (explorer header) ---
 // Focus-follow means selecting a session moves the git pane, file tree and run
