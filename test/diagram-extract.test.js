@@ -2,7 +2,7 @@ const { test, describe, before } = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('path');
 const {
-  QUERIES, langForPath, flattenCaptures, fromCaptures, extractGdscript,
+  QUERIES, langForPath, flattenCaptures, fromCaptures, extractGdscript, extractOutline, outlineLangForPath,
   packageOf, cleanTypeName, signatureOf, splitQualified, visibilityOf,
 } = require('../src/main/diagram-extract');
 
@@ -387,4 +387,18 @@ test('visibilityOf reads modifiers, then naming convention', () => {
   assert.equal(visibilityOf('def x(self)', 'x', 'python'), 'public');
   // A leading underscore means nothing in Java or C#.
   assert.equal(visibilityOf('void _x()', '_x', 'java'), 'public');
+});
+
+test('extractOutline: a web page says which scripts and styles it loads', () => {
+  const record = extractOutline('index.html', 'html', '<link href="css/app.css" rel="stylesheet">\n<script src="app.js"></script>\n<script src="https://cdn.test/x.js"></script>');
+  assert.deepEqual(record.imports.map((i) => i.target).sort(), ['./app.js', './css/app.css']);
+  assert.equal(record.lines, 3);
+  assert.deepEqual(extractOutline('main.go', 'go', 'import "fmt"').imports, []);
+  assert.equal(outlineLangForPath('a/main.go'), 'go');
+  assert.equal(outlineLangForPath('notes.md'), null);
+});
+
+test('tree-sitter: re-exports are imports, and import() is an on-demand one', async () => {
+  const record = await parse('javascript', "export { a } from './a.js';\nconst b = () => import('./b.js');");
+  assert.deepEqual(record.imports.map((i) => [i.target, !!i.lazy]), [['./a.js', false], ['./b.js', true]]);
 });

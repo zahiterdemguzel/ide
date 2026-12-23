@@ -1,0 +1,5 @@
+[
+  "Check UI UX and make sure iti s consistent with the rest of the project and make sure it uses the correct stylesheet",
+  "Look for optimizations you can do on the opening/loading/operation times , make a list and implement all of them",
+  "make this feature you iplemented controlled in settings, find the best tab for it there and if there is no existing tab that fits you can create a new tab and reorganize."
+]

@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  fitTransform, zoomAt, toDiagram, centerOn, transformAttr, edgePath, endAngle,
-  memberLabel, fitLabel, matchNodes, matchEdges, crumbs, drillTarget,
+  fitTransform, zoomAt, centerOn, transformAttr, transformCss, edgePath, fitLabel,
+  matchCards, changedFiles, cardChange, neighbourhood, fixRequest, explainRequest,
   MIN_SCALE, MAX_SCALE,
 } from '../src/renderer/shared/diagram-view.js';
 
@@ -24,16 +24,6 @@ test('fitTransform never magnifies past 1:1', () => {
 
 test('fitTransform survives an empty diagram', () => {
   assert.deepEqual(fitTransform({ width: 0, height: 0 }, 800, 600), { scale: 1, x: 0, y: 0 });
-});
-
-test('zoomAt keeps the point under the cursor fixed', () => {
-  const t = { scale: 1, x: 0, y: 0 };
-  const before = toDiagram(t, 300, 200);
-  const zoomed = zoomAt(t, 2, 300, 200);
-  const after = toDiagram(zoomed, 300, 200);
-  near(after.x, before.x);
-  near(after.y, before.y);
-  near(zoomed.scale, 2);
 });
 
 test('zoomAt clamps to the scale limits', () => {
@@ -78,22 +68,6 @@ test('edgePath is empty for a degenerate route', () => {
   assert.equal(edgePath(undefined), '');
 });
 
-test('endAngle follows the last segment', () => {
-  assert.equal(endAngle([{ x: 0, y: 0 }, { x: 10, y: 0 }]), 0);
-  assert.equal(endAngle([{ x: 0, y: 0 }, { x: 0, y: 10 }]), 90);
-  assert.equal(endAngle([{ x: 10, y: 0 }, { x: 0, y: 0 }]), 180);
-  assert.equal(endAngle([{ x: 0, y: 0 }]), 0);
-});
-
-// --- labels ----------------------------------------------------------------
-
-test('memberLabel marks visibility the UML way', () => {
-  assert.equal(memberLabel({ name: 'x', visibility: 'private' }), '− x');
-  assert.equal(memberLabel({ name: 'x', visibility: 'protected' }), '# x');
-  assert.equal(memberLabel({ name: 'x', visibility: 'public' }), '+ x');
-  assert.equal(memberLabel({ name: 'run', signature: '(a, b)' }), '+ run(a, b)');
-});
-
 test('fitLabel truncates from the end, or from the start for paths', () => {
   assert.equal(fitLabel('short', 200), 'short');
   assert.equal(fitLabel('abcdefghij', 6.6 * 5), 'abcd…');
@@ -102,52 +76,47 @@ test('fitLabel truncates from the end, or from the start for paths', () => {
   assert.equal(fitLabel(undefined, 100), '');
 });
 
-// --- search ----------------------------------------------------------------
-
-const NODES = [
-  { id: 'a', name: 'Widget', file: 'src/ui.js', members: [{ name: 'render' }] },
-  { id: 'b', name: 'Store', file: 'src/state.js', members: [] },
-  { id: 'c', name: 'Helper', file: 'lib/h.js', members: [] },
-];
-
-test('matchNodes distinguishes "no search" from "no hits"', () => {
-  assert.equal(matchNodes(NODES, ''), null);
-  assert.equal(matchNodes(NODES, '   '), null);
-  assert.equal(matchNodes(NODES, 'zzz').size, 0);
+test('transformCss moves in pixels, then scales', () => {
+  assert.equal(transformCss({ x: 5, y: -3, scale: 0.5 }), 'translate(5px, -3px) scale(0.5)');
 });
 
-test('matchNodes searches name, path and members, case-insensitively', () => {
-  assert.deepEqual([...matchNodes(NODES, 'widg')], ['a']);
-  assert.deepEqual([...matchNodes(NODES, 'RENDER')], ['a']);
-  assert.deepEqual([...matchNodes(NODES, 'src/')], ['a', 'b']);
+// --- the map's cards -------------------------------------------------------
+
+const card = (over) => ({ id: 'x', title: 'Cart', summary: '', files: ['src/cart.js'], abilities: [], ...over });
+
+test('matchCards: null without a search; finds names, descriptions, files and abilities', () => {
+  const cards = [card(), card({ id: 'y', title: 'Sign-in', summary: 'Lets people log in', files: ['src/auth.js'], abilities: [{ name: 'resetPassword', label: 'Reset password' }] })];
+  assert.equal(matchCards(cards, '  '), null);
+  assert.deepEqual([...matchCards(cards, 'cart')], ['x']);
+  assert.deepEqual([...matchCards(cards, 'LOG IN')], ['y']);
+  assert.deepEqual([...matchCards(cards, 'auth.js')], ['y']);
+  assert.deepEqual([...matchCards(cards, 'reset p')], ['y']);
+  assert.equal(matchCards(cards, 'zebra').size, 0);
 });
 
-test('matchEdges highlights only edges with both ends highlighted', () => {
-  const hits = new Set(['a', 'b']);
-  const on = matchEdges([
-    { kind: 'imports', from: 'a', to: 'b' },
-    { kind: 'imports', from: 'a', to: 'c' },
-  ], hits);
-  assert.deepEqual([...on], ['imports a b']);
-  assert.equal(matchEdges([], null), null);
+test('changedFiles: merges staged and unstaged, and drops deleted files', () => {
+  const status = { ok: true, staged: [{ status: 'A', file: 'a' }, { status: 'M', file: 'gone' }], unstaged: [{ status: 'M', file: 'a' }, { status: '?', file: 'b' }, { status: 'D', file: 'gone' }], conflicts: [{ status: 'UU', file: 'c' }] };
+  assert.deepEqual([...changedFiles(status)], [['a', 'new'], ['b', 'new'], ['c', 'changed']]);
+  assert.equal(changedFiles({ ok: false }).size, 0);
+  assert.equal(changedFiles(null).size, 0);
 });
 
-// --- drill-in --------------------------------------------------------------
-
-test('crumbs builds a root-first trail', () => {
-  assert.deepEqual(crumbs(''), [{ label: 'Project', focus: '' }]);
-  assert.deepEqual(crumbs('src/app/ui'), [
-    { label: 'Project', focus: '' },
-    { label: 'src', focus: 'src' },
-    { label: 'app', focus: 'src/app' },
-    { label: 'ui', focus: 'src/app/ui' },
-  ]);
+test('cardChange: a card is new only when everything in it is', () => {
+  const changed = new Map([['a', 'new'], ['b', 'changed']]);
+  assert.deepEqual(cardChange(['a'], changed), { count: 1, isNew: true });
+  assert.deepEqual(cardChange(['a', 'b'], changed), { count: 2, isNew: false });
+  assert.deepEqual(cardChange(['z'], changed), { count: 0, isNew: false });
 });
 
-test('drillTarget descends into folders, and into a file\'s folder', () => {
-  assert.equal(drillTarget({ kind: 'folder', file: 'src/app' }), 'src/app');
-  assert.equal(drillTarget({ kind: 'module', file: 'src/app/main.js' }), 'src/app');
-  assert.equal(drillTarget({ kind: 'module', file: 'main.js' }), '');
-  assert.equal(drillTarget({ kind: 'class', file: 'a.js' }), null);
-  assert.equal(drillTarget(null), null);
+test('neighbourhood: the card and both directions of its links', () => {
+  assert.deepEqual([...neighbourhood('b', [{ from: 'a', to: 'b' }, { from: 'b', to: 'c' }, { from: 'c', to: 'd' }])].sort(), ['a', 'b', 'c']);
+});
+
+test('requests to an agent name the files and protect behaviour', () => {
+  assert.match(fixRequest({ kind: 'loop', files: ['a.js', 'b.js'] }), /- a\.js\n- b\.js[\s\S]*behaviour exactly the same/);
+  assert.match(fixRequest({ kind: 'hugeFunction', files: ['a.js'], name: 'run', line: 4, value: 300 }), /run in a\.js \(line 4\)/);
+  assert.match(fixRequest({ kind: 'hub', files: ['a.js'], value: 30 }), /Don't change its behaviour/);
+  const request = explainRequest(card({ files: Array.from({ length: 30 }, (_, i) => `f${i}.js`) }));
+  assert.match(request, /and 5 more files/);
+  assert.match(request, /Don't change any files/);
 });

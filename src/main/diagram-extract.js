@@ -1,7 +1,7 @@
 // --- diagram: per-language structure extraction ---
 // One record per source file, in one shape, for every supported language:
 //
-//   { path, lang, symbols[], imports[], calls[], news[] }
+//   { path, lang, lines, symbols[], imports[], calls[], news[] }
 //   symbols: { kind, name, parent, line, endLine, signature, visibility, static,
 //              extends[], implements[] }
 //   imports: { target, package, line }     calls/news: { from, name, line }
@@ -28,7 +28,18 @@ const LANG_BY_EXT = {
   gd: 'gdscript',
 };
 
-const langForPath = (file) => LANG_BY_EXT[(file.split('.').pop() || '').toLowerCase()] || null;
+const extOfPath = (file) => (file.split('.').pop() || '').toLowerCase();
+const langForPath = (file) => LANG_BY_EXT[extOfPath(file)] || null;
+
+// Source files with no parser here. They are still pieces of the project, so the
+// diagram shows them as present; only web files also say what they load.
+const OUTLINE_EXTS = new Set([
+  'html', 'htm', 'css', 'scss', 'sass', 'less', 'vue', 'svelte', 'astro',
+  'go', 'rs', 'swift', 'kt', 'kts', 'dart', 'php', 'rb', 'sql', 'prisma', 'graphql', 'sh', 'lua',
+]);
+const outlineLangForPath = (file) => (OUTLINE_EXTS.has(extOfPath(file)) ? extOfPath(file) : null);
+
+const countLines = (text) => (text ? text.split('\n').length : 0);
 
 // --- tree-sitter queries ---------------------------------------------------
 // Captures follow one convention so a single walker handles every language:
@@ -42,6 +53,7 @@ const langForPath = (file) => LANG_BY_EXT[(file.split('.').pop() || '').toLowerC
 //                 `function trim()` that merely shares the name
 //   @new          an instantiation's type name
 //   @import       an import specifier (string literal or dotted path)
+//   @import.lazy  the same, loaded on demand (`import('./x.js')`)
 // A definition's owner is derived from tree position, not from the query, so
 // nesting works the same everywhere.
 
@@ -62,6 +74,8 @@ const JS_CORE = `
   (import_statement source: (string (string_fragment) @import))
   (call_expression function: (identifier) @_req arguments: (arguments (string (string_fragment) @import))
     (#eq? @_req "require"))
+  (export_statement source: (string (string_fragment) @import))
+  (call_expression function: (import) arguments: (arguments (string (string_fragment) @import.lazy)))
 `;
 
 // JavaScript writes `class A extends B` as a bare expression under
@@ -288,6 +302,7 @@ function fromCaptures(file, lang, captures, text) {
       case 'call.method': calls.push({ offset: cap.start, name: cap.text, line: cap.line, method: true }); break;
       case 'new': news.push({ offset: cap.start, name: cleanTypeName(cap.text), line: cap.line }); break;
       case 'import': imports.push({ target: cleanImport(cap.text), line: cap.line }); break;
+      case 'import.lazy': imports.push({ target: cleanImport(cap.text), line: cap.line, lazy: true }); break;
       default: break; // helper captures (@_req) carry no meaning of their own
     }
   }
@@ -353,7 +368,7 @@ function fromCaptures(file, lang, captures, text) {
   });
 
   return {
-    path: file, lang, symbols,
+    path: file, lang, lines: countLines(text), symbols,
     imports: imports.map((i) => ({ ...i, package: packageOf(i.target) })),
     calls: calls.map((c) => ({ from: enclosingDef(named, c.offset), name: c.name, line: c.line + 1, method: c.method })),
     news: news.map((n) => ({ from: enclosingDef(named, n.offset), name: n.name, line: n.line + 1 })),
@@ -367,6 +382,30 @@ function cleanTypeName(text) {
 }
 
 const cleanImport = (text) => text.replace(/^["'<]|[">']$/g, '');
+
+// --- outline-only files ----------------------------------------------------
+// The record of a file no grammar covers: its size, and for web files the
+// scripts, styles and modules it pulls in.
+const OUTLINE_IMPORTS = [
+  /<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["']/gi,
+  /<link\b[^>]*\bhref\s*=\s*["']([^"']+\.css)["']/gi,
+  /\bimport\s+(?:[^'"();]*?\sfrom\s+)?["']([^"']+)["']/g,
+  /@(?:import|use)\s+(?:url\(\s*)?["']([^"']+)["']/g,
+];
+const WEB_EXTS = new Set(['html', 'htm', 'css', 'scss', 'sass', 'less', 'vue', 'svelte', 'astro']);
+
+function extractOutline(file, lang, text) {
+  const imports = [];
+  for (const pattern of WEB_EXTS.has(lang) ? OUTLINE_IMPORTS : []) {
+    for (const [, target] of text.matchAll(pattern)) {
+      if (/^(?:https?:)?\/\//.test(target)) continue;
+      // HTML and CSS write a sibling file as plain `app.js`, with no `./`.
+      const local = !/^[./@~]/.test(target) && /\.(?:m?[jt]sx?|s?css)$/.test(target);
+      imports.push({ target: local ? `./${target}` : target, package: null });
+    }
+  }
+  return { path: file, lang, lines: countLines(text), symbols: [], imports, calls: [], news: [] };
+}
 
 // --- GDScript --------------------------------------------------------------
 // No prebuilt wasm grammar exists for GDScript, so this scanner covers it. The
@@ -457,7 +496,7 @@ function extractGdscript(file, text) {
   self.endLine = lines.length;
 
   return {
-    path: file, lang: 'gdscript', symbols,
+    path: file, lang: 'gdscript', lines: lines.length, symbols,
     imports: imports.map((i) => ({ ...i, package: null })),
     calls, news,
   };
@@ -469,8 +508,8 @@ const GD_KEYWORDS = new Set([
 ]);
 
 module.exports = {
-  QUERIES, langForPath,
-  flattenCaptures, fromCaptures, extractGdscript,
+  QUERIES, langForPath, outlineLangForPath,
+  flattenCaptures, fromCaptures, extractGdscript, extractOutline,
   splitQualified, signatureOf, visibilityOf,
   packageOf, cleanTypeName,
 };

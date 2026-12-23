@@ -386,18 +386,12 @@
             </div>
           </div>
         </div>
-        <!-- Diagram: the project's structure (classes, dependencies, calls)
-             drawn from a tree-sitter index. Head row picks the diagram type;
-             the second row is the drill-in trail plus the pass switches. -->
+        <!-- Diagram: a map of the project in plain words. Cards for its parts on
+             the left, a sidebar that explains the selection on the right. Both
+             are filled by renderer/viewer/diagram/. -->
         <div id="diagram-view">
           <div id="diagram-head">
-            <div id="diagram-views" class="seg-toggle" role="tablist" data-i18n-title="diagram.viewTitle" title="Diagram type">
-              <button type="button" class="seg-opt active" data-view="overview" data-i18n="diagram.view.overview">Overview</button>
-              <button type="button" class="seg-opt" data-view="classes" data-i18n="diagram.view.classes">Classes</button>
-              <button type="button" class="seg-opt" data-view="deps" data-i18n="diagram.view.deps">Dependencies</button>
-              <button type="button" class="seg-opt" data-view="calls" data-i18n="diagram.view.calls">Calls</button>
-              <button type="button" class="seg-opt" data-view="inheritance" data-i18n="diagram.view.inheritance">Inheritance</button>
-            </div>
+            <div id="diagram-crumbs"></div>
             <span class="diag-spacer"></span>
             <input id="diagram-search" type="text" spellcheck="false" autocomplete="off"
                    data-i18n-placeholder="diagram.search" placeholder="Find in diagram" />
@@ -407,22 +401,13 @@
             <button id="diagram-refresh" class="diag-btn" data-i18n-title="diagram.refresh" title="Re-scan the project">⟳</button>
             <button id="diagram-close" data-i18n-title="diagram.close" title="Close">×</button>
           </div>
-          <div id="diagram-bar">
-            <div id="diagram-crumbs"></div>
-            <span class="diag-spacer"></span>
-            <div id="diagram-tools">
-              <button class="diag-pass active" data-pass="inheritance" aria-pressed="true" data-i18n="diagram.pass.inheritance">Inheritance</button>
-              <button class="diag-pass active" data-pass="imports" aria-pressed="true" data-i18n="diagram.pass.imports">Imports</button>
-              <button class="diag-pass active" data-pass="calls" aria-pressed="true" data-i18n="diagram.pass.calls">Calls</button>
-              <button class="diag-pass active" data-pass="instantiation" aria-pressed="true" data-i18n="diagram.pass.instantiation">New</button>
-              <button class="diag-pass active" data-pass="members" aria-pressed="true" data-i18n="diagram.pass.members">Members</button>
-              <button class="diag-pass active" data-pass="simplify" aria-pressed="true" data-i18n-title="diagram.pass.simplifyTitle" title="Hide dependency edges a longer path already implies" data-i18n="diagram.pass.simplify">Simplify</button>
-              <button class="diag-pass" data-pass="externals" aria-pressed="false" data-i18n="diagram.pass.externals">Externals</button>
-              <button class="diag-pass" data-pass="orphans" aria-pressed="false" data-i18n="diagram.pass.orphans">Orphans</button>
+          <div id="diagram-main">
+            <div id="diagram-pane">
+              <div id="diagram-body"></div>
+              <div id="diagram-status" hidden></div>
             </div>
+            <aside id="diagram-side" tabindex="-1"></aside>
           </div>
-          <div id="diagram-body"></div>
-          <div id="diagram-status" hidden></div>
         </div>
         <!-- Per-session Diff dialog: floats over the terminal (which stays alive
              behind it), so the user keeps the session in view. Clicking the

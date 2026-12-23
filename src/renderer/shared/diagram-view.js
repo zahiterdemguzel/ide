@@ -3,9 +3,8 @@
 // can be unit-tested without a browser.
 //
 // Coordinates: the layout arrives from the main process in *diagram space*
-// (origin top-left, y down, one unit = one CSS pixel at zoom 1). The panel draws
-// it inside an SVG whose viewBox never changes; panning and zooming are one
-// transform on a single <g>, which keeps redraws cheap and text crisp.
+// (origin top-left, y down, one unit = one CSS pixel at zoom 1). Panning and
+// zooming are one transform on the element that holds the whole drawing.
 
 // The transform that fits a diagram of `size` into a viewport of `vw`x`vh`, with
 // a margin, never magnifying past 1:1 (a two-box diagram blown up to fill a
@@ -32,12 +31,6 @@ export function zoomAt(t, factor, px, py) {
   return { scale, x: px - (px - t.x) * k, y: py - (py - t.y) * k };
 }
 
-// Viewport point -> diagram point. Used for hit-testing and for centring on a
-// node after a search.
-export function toDiagram(t, px, py) {
-  return { x: (px - t.x) / t.scale, y: (py - t.y) / t.scale };
-}
-
 // The transform that puts `rect` (diagram space) in the middle of the viewport
 // at the current scale — what "reveal this node" needs.
 export function centerOn(t, rect, vw, vh) {
@@ -49,6 +42,7 @@ export function centerOn(t, rect, vw, vh) {
 }
 
 export const transformAttr = (t) => `translate(${t.x} ${t.y}) scale(${t.scale})`;
+export const transformCss = (t) => `translate(${t.x}px, ${t.y}px) scale(${t.scale})`;
 
 // An SVG path through ELK's bend points. Corners are rounded by pulling the
 // path in along both incident segments — orthogonal routes with hard 90° angles
@@ -80,20 +74,6 @@ function along(from, to, r) {
   return { x: from.x + ((to.x - from.x) / d) * r, y: from.y + ((to.y - from.y) / d) * r };
 }
 
-// The angle of the final segment, so an arrowhead points the way the edge runs.
-export function endAngle(points) {
-  if (!points || points.length < 2) return 0;
-  const b = points[points.length - 1];
-  const a = points[points.length - 2];
-  return (Math.atan2(b.y - a.y, b.x - a.x) * 180) / Math.PI;
-}
-
-// UML member row: visibility marker, name, and the signature if it fits.
-export function memberLabel(m) {
-  const mark = m.visibility === 'private' ? '−' : m.visibility === 'protected' ? '#' : '+';
-  return `${mark} ${m.name}${m.signature || ''}`;
-}
-
 // Trim a label to fit a box of `width` at the given character width, keeping the
 // end of a path (the distinctive part) rather than the start.
 export function fitLabel(text, width, charW = 6.6, keepEnd = false) {
@@ -102,52 +82,65 @@ export function fitLabel(text, width, charW = 6.6, keepEnd = false) {
   return keepEnd ? '…' + text.slice(text.length - max + 1) : text.slice(0, max - 1) + '…';
 }
 
-// Case-insensitive match over name, path and member names. Returns the ids to
-// highlight; the panel dims everything else rather than hiding it, so the
-// surrounding structure stays readable.
-export function matchNodes(nodes, query) {
+// The ids of the cards a search matches, by name, description or any file inside
+// them; null means "no search active", which is not the same as "no hits".
+export function matchCards(cards, query) {
   const q = (query || '').trim().toLowerCase();
-  if (!q) return null; // null means "no search active", distinct from "no hits"
-  const hits = new Set();
-  for (const n of nodes) {
-    const hay = `${n.name} ${n.file || ''}`.toLowerCase();
-    if (hay.includes(q) || (n.members || []).some((m) => m.name.toLowerCase().includes(q))) hits.add(n.id);
-  }
-  return hits;
+  if (!q) return null;
+  const has = (text) => String(text || '').toLowerCase().includes(q);
+  return new Set(cards
+    .filter((c) => has(c.title) || has(c.summary) || c.files.some(has) || c.abilities.some((a) => has(a.name) || has(a.label)))
+    .map((c) => c.id));
 }
 
-// An edge is relevant to a search when both of its ends are: a highlighted edge
-// leading into a dimmed box reads as a broken link.
-export function matchEdges(edges, hits) {
-  if (!hits) return null;
-  const on = new Set();
-  for (const e of edges) if (hits.has(e.from) && hits.has(e.to)) on.add(edgeKey(e));
-  return on;
-}
-
-const edgeKey = (e) => `${e.kind} ${e.from} ${e.to}`;
-
-// Breadcrumb trail for the drill-in path: [{ label, focus }], root first.
-export function crumbs(focus, rootLabel = 'Project') {
-  const out = [{ label: rootLabel, focus: '' }];
-  if (!focus) return out;
-  let acc = '';
-  for (const part of focus.split('/')) {
-    if (!part) continue;
-    acc = acc ? `${acc}/${part}` : part;
-    out.push({ label: part, focus: acc });
+// Changed paths from `git status`: path -> 'new' | 'changed'. A deleted file is
+// not on the map any more, so it has nothing to mark.
+export function changedFiles(status) {
+  const out = new Map();
+  if (!status || !status.ok) return out;
+  for (const { status: code, file } of [...status.staged, ...status.unstaged, ...status.conflicts]) {
+    if (code === 'D') { out.delete(file); continue; }
+    if (out.get(file) !== 'new') out.set(file, code === '?' || code === 'A' ? 'new' : 'changed');
   }
   return out;
 }
 
-// The folder a double-click should drill into. Drilling into a file would leave
-// nothing to expand, so a module resolves to the folder that holds it.
-export function drillTarget(node) {
-  if (!node) return null;
-  if (node.kind === 'folder') return node.file;
-  if (node.kind === 'module') {
-    const i = (node.file || '').lastIndexOf('/');
-    return i < 0 ? '' : node.file.slice(0, i);
+// How much of a card changed: { count, isNew } — `isNew` when all of it is.
+export function cardChange(files, changed) {
+  const hits = files.filter((f) => changed.has(f));
+  return { count: hits.length, isNew: hits.length > 0 && hits.length === files.length && hits.every((f) => changed.get(f) === 'new') };
+}
+
+// A card and everything it is directly connected to, for highlighting.
+export function neighbourhood(id, links) {
+  const ids = new Set([id]);
+  for (const l of links) {
+    if (l.from === id) ids.add(l.to);
+    if (l.to === id) ids.add(l.from);
   }
-  return null;
+  return ids;
+}
+
+// --- requests handed to an agent -------------------------------------------
+// Written in English whatever the UI language: they are read by the agent.
+
+const fileList = (files) => files.map((f) => `- ${f}`).join('\n');
+
+const FIX_REQUESTS = {
+  loop: (f) => `These files import each other in a circle, so none of them can be understood or changed on its own:\n${fileList(f.files)}\n\nUntangle the circle: move what they share into its own module or invert the weaker dependency.`,
+  hugeFile: (f) => `${f.files[0]} has grown to ${f.value} lines and does too many jobs. Split it into smaller files that each have one clear purpose.`,
+  hugeFunction: (f) => `The function ${f.name} in ${f.files[0]} (line ${f.line}) is ${f.value} lines long. Break it into smaller, well-named pieces.`,
+  hub: (f) => `${f.value} other files depend on ${f.files[0]}, so any mistake in it spreads widely. Check that it has solid tests for the behaviour the others rely on, and add the missing ones. Don't change its behaviour.`,
+};
+
+export function fixRequest(finding) {
+  const request = FIX_REQUESTS[finding.kind](finding);
+  return finding.kind === 'hub' ? request
+    : `${request} Keep the app's behaviour exactly the same, run the tests if there are any, and finish with a short plain-language summary of what you changed.`;
+}
+
+const MAX_LISTED_FILES = 25;
+export function explainRequest(card) {
+  const more = card.files.length - MAX_LISTED_FILES;
+  return `Explain the "${card.title}" part of this project to me in plain language. I don't read code. Cover what it does for the user, how it works step by step, what it depends on, and anything risky or unfinished. Don't change any files.\n\nIt is made of:\n${fileList(card.files.slice(0, MAX_LISTED_FILES))}${more > 0 ? `\n- and ${more} more files next to these` : ''}`;
 }

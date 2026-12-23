@@ -1,97 +1,81 @@
 # Diagram panel
 
-A center-area overlay (opened from the `#diagram-btn` toolbar button, exactly like the [browser](architecture.md#browser-panel)) that draws the open project's structure: what classes exist, what they inherit from, which module imports which, and what calls what. It exists so someone dropped into an unfamiliar repo can see its shape without reading it file by file.
+A center-area overlay (opened from the `#diagram-btn` toolbar button, exactly like the [browser](architecture.md#browser-panel)) that shows the open project as **a map of named parts**, with a sidebar that explains the selection in words.
 
-**It is always freshly built.** Opening the panel re-indexes, and the ⟳ button re-indexes bypassing the cache. A diagram that quietly describes an older version of the project is worse than no diagram.
+**Who it is for.** Someone building with agents who does not read the code but is happy to look at a picture of it. That decides everything: no classes, call graphs, UML or graph-theory switches; parts, plain sentences, and things to act on. (An earlier version had five diagram types and eight "passes"; it was correct and nobody could read it. Don't grow it back.)
 
-## Where the work happens
+It answers three questions: *what is this made of and how does it work together* (map + walkthroughs), *what did the agents just change* (badges, live glow), *is anything getting messy* ("Worth a look", with a button that hands the fix to an agent).
 
-Parsing a whole project and running a graph layout are both CPU-bound, so both run on a **worker thread** — the same arrangement (and the same failure handling) as [`db.js` ↔ `db-worker.js`](architecture.md#database-viewer).
+## Files
 
 | File | Role |
 |---|---|
-| `src/main/diagram.js` | Thin main-side proxy. Lazily spawns the worker, correlates `{id, method, args}` messages, fails in-flight calls and drops a crashed worker. Registers `diagram-build` and `diagram-layout` on the [remote bridge](remote-access.md). |
-| `src/main/diagram-worker.js` | Owns the tree-sitter wasm grammars, the file walk, the per-file parse cache, and the elkjs call. No Electron imports. |
-| `src/main/diagram-extract.js` | **Pure.** Per-language queries + the capture→symbol mapping, and the hand-written GDScript scanner. |
-| `src/main/diagram-lib.js` | **Pure.** Extraction records → the complete graph (`buildGraph`), and graph → one view's nodes and edges (`projectView`). |
-| `src/main/diagram-elk.js` | **Pure.** Graph → ELK JSON (box sizing, per-view algorithm), and ELK's nested result → absolute coordinates. |
-| `src/renderer/viewer/diagram/` | `index.js` (panel lifecycle, toolbar, state), `svg.js` (painter), `viewport.js` (pan/zoom). |
-| `src/renderer/shared/diagram-view.js` | **Pure.** Viewport math, edge paths, label fitting, search matching, breadcrumbs. |
-| `src/styles/diagram.css` | Panel + diagram styling. All colours from theme variables. |
+| `src/main/diagram.js` | Main-side proxy: spawns the worker, correlates calls, registers `diagram-build`, `diagram-map`, `diagram-explain`. |
+| `src/main/diagram-explain.js` | IO for the AI plan: README, the model call, the saved plan. |
+| `src/main/diagram-worker.js` | Worker thread: grammars, file walk, per-file parse cache, and the calls into the pure modules below. Also serves `story` for the [Change story](change-story.md). |
+| `src/main/diagram-extract.js` | **Pure.** Per-language queries, capture→symbol mapping, the GDScript scanner, `extractOutline`. |
+| `src/main/diagram-comments.js` | **Pure.** Descriptions already written in the project: opening comments, comments above functions/classes, docstrings, README introductions. |
+| `src/main/diagram-lib.js` | **Pure.** Records → the complete graph (`buildGraph`). Shared with the Change story. |
+| `src/main/diagram-map.js` | **Pure.** Graph → per-file facts → parts → one level's cards and arrows. |
+| `src/main/diagram-plan.js` | **Pure.** The request to the model and the validation of its answer. |
+| `src/main/diagram-findings.js` | **Pure.** "Worth a look". |
+| `src/main/diagram-layout.js` | **Pure.** Card positions and arrow routes. |
+| `src/renderer/viewer/diagram/` | `index.js` (state, input, live refresh), `canvas.js` (cards + arrows), `sidebar.js` (words), `viewport.js` (pan/zoom). |
+| `src/renderer/shared/diagram-view.js` | **Pure.** Viewport math, search, change marks, the requests sent to agents. |
 
-The worker also serves `story` (via `diagramStory` in `diagram.js`) for the [Change story](change-story.md): it re-uses the indexed records of every unchanged file and builds a before-graph and an after-graph for one session's changed files.
+`diagram-build` is the only call that reads source; `diagram-map` works from the index in the worker's memory (and builds first if the worker forgot it). Builds are coalesced; a `force` in a burst is sticky.
 
-**Two IPC channels, because they cost very different amounts.** `diagram-build` is the only call that touches disk; `diagram-layout` re-projects the index already in the worker's memory. That split is what makes flipping a pass switch instant — it never re-parses a file. Builds go through `createCoalescer` ([`concurrency.js`](architecture.md#concurrency-helpers)), so a burst of opens and ⟳ clicks costs at most two index passes; a `force` request in the burst is tracked as a sticky flag so the ⟳'s promise of a fresh read survives being coalesced with a plain open.
+## Parts
+
+With no plan, `topLevelParts` groups by folder: start at the common folder, keep opening the biggest group until there are about 7, so a project that lives in `src/` shows what is *inside* src. Flat folders split on filename prefix (`diagram-*`). Tests are always one part and never draw arrows into the code. Opening a part (`openGroup`) uses the same rules until ≤ 12 files are left, then shows files; it always makes progress. No level exceeds 12 cards.
+
+## Descriptions without AI
+
+The map must explain a project **without spending tokens**; the AI plan below is an optional extra, and its box sits last in the sidebar for that reason. `diagram-comments.js` reads what is already written, during the normal scan:
+
+- **File:** the comment before its first line of code (below the imports too, if a blank line or a `--- banner ---` separates it from the code), else the comment on the symbol the file is named after.
+- **Function/class:** the comment directly above it, or its Python docstring.
+- **Folder:** its README's first paragraph, else `package.json` `description`, else the comment of its lead file (`index`, `main`, or the one named like the folder), unless that only says it is an entry point. A prefix group (`diagram-*`) uses the file named exactly like the prefix.
+- **Project:** the root README's introduction.
+
+Only the first sentence is shown, in the language it was written in. Licences, linter switches, generated-file notices, commented-out code and a comment glued to a single import are skipped: **a wrong description is worse than none**, and without one a card lists what it contains. When there is a plan, its sentences win for the top-level parts; everything below still uses comments.
+
+## The AI plan
+
+**Explain my project** asks the user's AI for part names, one sentence each, words for the arrows, and 3–4 "what happens when…" walkthroughs. Rules:
+
+- **Only on a click.** It spends the user's allowance. Never run it automatically.
+- **Sends file names, function names and the start of the README, never file contents.** The sidebar promises exactly this; change `buildPlanPrompt` and the `diagram.explain.privacy` string together.
+- **The model describes, the code proves.** Arrows come from the graph. A link only the plan claims (a network call, IPC) is drawn dashed (`inferred`); a label pointing against the code's direction makes a two-headed arrow. Parts matching no real file are dropped by `parsePlan`.
+- Claude first (API, then CLI), else the commit-message model if one was picked (not `auto`: it can be a tiny local model).
+- Saved per project (not per worktree) in the app's data folder, `project-maps/<sha1 of path>.json`; nothing is written to the repo. Files added later join the part that owns their neighbours, and the sidebar says how many files the plan has missed.
+
+## Arrows have to be true
+
+`buildGraph` resolves a name: **same file → a file this one imports → globally unique → same folder**, and an ambiguous name resolves to nothing. For **calls and `new`**, the last two are guesses and are refused in JS/TS/Python, where a name has to be imported (exception: plain calls from a file with no imports at all, i.e. a classic `<script>`). Without that, every `map.get()` pointed at the one class defining `get()`, and unrelated processes looked tightly coupled. In the other languages, `COMMON_METHOD_NAMES` never link files by themselves.
+
+Imports understand `@/` and `~/` root aliases, `./x.js` meaning `x.ts`, Python dotted/relative modules, C++ include folders and Godot `res://`. `import('…')` is marked `lazy`: a connection, but not part of a circle.
+
+At most ~1.4 arrows per card are drawn (labelled ones and each card's strongest first); the status line counts the rest and the sidebar lists all of them.
+
+## Layout
+
+A grid with arrows routed only through the corridors between cards, so none can cross a card (a test checks this on random graphs). ELK was tried and dropped: it turned a chain of 10 parts into a 2000px ladder. Placement ignores link strength, so cards don't move while an agent edits. `CARD_SIZE` lives only in `diagram-layout.js`; the renderer uses the sizes it is handed.
+
+## Staying current
+
+While open, `tree-changed` makes the touched cards glow at once and re-indexes after a 1.2 s pause, keeping camera and selection. "Changed" badges are `git status` against the last commit.
 
 ## Languages
 
-Six go through **tree-sitter** wasm grammars (`web-tree-sitter` + `@repomix/tree-sitter-wasms`, which is built against a matching tree-sitter CLI — the older `tree-sitter-wasms` package ships grammars whose dylink metadata the current runtime rejects):
+Parsed with tree-sitter wasm (`web-tree-sitter` + `@repomix/tree-sitter-wasms`; the older `tree-sitter-wasms` package has dylink metadata the runtime rejects): JavaScript, TypeScript, TSX, Python, Java, C#, C/C++. **GDScript** has no wasm grammar, so `extractGdscript` is a hand-written line scanner. Everything in `OUTLINE_EXTS` (Go, Rust, HTML, CSS, Vue, …) is shown as files; only web files also say what they load. When unparsed languages are a quarter of the project, the status line says arrows are missing.
 
-`javascript` · `typescript` · `tsx` · `python` · `java` · `c_sharp` · `cpp` (also used for C and all header extensions)
+Queries are hand-written because each grammar's `tags.scm` says nothing about inheritance. `@call.method` (`x.foo()`) may only resolve to a method, never a free function. C# base lists are split into class/interfaces by the `I[A-Z]` convention.
 
-**GDScript has no prebuilt wasm grammar** (its npm package ships C sources only, and its releases carry no wasm asset), so `extractGdscript` in `diagram-extract.js` is a hand-written line scanner. It is the whole implementation for the language and is tested on its own terms. A `.gd` file *is* a class: its name comes from `class_name` or the file stem, `extends` gives the supertype, `func`/`var`/`const`/`signal` are members, `preload`/`load` are imports, and `Klass.new()` is an instantiation.
-
-Queries are hand-written per language rather than reusing each grammar's `queries/tags.scm`: tags label definitions and references but say nothing about **inheritance**, which is half of what a class diagram is for. Captures follow one convention (`@def.<kind>`, `@name`, `@super`, `@iface`, `@call`, `@call.method`, `@new`, `@import`) so a single walker handles every language, and nesting is derived from tree position rather than from the query.
-
-### Two accuracy decisions worth knowing
-
-- **`@call` vs `@call.method`.** A receiver call (`s.trim()`) is only ever a method, so it may not resolve to a same-named free function. Without this, every `.trim()` in a project hangs an edge on a top-level `function trim()` — which is exactly what happened before the split was introduced.
-- **C# base lists.** `class Dog : Animal, IGreeter` is one undifferentiated list in the grammar, so the base class and the interfaces are split by the `I[A-Z]` naming convention. It is a heuristic, and it is the only one in the extractor.
-
-## Resolution
-
-`buildGraph` resolves a written name to a definition in this order: **same file → a file this one imports → globally unique → same folder**. Anything still ambiguous resolves to *nothing*: a missing edge is much cheaper than a confidently wrong one. Imports are resolved first precisely because they are the evidence the call and inheritance passes lean on. Unresolved supertypes and instantiations become `external` nodes rather than vanishing; bare import specifiers become one `package` node per package.
-
-## Legibility is the design constraint
-
-**This is the most important thing to understand about `projectView`, and the easiest to accidentally undo.**
-
-The first working version drew 374 boxes and 672 edges for this repo's Overview, taking 1.8s to lay out. It was complete, correct, and useless — a hairball. The whole projection pipeline exists to prevent that, in this order:
-
-1. **focus** — restrict to a subtree. Drilling in is how depth is reached.
-2. **aggregate** — in an aggregating view, every node is represented by its ancestor *one level below the focus*. A folder of 90 files becomes one box labelled `main · 83 files`. This is what turns 374 boxes into 6.
-3. **lift** — `liftEdges` re-hangs the edges of anything hidden onto whatever survived, so the relationships stay true at the level being shown. `A.run() calls B.handle()` becomes `A calls B`; two file-level imports across a folder boundary become one folder-level edge with `count: 2`.
-4. **reduce** — `transitiveReduction` drops dependency edges a longer path already implies (A→B→C makes A→C pure ink). On this repo's `src/main` that is 104 edges down to 55. Per edge kind, and never on an edge with no alternative route, so **cycles survive intact**.
-5. **cap** — keep the best-connected, and say so.
-
-Result on this repo: root Overview is 6 boxes / 3 edges, `src` is 4 boxes, `src/renderer/viewer` is 10. Every view lays out in under 200 ms.
-
-**The budgets are small on purpose** (`VIEW_MAX_NODES`: 30–50). A diagram stops being readable long before it stops being drawable. If you find yourself raising these because something is "missing", the answer is almost always drill-in or a different view.
-
-### Rules that are easy to break
-
-- **Aggregate views never hide orphans.** A self-contained folder is still one of the project's parts; culling it answers "what is this made of?" by leaving pieces out. Only detail views cull unconnected nodes.
-- **The class view draws no box for a method owned by no type** (`strayMember`). Object-literal shorthand methods and module-level functions are method-shaped but are not class members, and as loose boxes they are exactly the noise that makes a generated class diagram unreadable.
-- **Every measurement — degree, orphan detection, the cap — is taken on the boxes that will actually be drawn**, not on the raw graph. Otherwise a class whose only relationships come from its methods counts as an orphan and disappears.
-- **Views aggregate rather than nest.** Compound/nested boxes were tried and removed: on a real project they degenerate into a wall of tiny rectangles. One level plus drill-in reads far better.
-
-## Views and passes
-
-Five diagram types (`VIEWS`), each with its own ELK algorithm and node budget:
-
-| View | Shows | Aggregates | Reduced |
-|---|---|---|---|
-| `overview` | one level of the focus — the project map | yes | yes |
-| `classes` | UML boxes with member rows, types only | no | no |
-| `deps` | every file under the focus, import edges | no | yes |
-| `calls` | functions/methods, call edges | no | no |
-| `inheritance` | type hierarchy (`mrtree`) | no | no |
-
-Eight pass switches (`PASSES`): inheritance, imports, calls, instantiation, members, **simplify**, externals, orphans. Externals and orphans start **off** — a first look at a project should be its own shape, not every package it touches. Simplify starts **on**; it is the transitive reduction, exposed as a switch because it does hide real edges and the user should be able to see them.
-
-## Honesty surface
-
-The status line reports, in one place: that the view is aggregated, capping (`showing the N most connected of M`), how many implied edges Simplify hid, how many edges sit in a **dependency cycle** (drawn in red, and the one thing in a dependency graph always worth pointing at), and any unreadable files. Aggregate boxes carry a `N files` sub-label so a box is never mistaken for a single file.
-
-Capping keeps the **best-connected** nodes with ties broken by id, so a refresh is stable. Nothing is ever silently truncated.
-
-## State
-
-Per-repo in `localStorage` under `diagram.state:<repo path>` (the same convention as the browser's address history): the selected view, the pass switches, and the drill-in path. **The graph itself is never persisted** — it is always rebuilt.
+To add a language: a row in `LANG_BY_EXT`, a query in `QUERIES`, the grammar allowed in `package.json` `build.files`, and a sample row in `test/diagram-extract.test.js`, which runs the *real* grammar.
 
 ## Gotchas
 
-- The panel must stay reachable only through `center.js`'s lazy `importers` map. A static import from `src/renderer/index.js` would put tree-sitter-sized work on the startup path and fail `test/lazy-viewers.test.mjs`.
-- `viewer/diagram/index.js` imports `center.js` **dynamically** inside the click handler — center.js is what loads this module, so a static import would close the cycle at load time.
-- Sizing constants are duplicated between `diagram-elk.js` (which reserves the space, in the main process where there is no DOM to measure text with) and `svg.js`/`diagram.css` (which draw it). Change them together or text spills out of its boxes. The `subLabel` second line is part of that height budget.
-- Adding a language means: a row in `LANG_BY_EXT`, a query in `QUERIES`, the grammar present in `@repomix/tree-sitter-wasms`, and a sample row in `test/diagram-extract.test.js` — which asserts against the *real* grammar, so a grammar bump that silently stops matching is caught.
+- Reachable only through `center.js`'s lazy `importers` map. `index.js` imports `center.js` and `sessions.js` **dynamically** for the same reason.
+- Agent requests always start a **new session**, so they can't land in the middle of another agent's work. They are written in English whatever the UI language.
+- Findings are measured, never model-generated. Keep the thresholds generous: a list that cries wolf stops being read.

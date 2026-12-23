@@ -1,269 +1,363 @@
-import { t } from '../../../i18n/index.js';
+import { t, currentLocale, availableLocales } from '../../../i18n/index.js';
 import { noticeDialog } from '../../shared/confirm.js';
-import { matchNodes, matchEdges, crumbs, drillTarget } from '../../shared/diagram-view.js';
-import { createSvg, render, applyHighlight } from './svg.js';
+import { matchCards, changedFiles, cardChange, neighbourhood, fixRequest, explainRequest } from '../../shared/diagram-view.js';
+import { createCanvas, el, fill, titleOf } from './canvas.js';
+import { createSidebar } from './sidebar.js';
 import { createViewport } from './viewport.js';
 
 // --- diagram panel ---
-// A center-area overlay, opened from the toolbar like the browser. It shows the
-// project's structure: what classes exist, what they inherit from and call, and
-// which modules depend on which.
+// A map of the project for someone who doesn't read its code: a few cards for the
+// parts of the app, arrows for how they work together, and a sidebar that says it
+// in words. While agents work it keeps itself current and marks what they touch.
 //
-// Where the work happens: nothing is parsed or laid out here. The main process
-// (src/main/diagram.js -> diagram-worker.js) indexes the repo with tree-sitter
-// and lays the result out with ELK; this module asks for a view and paints what
-// comes back. Two calls, with very different costs:
-//   refresh()  re-indexes the project from disk — on open, and on the ⟳ button
-//   draw()     re-projects the index already in memory — every view switch and
-//              every pass toggle, so flipping a switch never re-reads a file
-//
-// State that survives a close is per-repo in localStorage (the same convention
-// as the browser's address history): the view, the pass switches and the
-// drill-in path, so reopening the panel resumes where the user left it.
+// Nothing is parsed or laid out here. The main process (src/main/diagram.js)
+// indexes the repo and lays a level out; this module holds what the user is
+// looking at — the opened path, the selection, a walkthrough — and paints it.
 
 const view = document.getElementById('diagram-view');
 const body = document.getElementById('diagram-body');
 const statusEl = document.getElementById('diagram-status');
 const searchInput = document.getElementById('diagram-search');
 const crumbBar = document.getElementById('diagram-crumbs');
-const toolsBar = document.getElementById('diagram-tools');
-const viewToggle = document.getElementById('diagram-views');
 
-// Mirrors DEFAULT_PASSES in src/main/diagram-lib.js. Externals and orphans
-// start off: a first look at a project should be its own shape, not every
-// third-party package it touches.
-const DEFAULT_PASSES = {
-  inheritance: true, imports: true, calls: true, instantiation: true,
-  members: true, simplify: true, externals: false, orphans: false,
-};
+const canvas = createCanvas(body);
+const viewport = createViewport(canvas.stage, body);
 
-const svg = createSvg();
-body.appendChild(svg);
-const viewport = createViewport(svg, body);
+const LIVE_REFRESH_DELAY = 1200; // let a burst of writes settle before re-indexing
+const TOUCHED_FOR = 6000;        // how long a card glows after a file in it was written
 
-let state = { view: 'overview', passes: { ...DEFAULT_PASSES }, focus: '' };
-let current = null;   // the last diagram we painted
-let repoKey = null;   // localStorage key for this repo
+const EMPTY_VIEW = { path: [], selected: null, flow: null };
+let shown = { ...EMPTY_VIEW };
+let map = null;             // the level on screen
+let changed = new Map();    // path -> 'new' | 'changed', from git
+const touched = new Map();  // path -> when it was last written
+let projectName = '';
+let explaining = false;
+let explainError = '';
 let open = false;
-let building = false;
+let indexing = null;        // the running refresh, so bursts don't stack up
+let drawToken = 0;          // a slow answer for a level the user already left is dropped
 
-// --- persistence -----------------------------------------------------------
+const sidebar = createSidebar(document.getElementById('diagram-side'), {
+  select, selectPart, clear, goUp, playFlow, goToStep, explain, openFile,
+  open: openCard,
+  pointAt: (partId) => { if (!shown.path.length && !shown.selected) canvas.highlight({ focus: new Set([partId]) }); },
+  askFix: (finding) => askAgent(fixRequest(finding)),
+  askExplain: (card) => askAgent(explainRequest(card)),
+});
 
-async function loadState() {
-  const repo = await window.api.getRepoPath();
-  repoKey = `diagram.state:${repo || ''}`;
-  try {
-    const saved = JSON.parse(localStorage.getItem(repoKey) || '{}');
-    state = {
-      view: saved.view || 'overview',
-      passes: { ...DEFAULT_PASSES, ...(saved.passes || {}) },
-      focus: saved.focus || '',
-    };
-  } catch {
-    state = { view: 'overview', passes: { ...DEFAULT_PASSES }, focus: '' };
-  }
-}
+// --- painting --------------------------------------------------------------
 
-function saveState() {
-  if (repoKey) localStorage.setItem(repoKey, JSON.stringify(state));
-}
-
-// --- chrome ----------------------------------------------------------------
-
-function syncChrome() {
-  for (const opt of viewToggle.querySelectorAll('.seg-opt')) {
-    opt.classList.toggle('active', opt.dataset.view === state.view);
-  }
-  for (const btn of toolsBar.querySelectorAll('.diag-pass')) {
-    const on = state.passes[btn.dataset.pass] !== false;
-    btn.classList.toggle('active', on);
-    btn.setAttribute('aria-pressed', String(on));
-  }
-  renderCrumbs();
-}
-
-function renderCrumbs() {
-  crumbBar.replaceChildren();
-  const trail = crumbs(state.focus, t('diagram.root'));
-  trail.forEach((crumb, i) => {
-    if (i) {
-      const sep = document.createElement('span');
-      sep.className = 'dg-crumb-sep';
-      sep.textContent = '›';
-      crumbBar.appendChild(sep);
-    }
-    const btn = document.createElement('button');
-    btn.className = 'dg-crumb';
-    btn.textContent = crumb.label;
-    btn.disabled = i === trail.length - 1;
-    btn.onclick = () => { state.focus = crumb.focus; saveState(); draw(); };
-    crumbBar.appendChild(btn);
-  });
-}
-
-// The status line is the panel's honesty surface: it says when the diagram is
-// capped, when a language could not be parsed, and when a view came out empty —
-// rather than showing a sparse picture that reads as "your project is small".
 function setStatus(text, kind = '') {
   statusEl.textContent = text || '';
   statusEl.className = kind;
   statusEl.hidden = !text;
 }
 
-// Say what the reader is looking at, and — more importantly — what they are
-// not. A diagram that quietly aggregated a folder of 90 files, dropped 300
-// implied edges and capped at 30 boxes is telling a partial truth; the status
-// line is where that gets said out loud.
-function describe(diagram) {
-  const meta = diagram.meta || {};
+// The status line says what the map leaves out, so a tidy picture is never
+// mistaken for the whole truth.
+function describe() {
+  const { warnings, unlinkedLanguages } = map.project;
+  if (!map.cards.length) { setStatus(t('diagram.empty')); return; }
   const parts = [];
-  if (!diagram.nodes.length) {
-    parts.push(t('diagram.empty'));
-  } else {
-    if (meta.aggregated) parts.push(t('diagram.aggregated'));
-    if (meta.truncated) parts.push(t('diagram.truncated').replace('{shown}', meta.shown).replace('{total}', meta.total));
-    if (meta.hiddenEdges) parts.push(t('diagram.simplified').replace('{n}', meta.hiddenEdges));
-    if (meta.cycles) parts.push(t('diagram.cycles').replace('{n}', meta.cycles));
-  }
-  if (meta.warnings && meta.warnings.length) parts.push(t('diagram.warnings').replace('{n}', meta.warnings.length));
+  if (unlinkedLanguages.length) parts.push(fill('diagram.unlinked', { list: unlinkedLanguages.join(', ') }));
+  if (map.hiddenLinks) parts.push(fill('diagram.hiddenLinks', { n: map.hiddenLinks }));
+  if (map.edges.some((e) => e.inferred)) parts.push(t('diagram.inferred'));
+  if (warnings.length) parts.push(fill('diagram.warnings', { n: warnings.length }));
+  setStatus(parts.join(' · '), warnings.length ? 'is-warn' : '');
+}
 
-  const serious = meta.truncated || meta.cycles || (meta.warnings || []).length;
-  setStatus(parts.join(' · '), serious ? 'is-warn' : '');
+function renderCrumbs() {
+  const trail = [{ title: projectName, path: [] }, ...map.trail.map((step, i) => ({
+    title: titleOf(step), path: map.trail.slice(0, i + 1).map((s) => s.id),
+  }))];
+  crumbBar.replaceChildren(...trail.flatMap((crumb, i) => {
+    const node = el('button', 'dg-crumb', crumb.title);
+    node.type = 'button';
+    node.disabled = i === trail.length - 1;
+    node.onclick = () => goTo(crumb.path);
+    return i ? [el('span', 'dg-crumb-sep', '›'), node] : [node];
+  }));
+}
+
+function paintActivity() {
+  const now = Date.now();
+  for (const [file, at] of touched) if (now - at > TOUCHED_FOR) touched.delete(file);
+  const byId = new Map(map.cards.map((c) => [c.id, c]));
+  const touchedIds = new Set(map.cards.filter((c) => c.files.some((f) => touched.has(f))).map((c) => c.id));
+  canvas.showActivity((id) => cardChange(byId.get(id).files, changed), touchedIds);
+}
+
+function paintHighlight() {
+  if (shown.flow) {
+    const { part } = map.plan.flows[shown.flow.index].steps[shown.flow.step];
+    canvas.highlight({ focus: new Set([part]), selected: part });
+  } else if (shown.selected) {
+    // Drawn arrows can include links only the AI described, so follow both.
+    canvas.highlight({ focus: neighbourhood(shown.selected, [...map.links, ...map.edges]), selected: shown.selected });
+  } else {
+    canvas.highlight({ focus: matchCards(map.cards, searchInput.value) });
+  }
+}
+
+function paint() {
+  if (!map) return;
+  paintHighlight();
+  paintActivity();
+  sidebar.render({ map, changed, projectName, explaining, explainError, selected: shown.selected, flow: shown.flow });
 }
 
 // --- data ------------------------------------------------------------------
 
-// Re-project and re-lay-out from the index already in the worker. `keepView`
-// holds the current pan/zoom, which is what a pass toggle wants.
-async function draw(keepView = false) {
-  const res = await window.api.diagramLayout({ view: state.view, passes: state.passes, focus: state.focus });
+// Fetch and draw the level the user is on. `keepView` leaves the camera alone, for
+// redrawing what is already on screen.
+async function draw({ keepView = false } = {}) {
+  const token = ++drawToken;
+  const res = await window.api.diagramMap({ path: shown.path });
+  if (token !== drawToken) return;
   if (!res || !res.ok) {
     setStatus((res && res.error) || t('diagram.failed'), 'is-error');
     return;
   }
-  current = res.diagram;
-  render(svg, current);
-  viewport.load(current, keepView);
-  applySearch();
-  describe(current);
-  syncChrome();
+  map = res.map;
+  for (const card of [...map.cards, map.opened].filter(Boolean)) card.title = titleOf(card);
+  // The project may have changed under the user: keep only what still exists.
+  shown.path = map.trail.map((step) => step.id);
+  if (!map.cards.some((c) => c.id === shown.selected)) shown.selected = null;
+  if (shown.flow && !(map.plan && map.plan.flows[shown.flow.index]?.steps[shown.flow.step])) shown.flow = null;
+  canvas.render(map);
+  renderCrumbs();
+  describe(); // before fitting: the status line takes its height from the map
+  viewport.load(map, keepView);
+  paint();
 }
 
-// Re-index the project from disk, then draw. `force` bypasses the worker's
-// per-file mtime cache — the ⟳ button's promise is a genuinely fresh read.
-async function refresh(force = false) {
-  if (building) return;
-  building = true;
+async function index({ force, keepView }) {
   view.classList.add('is-busy');
-  setStatus(t('diagram.indexing'), 'is-busy');
+  if (!keepView) setStatus(t('diagram.indexing'), 'is-busy');
   try {
-    const res = await window.api.diagramBuild({ force });
-    if (!res || !res.ok) {
-      setStatus((res && res.error) || t('diagram.failed'), 'is-error');
+    const [built, status] = await Promise.all([window.api.diagramBuild({ force }), window.api.gitStatus().catch(() => null)]);
+    if (!built || !built.ok) {
+      setStatus((built && built.error) || t('diagram.failed'), 'is-error');
       return;
     }
-    await draw();
+    changed = changedFiles(status);
+    await draw({ keepView });
   } finally {
-    building = false;
     view.classList.remove('is-busy');
   }
 }
 
-// --- search ----------------------------------------------------------------
-
-function applySearch() {
-  if (!current) return;
-  const hits = matchNodes(current.nodes, searchInput.value);
-  applyHighlight(svg, hits, matchEdges(current.edges, hits));
-  if (hits && hits.size) {
-    const first = current.nodes.find((n) => hits.has(n.id));
-    if (first) viewport.reveal(first);
+// Re-read the project from disk, then draw. One at a time: a request that arrives
+// meanwhile runs once more afterwards, so the last write is never missed.
+let again = null;
+function refresh({ force = false, keepView = false } = {}) {
+  if (indexing) {
+    again = { force: force || !!again?.force, keepView: keepView && (again?.keepView ?? true) };
+    return indexing;
   }
+  indexing = index({ force, keepView }).finally(() => {
+    indexing = null;
+    const next = again;
+    again = null;
+    if (next && open) return refresh(next);
+    return undefined;
+  });
+  return indexing;
 }
 
-// --- interaction -----------------------------------------------------------
+// --- moving around ---------------------------------------------------------
 
-// A click on a box opens its file — the whole point of the panel is to be a way
-// into the code, not a picture to look at. A member row carries its own line, so
-// clicking a method lands on the method.
-body.addEventListener('click', async (e) => {
-  const row = e.target.closest('.dg-row');
-  const node = e.target.closest('.dg-node');
-  if (!node || node.classList.contains('kind-folder')) return;
-  const file = node.dataset.file;
-  if (!file) return;
-  const line = Number((row && row.dataset.line) || node.dataset.line || 1);
-  // Imported lazily: center.js is what loads this module, so a static import
-  // would close the cycle at load time.
+function goTo(path, selected = null) {
+  shown = { path, selected, flow: null };
+  searchInput.value = '';
+  return draw();
+}
+
+function openCard(id) {
+  const card = map.cards.find((c) => c.id === id);
+  if (!card) return;
+  if (card.kind === 'file') openFile(card.files[0]);
+  else goTo([...shown.path, id]);
+}
+
+function select(id) {
+  shown.selected = id;
+  shown.flow = null;
+  paint();
+}
+
+// Select one of the project's parts, wherever the user currently is.
+function selectPart(id) {
+  if (shown.path.length) goTo([], id);
+  else select(id);
+}
+
+function clear() {
+  shown.selected = null;
+  shown.flow = null;
+  paint();
+}
+
+function goUp() {
+  goTo(shown.path.slice(0, -1));
+}
+
+async function playFlow(index) {
+  if (shown.path.length) await goTo([]);
+  shown.selected = null;
+  shown.flow = { index, step: 0 };
+  goToStep(0);
+}
+
+function goToStep(step) {
+  const { steps } = map.plan.flows[shown.flow.index];
+  shown.flow.step = Math.max(0, Math.min(steps.length - 1, step));
+  paint();
+  const card = map.cards.find((c) => c.id === steps[shown.flow.step].part);
+  if (card) viewport.reveal(card);
+}
+
+// --- actions that leave the panel ------------------------------------------
+
+// Both modules are imported lazily: center.js is what loads this one, so a static
+// import would close the cycle at load time.
+async function openFile(file, line = 1) {
   const { openFromTree } = await import('../center.js');
   openFromTree(file, { line });
+}
+
+// Always a fresh session: the request stands on its own, and typing it into the
+// open one could land in the middle of another agent's work.
+async function askAgent(text) {
+  const { newSessionWithPrompt } = await import('../../sessions.js');
+  newSessionWithPrompt(text);
+}
+
+// --- the AI explanation ----------------------------------------------------
+
+const EXPLAIN_ERRORS = { 'no-account': 'diagram.explain.noAccount', unusable: 'diagram.explain.unusable' };
+
+async function explain() {
+  if (explaining) return;
+  explaining = true;
+  explainError = '';
+  paint();
+  const askedFor = projectName;
+  const language = availableLocales().find((l) => l.code === currentLocale())?.name || 'English';
+  let res;
+  try { res = await window.api.diagramExplain({ language }); } catch (err) { res = { ok: false, error: err.message }; }
+  explaining = false;
+  if (askedFor !== projectName) { paint(); return; }
+  if (res.ok) {
+    if (open) await goTo([]);
+    return;
+  }
+  explainError = EXPLAIN_ERRORS[res.reason] ? t(EXPLAIN_ERRORS[res.reason]) : fill('diagram.explain.failed', { error: res.error || '' }).trim();
+  paint();
+}
+
+// --- input -----------------------------------------------------------------
+
+const cardUnder = (e) => e.target.closest('.dg-card')?.dataset.id;
+
+body.addEventListener('click', (e) => {
+  if (!map) return;
+  const id = cardUnder(e);
+  if (!id) clear();
+  else if (e.target.closest('.dg-card-open')) openCard(id);
+  else select(id);
+});
+body.addEventListener('dblclick', (e) => { const id = cardUnder(e); if (id) openCard(id); });
+
+// Enter opens, Space selects, Escape backs out one step at a time.
+view.addEventListener('keydown', (e) => {
+  if (!map || e.target === searchInput) return;
+  const id = cardUnder(e);
+  if (id && e.key === 'Enter') openCard(id);
+  else if (id && e.key === ' ') select(id);
+  else if (shown.flow && e.key === 'ArrowRight') goToStep(shown.flow.step + 1);
+  else if (shown.flow && e.key === 'ArrowLeft') goToStep(shown.flow.step - 1);
+  else if (e.key === 'Escape' && (shown.selected || shown.flow)) clear();
+  else if (e.key === 'Escape' && shown.path.length) goUp();
+  else return;
+  e.preventDefault();
+  e.stopPropagation();
 });
 
-// Double-click drills into a folder (or the folder holding a file), which is how
-// a large project stays readable: the overview starts coarse and expands only
-// where the user looks.
-body.addEventListener('dblclick', (e) => {
-  const g = e.target.closest('.dg-node');
-  if (!g || !current) return;
-  const node = current.nodes.find((n) => n.id === g.dataset.id);
-  const target = drillTarget(node);
-  if (target === null || target === state.focus) return;
-  state.focus = target;
-  saveState();
-  draw();
+searchInput.addEventListener('input', () => {
+  if (!map) return;
+  shown.selected = null;
+  shown.flow = null;
+  paint();
+  const hits = matchCards(map.cards, searchInput.value);
+  const first = hits && map.cards.find((c) => hits.has(c.id));
+  if (first) viewport.reveal(first);
 });
-
-viewToggle.addEventListener('click', (e) => {
-  const opt = e.target.closest('.seg-opt');
-  if (!opt || opt.dataset.view === state.view) return;
-  state.view = opt.dataset.view;
-  saveState();
-  draw();
-});
-
-toolsBar.addEventListener('click', (e) => {
-  const btn = e.target.closest('.diag-pass');
-  if (!btn) return;
-  state.passes[btn.dataset.pass] = !(state.passes[btn.dataset.pass] !== false);
-  saveState();
-  draw(true); // a pass toggle should not move the camera out from under the user
-});
-
-searchInput.addEventListener('input', applySearch);
 searchInput.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') { searchInput.value = ''; applySearch(); }
+  if (e.key === 'Escape') { searchInput.value = ''; paint(); }
 });
 
-document.getElementById('diagram-refresh').onclick = () => refresh(true);
+document.getElementById('diagram-refresh').onclick = () => refresh({ force: true, keepView: true });
 document.getElementById('diagram-fit').onclick = () => viewport.fit();
 document.getElementById('diagram-zoom-in').onclick = () => viewport.zoomBy(1.25);
 document.getElementById('diagram-zoom-out').onclick = () => viewport.zoomBy(0.8);
 
 // Warnings are one click away rather than crowding the status line.
 statusEl.onclick = () => {
-  const warnings = (current && current.meta && current.meta.warnings) || [];
+  const warnings = map ? map.project.warnings : [];
   if (warnings.length) noticeDialog({ title: t('diagram.warningsTitle'), message: warnings.join('\n') });
 };
 
+// --- staying current -------------------------------------------------------
+
+let liveTimer = 0;
+window.api.onTreeChanged((paths) => {
+  if (!open || !map) return;
+  const now = Date.now();
+  for (const file of paths || []) touched.set(file, now);
+  if (paths) {
+    paintActivity();
+    setTimeout(() => { if (open && map) paintActivity(); }, TOUCHED_FOR + 100);
+  }
+  clearTimeout(liveTimer);
+  liveTimer = setTimeout(() => { if (open) refresh({ keepView: true }); }, LIVE_REFRESH_DELAY);
+});
+
+// Another project (or worktree) took over: nothing on screen applies to it.
+window.api.onFolderChanged(() => {
+  if (open) startProject();
+  else map = null;
+});
+
 // --- lifecycle -------------------------------------------------------------
 
-// Opening always re-indexes: the panel's promise is that what it shows is what
-// is on disk right now, and a diagram that quietly describes an older version of
-// the project is worse than no diagram.
+async function startProject() {
+  const repo = await window.api.getMainRepoPath();
+  const name = repo ? repo.split(/[\\/]/).filter(Boolean).pop() : '';
+  if (name !== projectName) shown = { ...EMPTY_VIEW };
+  projectName = name;
+  explainError = '';
+  touched.clear();
+  if (!repo) { setStatus(t('diagram.noProject')); return; }
+  await refresh();
+}
+
+// Opening always re-indexes: a map that quietly describes an older version of the
+// project is worse than none. Where the user was is kept.
 export async function openDiagram() {
   view.style.display = 'flex';
   open = true;
-  if (!repoKey) await loadState();
-  syncChrome();
-  await refresh(false);
+  await startProject();
 }
 
 export function hideDiagram() {
   view.style.display = 'none';
   open = false;
+  clearTimeout(liveTimer);
 }
 
 export function isDiagramOpen() { return open; }
 
 // The command palette's "Refresh diagram" — a no-op unless the panel is showing.
-export function refreshDiagram() { if (open) refresh(true); }
+export function refreshDiagram() { if (open) refresh({ force: true, keepView: true }); }

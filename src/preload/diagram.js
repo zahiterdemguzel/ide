@@ -1,10 +1,10 @@
 const { ipcRenderer } = require('electron');
 
-// Diagram panel. `build` re-indexes the open project with tree-sitter (the only
-// call that touches disk — `force` skips the worker's per-file mtime cache);
-// `layout` projects that index to one diagram type with the pass switches the
-// user has on, so toggling a switch never re-reads a file.
+// Diagram panel. `build` re-indexes the open project (`force` skips the per-file
+// mtime cache); `map` returns one level of the project map from that index;
+// `explain` asks the user's AI account to name and describe the project's parts.
 module.exports = {
   diagramBuild: (opts) => ipcRenderer.invoke('diagram-build', opts || {}),
-  diagramLayout: (opts) => ipcRenderer.invoke('diagram-layout', opts || {}),
+  diagramMap: (opts) => ipcRenderer.invoke('diagram-map', opts || {}),
+  diagramExplain: (opts) => ipcRenderer.invoke('diagram-explain', opts || {}),
 };

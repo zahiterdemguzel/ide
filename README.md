@@ -71,7 +71,7 @@ Search by title or first prompt in **Active** and **Archived**. Use **Next Waiti
 - **Run toolbar:** one button per `.vscode/launch.json` config and `tasks.json` task (plus every npm script), with VS Code variables, inputs, compounds and pre-launch tasks resolved for you.
 - **Explorer, Quick Open (`Ctrl+P`) and Command Palette**, plus a built-in editor with syntax highlighting.
 - **Viewers for almost anything:** images, 3D models (glTF/GLB), an SVG vector editor, PDF view and page editing, spreadsheets, and SQLite databases with inline editing and a SQL console.
-- **Project diagram:** classes, dependencies, calls and inheritance, extracted with tree-sitter and laid out automatically.
+- **Project diagram:** a live map of your project in plain words: what its parts are, how they work together, what agents just changed, and what is getting messy, with one click to ask an agent to fix it.
 - **Inline browser** with a Chrome-style console, for previewing what your agents built.
 
 ### CAD editing
