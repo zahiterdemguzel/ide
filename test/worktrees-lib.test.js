@@ -154,6 +154,22 @@ test('prescanRows: heaviest first, small entries left out of the dialog', () => 
     { path: 'tiny', bytes: 1000 },
   ]);
   assert.deepEqual(rows.map((r) => r.path), ['big', 'a']);
+  assert.ok(rows.every((r) => r.skipped === false));
+});
+
+// Saving the dialog stores exactly its unticked rows, so a skipped path without a
+// row would be forgotten.
+test('prescanRows: a saved skip is always listed, even small or absent from disk', () => {
+  const rows = prescanRows([
+    { path: 'big', files: 9, bytes: 2e9 },
+    { path: 'tiny', files: 1, bytes: 1000 },
+    { path: 'other-tiny', files: 1, bytes: 1000 },
+  ], ['tiny', 'gone']);
+  assert.deepEqual(rows, [
+    { path: 'big', files: 9, bytes: 2e9, skipped: false },
+    { path: 'tiny', files: 1, bytes: 1000, skipped: true },
+    { path: 'gone', files: 0, bytes: 0, skipped: true },
+  ]);
 });
 
 // --- merge + removal verdicts ---

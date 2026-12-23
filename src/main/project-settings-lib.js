@@ -10,9 +10,20 @@
 // so a downgrade can't resurrect a setting the code no longer honours.
 const DEFAULTS = {
   useWorktrees: false,
+  // Paths new worktrees leave out of the seeding copy. null = never chosen, which
+  // is not the same as [] ("asked, and copy everything"): only null asks again.
+  worktreeSkip: null,
 };
 
-// Drop anything that isn't a `path -> { knownBooleanKey: bool }` entry: the file
+const isBoolean = (value) => typeof value === 'boolean';
+const isPathList = (value) => Array.isArray(value) && value.every((p) => typeof p === 'string' && p);
+
+const IS_VALID = {
+  useWorktrees: isBoolean,
+  worktreeSkip: isPathList,
+};
+
+// Drop anything that isn't a `path -> { knownKey: validValue }` entry: the file
 // is hand-editable and survives version changes, so treat it as untrusted.
 function sanitizeMap(parsed) {
   const out = {};
@@ -21,7 +32,7 @@ function sanitizeMap(parsed) {
     if (!repo || !value || typeof value !== 'object' || Array.isArray(value)) continue;
     const entry = {};
     for (const key of Object.keys(DEFAULTS)) {
-      if (typeof value[key] === 'boolean') entry[key] = value[key];
+      if (IS_VALID[key](value[key])) entry[key] = value[key];
     }
     if (Object.keys(entry).length) out[repo] = entry;
   }
@@ -33,11 +44,11 @@ function projectSettings(map, repo) {
   return { ...DEFAULTS, ...((map && repo && map[repo]) || {}) };
 }
 
-// Set one flag, returning a NEW map. A value back at its default drops the key
+// Set one setting, returning a NEW map. A value back at its default drops the key
 // (and an emptied entry drops the project) so the file doesn't accumulate noise
 // for every folder the user ever opened.
 function withProjectSetting(map, repo, key, value) {
-  if (!repo || !(key in DEFAULTS) || typeof value !== 'boolean') return map || {};
+  if (!repo || !Object.hasOwn(DEFAULTS, key) || !IS_VALID[key](value)) return map || {};
   const next = { ...(map || {}) };
   const entry = { ...(next[repo] || {}) };
   if (value === DEFAULTS[key]) delete entry[key];

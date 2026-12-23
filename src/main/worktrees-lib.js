@@ -109,10 +109,16 @@ function applySkipList(roots, skip) {
 // The pre-scan rows the create dialog shows: the heaviest copy roots first, so
 // the user can drop a 2 GB node_modules before waiting for it. Anything below the
 // threshold isn't worth a checkbox — it's copied silently.
-function prescanRows(sized, minBytes = 5 * 1024 * 1024) {
-  return (sized || [])
-    .filter((r) => r && r.bytes >= minBytes)
-    .slice()
+// A path in the saved `skip` list always gets a row, even when it is small or not
+// on disk right now: otherwise saving the dialog would silently forget it, and
+// the user would have no way to turn it back on.
+function prescanRows(sized, skip = [], minBytes = 5 * 1024 * 1024) {
+  const skipped = new Set(skip);
+  const present = (sized || []).filter((r) => r && (r.bytes >= minBytes || skipped.has(r.path)));
+  const presentPaths = new Set(present.map((r) => r.path));
+  const absent = [...skipped].filter((p) => !presentPaths.has(p)).map((p) => ({ path: p, files: 0, bytes: 0 }));
+  return [...present, ...absent]
+    .map((r) => ({ ...r, skipped: skipped.has(r.path) }))
     .sort((a, b) => b.bytes - a.bytes);
 }
 

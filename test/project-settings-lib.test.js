@@ -76,3 +76,24 @@ test('sanitizeMap: rejects non-object shapes', () => {
   assert.deepEqual(sanitizeMap({ [A]: ['useWorktrees'] }), {});
   assert.deepEqual(sanitizeMap({ '': { useWorktrees: true } }), {});
 });
+
+// "Never chosen" makes the app ask; an empty list is a real answer (copy it all).
+test('worktreeSkip: an empty choice is stored and differs from never chosen', () => {
+  assert.equal(projectSettings({}, A).worktreeSkip, null);
+  const map = withProjectSetting({}, A, 'worktreeSkip', []);
+  assert.deepEqual(projectSettings(sanitizeMap(map), A).worktreeSkip, []);
+});
+
+test('worktreeSkip: survives toggling worktree mode off', () => {
+  let map = withProjectSetting({}, A, 'worktreeSkip', ['node_modules']);
+  map = withProjectSetting(map, A, 'useWorktrees', true);
+  map = withProjectSetting(map, A, 'useWorktrees', false);
+  assert.deepEqual(projectSettings(map, A).worktreeSkip, ['node_modules']);
+});
+
+test('worktreeSkip: anything but a list of paths is rejected', () => {
+  for (const bad of ['node_modules', true, [1], ['']]) {
+    assert.deepEqual(withProjectSetting({}, A, 'worktreeSkip', bad), {});
+    assert.deepEqual(sanitizeMap({ [A]: { worktreeSkip: bad } }), {});
+  }
+});

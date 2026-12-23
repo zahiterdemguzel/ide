@@ -1263,17 +1263,18 @@ export async function newSession(opts = {}) {
   // none, the add-account or add-key dialog opens first, and closing it means "not now".
   if (modelFamily(model) !== 'ollama' && !(await ensureSignedInAccount(model))) return;
   const subagentModel = opts.subagentModel || getSubagentModel();
-  // Worktree mode: ask what to skip, then keep a progress dialog up for the whole
-  // copy. `forceMainTree` is how the merge-conflict hand-off (and anything else
-  // that must run against the project itself) opts out.
+  // Worktree mode: ask what to copy (first time in a project only), then keep a
+  // progress dialog up for the whole copy. `forceMainTree` is how the
+  // merge-conflict hand-off (and anything else that must run against the project
+  // itself) opts out.
   const wt = isWorktreeMode() && !opts.forceMainTree ? await prepareWorktree() : null;
-  if (isWorktreeMode() && !opts.forceMainTree && !wt) return; // backed out of the pre-scan
+  if (isWorktreeMode() && !opts.forceMainTree && !wt) return; // backed out of the copy choice
   // probe a size from a temporary fit after open
   let res;
   try {
     res = await window.api.newSession({
       cols: 80, rows: 24, model, subagentModel, effort: opts.effort || getSessionEffort(),
-      skip: wt ? wt.skip : undefined, forceMainTree: !!opts.forceMainTree,
+      forceMainTree: !!opts.forceMainTree,
     });
   } finally {
     wt?.done();
@@ -1336,8 +1337,8 @@ function submitPromptWhenReady(id, text) {
 // A session for a voice hold, booted the moment the hold becomes a recording, so
 // the agent starts up while the user is still talking. Releasing reveals it at once
 // and the transcript is typed in as soon as it's decoded; a cancelled or empty hold
-// closes it. Worktree mode asks what to copy before it builds anything, and that
-// dialog can't come up under a held button, so there the session is made on submit.
+// closes it. Worktree mode opens dialogs (the first-time copy choice, the copy
+// progress), and those can't come up under a held button, so there the session is made on submit.
 export function startVoiceDraft(opts = {}) {
   const background = isWorktreeMode() ? null : newSession({ ...opts, select: false }).catch(() => undefined);
   let discarded = false;

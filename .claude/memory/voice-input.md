@@ -383,7 +383,7 @@ Holding a quick-model button is used to [choose effort](settings.md#agent-models
   types the transcript as soon as it's decoded — no spawn and no fixed 1 s TUI wait,
   since `promptTypingDelay` (`shared/prompt-timing.js`, tested) counts from the
   session's first output. Cancel, Esc or an empty transcript `discard()`s it
-  (`closeSession`). Worktree mode can't pre-spawn — its copy dialog can't open under a
+  (`closeSession`). Worktree mode can't pre-spawn — its copy dialogs can't open under a
   held button — so there the session is made on submit, as before.
 - **One engine, one capture.** The hold points main at the sentinel target
   `HOLD_TARGET` via the same `stt-start`, so its phrases come back as `stt-text`

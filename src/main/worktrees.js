@@ -5,6 +5,7 @@ const { git, repoWrite } = require('./git');
 const { getMainRepoPath, onRepoChange } = require('./repo');
 const { sendToRenderer } = require('./window');
 const { createLimiter } = require('./concurrency');
+const { getProjectSettings } = require('./project-settings');
 const {
   WORKTREES_GITIGNORE, worktreeName, branchNameFor, worktreesRoot, worktreePath,
   copyRoots, applySkipList, prescanRows, removeVerdict, titledBranchFor,
@@ -143,9 +144,9 @@ async function copyChildren(srcAbs, dstAbs, names, token, tick, limit) {
   throw failures.find((err) => !(err && err.message === CANCELED)) || failures[0];
 }
 
-// Pre-scan for the create dialog: the heavy copy roots, with sizes, so the user
-// can drop a 2 GB dependency tree before waiting for it. Cached per project by
-// the renderer; cheap enough to recompute (it stats, it doesn't read).
+// Pre-scan for the copy-choice dialog: the heavy copy roots, with sizes, so the
+// user can drop a 2 GB dependency tree. Runs only when that dialog is about to
+// open. `repo` names the project scanned, so the choice is saved to that one.
 async function prescan() {
   const main = getMainRepoPath();
   if (!main) return { ok: false, rows: [], stderr: 'No folder open' };
@@ -157,7 +158,8 @@ async function prescan() {
     ...(await measure(path.join(main, r.path.split('/').join(path.sep)), { files: 0, bytes: 0 }, limit)),
   })));
   const total = sized.reduce((a, r) => ({ files: a.files + r.files, bytes: a.bytes + r.bytes }), { files: 0, bytes: 0 });
-  return { ok: true, rows: prescanRows(sized), total, stderr: '' };
+  const skip = getProjectSettings(main).worktreeSkip || [];
+  return { ok: true, repo: main, rows: prescanRows(sized, skip), total, stderr: '' };
 }
 
 // In-flight copies, so a cancel from the renderer can reach the walker.

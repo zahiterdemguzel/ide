@@ -338,6 +338,8 @@
 }
 .settings-secondary:hover { background: var(--bg-3); border-color: color-mix(in srgb, var(--fg-dim) 60%, var(--border)); }
 .settings-secondary:disabled { opacity: .55; cursor: default; }
+#worktree-copy-change { justify-self: end; }
+#worktree-copy-status { overflow-wrap: anywhere; }
 
 /* --- Claude Code setup wizard (src/renderer/claude-setup.js) --- */
 /* Reuses the settings dialog chrome (.settings-head/body/actions); wider + taller
