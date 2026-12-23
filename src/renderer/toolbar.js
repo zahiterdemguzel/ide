@@ -34,8 +34,8 @@ const CREATE_RUN_CONFIGS_PROMPT = [
   '  and ${command:...} variables (the user gets prompted to type the value instead — avoid them).',
   '- Supported task types: shell and process, plus npm, typescript, gulp, grunt and jake. Anything else',
   '  needs an explicit "command". Problem matchers are ignored, so do not rely on them.',
-  '- Also honoured: compounds, dependsOn / dependsOrder ("sequence" chains in one terminal, otherwise one',
-  '  terminal each), preLaunchTask / postDebugTask, isBackground (watchers get their own terminal),',
+  '- Also honoured: compounds, dependsOn / dependsOrder ("sequence", or a task with its own command, chains in',
+  '  one terminal, otherwise one terminal each), preLaunchTask / postDebugTask, isBackground (watchers get their own terminal),',
   '  options.cwd / options.env / options.shell, envFile, per-platform "windows"/"osx"/"linux" override',
   '  blocks, a tasks.json top-level "options", serverReadyAction, runOptions.runOn "folderOpen",',
   '  presentation.hidden / presentation.order, and "inputs" of type promptString and pickString only.',
@@ -290,7 +290,17 @@ export async function loadToolbar() {
   debugButtons = [];
   firstDebuggable = ((r.launch || []).find((c) => c.debuggable) || {}).name || null;
   const rawLaunch = r.launch || [], rawTasks = r.tasks || [];
+  // A file that doesn't parse would otherwise look like a file with no configs.
+  const errors = r.errors || [];
+  for (const e of errors) {
+    const hint = document.createElement('span');
+    hint.className = 'toolbar-hint';
+    hint.textContent = `.vscode/${e.file} is not valid JSON`;
+    hint.title = e.message;
+    toolbarRuns.appendChild(hint);
+  }
   if (!rawLaunch.length && !rawTasks.length) {
+    if (errors.length) return;
     const hint = document.createElement('span');
     hint.className = 'toolbar-hint';
     hint.textContent = 'No .vscode/launch.json or tasks.json in this folder';

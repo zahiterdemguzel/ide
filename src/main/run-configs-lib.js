@@ -5,10 +5,13 @@
 // and the .vscode watcher and calls into here. (Same split as edit-ops.js vs
 // session-commit.js.)
 const path = require('path');
+const { shellFor, psLiteral, quoteArg, quoteExpandable, quoteProgram, commandLine } = require('./shell-quote');
 
 // Parse JSONC (VS Code config files allow // and /* */ comments and trailing
-// commas). Strip comments outside of strings, drop trailing commas, JSON.parse.
+// commas), and PowerShell 5.1 writes them with a BOM. Strip all of that outside of
+// strings, then JSON.parse.
 function parseJsonc(text) {
+  text = text.replace(/^\uFEFF/, '');
   let out = '', inStr = false;
   for (let i = 0; i < text.length; i++) {
     const c = text[i], c2 = text[i + 1];
@@ -21,9 +24,14 @@ function parseJsonc(text) {
     if (c === '"') { inStr = true; out += c; continue; }
     if (c === '/' && c2 === '/') { while (i < text.length && text[i] !== '\n') i++; out += '\n'; continue; }
     if (c === '/' && c2 === '*') { i += 2; while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) i++; i++; continue; }
+    if (c === '}' || c === ']') {
+      let end = out.length;
+      while (end > 0 && /\s/.test(out[end - 1])) end--;
+      if (out[end - 1] === ',') out = out.slice(0, end - 1);
+    }
     out += c;
   }
-  return JSON.parse(out.replace(/,(\s*[}\]])/g, '$1'));
+  return JSON.parse(out);
 }
 
 // Debug `type`s whose interpreter is the type's own runtime, so a config with a
@@ -55,15 +63,6 @@ const BROWSER_TYPES = new Set([
 
 // Per-platform command that opens a URL/path in the default handler (browser).
 const OPEN_CMD = { win32: ['Start-Process'], darwin: ['open'], linux: ['xdg-open'] };
-
-// Quote an argument that would otherwise be split by the shell. Already-quoted
-// values pass through untouched so a caller that had to quote earlier (a Windows
-// `;`-joined classpath) isn't double-wrapped.
-const quoteArg = (a) => {
-  a = String(a);
-  if (/^".*"$/.test(a)) return a;
-  return /\s/.test(a) ? `"${a}"` : a;
-};
 
 // Several adapters accept a list attribute as either an array or a single
 // space-separated string (Java's `vmArgs`/`args`, Go's `buildFlags`, Native
@@ -208,13 +207,17 @@ function defaultBuildTaskName(tasks) {
   return any ? (any.label || any.taskName) : undefined;
 }
 
+// Which quoting rules a task's `options.shell` executable follows.
+function shellOfExecutable(exe) {
+  const base = path.basename(String(exe)).toLowerCase();
+  if (base.includes('powershell') || base.includes('pwsh')) return 'powershell';
+  return base.includes('cmd') ? 'cmd' : 'posix';
+}
+
 // Shell args VS Code implies when a task's `options.shell.executable` is given
 // without explicit args: the flag that makes that shell run one command line.
 function defaultShellArgs(exe) {
-  const base = path.basename(String(exe)).toLowerCase();
-  if (base.includes('powershell') || base.includes('pwsh')) return ['-Command'];
-  if (base.includes('cmd')) return ['/d', '/c'];
-  return ['-c'];
+  return { powershell: ['-Command'], cmd: ['/d', '/c'], posix: ['-c'] }[shellOfExecutable(exe)];
 }
 
 // `ctx` supplies what pure translation can't know on its own — all optional:
@@ -225,6 +228,9 @@ function defaultShellArgs(exe) {
 //   activeFile       absolute path of the file open in the editor, for the
 //                    ${file}/${fileBasename}/${relativeFile}/… family
 function makeRunConfigLib(repoPath, platform = process.platform, ctx = {}) {
+  const terminalShell = shellFor(platform);
+  const toCommandLine = (parts) => commandLine(parts.filter((p) => p !== '' && p != null), terminalShell);
+
   // VS Code lets a task or launch config override `command`/`args`/`options`
   // (and program/runtimeExecutable/env/…) under a platform key — `windows` on
   // win32, `osx` on macOS, `linux` elsewhere — with the override winning per
@@ -345,9 +351,7 @@ function makeRunConfigLib(repoPath, platform = process.platform, ctx = {}) {
 
   // Java's `classPaths`/`modulePaths` are joined with the *target* platform's
   // path separator, not the host's — the translator is parameterised by platform.
-  // On Windows that separator is `;`, which PowerShell reads as a statement
-  // separator, so the joined list has to reach the shell quoted.
-  const joinPathList = (list) => (platform === 'win32' ? `"${list.join(';')}"` : list.join(':'));
+  const joinPathList = (list) => list.join(platform === 'win32' ? ';' : ':');
 
   // `java [vmArgs] [--module-path …] [-cp …] <mainClass|program> [args]`. The
   // extension normally resolves the classpath from the project model; when
@@ -459,7 +463,7 @@ function makeRunConfigLib(repoPath, platform = process.platform, ctx = {}) {
       const scene = cfg.scene ? substVars(cfg.scene) : '';
       const sceneArgs = scene && scene !== 'main' && scene !== 'current' ? [scene] : [];
       const parts = [exe, '--path', project, ...sceneArgs, ...runArgs, ...args];
-      return parts.filter((p) => p !== '' && p != null).map(quoteArg).join(' ');
+      return toCommandLine(parts);
     }
     // A browser config opens its url (or local file). Honour an explicit
     // runtimeExecutable (a specific browser binary) with its runtimeArgs; otherwise
@@ -469,7 +473,7 @@ function makeRunConfigLib(repoPath, platform = process.platform, ctx = {}) {
       const target = cfg.url ? substVars(cfg.url) : cfg.file ? substVars(cfg.file) : '';
       if (!target) return null;
       const opener = runExe ? [runExe, ...runArgs] : (OPEN_CMD[platform] || OPEN_CMD.linux);
-      return [...opener, target].map(quoteArg).join(' ');
+      return toCommandLine([...opener, target]);
     }
     // `node-terminal` is VS Code's "just run this command line" launch type: its
     // `command` is a whole shell line, so it passes through unquoted like a shell task.
@@ -477,7 +481,7 @@ function makeRunConfigLib(repoPath, platform = process.platform, ctx = {}) {
     // A Rust config names a cargo target instead of a program, under any of the
     // native debug types (lldb/cppdbg) that can host it.
     if (cfg.cargo && typeof cfg.cargo === 'object') {
-      return buildCargoParts(cfg.cargo, args).map(quoteArg).join(' ');
+      return toCommandLine(buildCargoParts(cfg.cargo, args));
     }
     let parts;
     // An interpreter type with neither a program nor a runtimeExecutable (the
@@ -512,18 +516,22 @@ function makeRunConfigLib(repoPath, platform = process.platform, ctx = {}) {
     else if (program) parts = [program, ...args];
     else return null;
     if (!parts) return null;
-    return parts.filter((p) => p !== '' && p != null).map(quoteArg).join(' ');
+    return toCommandLine(parts);
   }
 
   // Wrap a built command line in the task's custom shell (`options.shell`), when
   // one is set: `<executable> <shell args> "<line>"`. Without explicit args we
-  // supply the shell's run-one-command flag (defaultShellArgs).
+  // supply the shell's run-one-command flag (defaultShellArgs). cmd takes the rest
+  // of its command line verbatim, so its line must not get C-style escapes.
   function wrapShell(line, options) {
     const sh = options && options.shell;
     if (!sh || !sh.executable) return line;
     const exe = substVars(sh.executable);
     const shArgs = (sh.args && sh.args.length ? sh.args : defaultShellArgs(exe)).map(substVars);
-    return [quoteArg(exe), ...shArgs.map(quoteArg), `"${line.replace(/"/g, '\\"')}"`].join(' ');
+    const quotedLine = terminalShell === 'powershell' && shellOfExecutable(exe) === 'cmd'
+      ? (/["$`]/.test(line) ? psLiteral(line) : `"${line}"`)
+      : quoteArg(line, terminalShell, { force: true });
+    return [quoteProgram(exe, terminalShell), ...shArgs.map((a) => quoteArg(a, terminalShell)), quotedLine].join(' ');
   }
 
   // Turn a task into a command line. Contributed task types that name their tool
@@ -532,35 +540,40 @@ function makeRunConfigLib(repoPath, platform = process.platform, ctx = {}) {
   // followed by its quoted args. Returns null with nothing to run.
   function buildTaskCommand(task) {
     task = mergePlatform(task);
+    const customShell = task.options && task.options.shell && task.options.shell.executable;
+    const shell = customShell ? shellOfExecutable(substVars(customShell)) : terminalShell;
     let line = null;
     if (task.type === 'npm') {
       const script = substVars(task.script || '');
-      line = script ? ['npm', 'run', script].map(quoteArg).join(' ') : null;
+      line = script ? commandLine(['npm', 'run', script], shell) : null;
     } else if (task.type === 'typescript') {
       const parts = ['npx', 'tsc'];
       if (task.tsconfig) parts.push('-p', substVars(task.tsconfig));
       if (task.option === 'watch') parts.push('--watch');
-      line = parts.map(quoteArg).join(' ');
+      line = commandLine(parts, shell);
     } else if (task.type === 'gulp' || task.type === 'grunt' || task.type === 'jake') {
       const parts = ['npx', task.type];
       if (task.task) parts.push(substVars(task.task));
-      line = parts.map(quoteArg).join(' ');
+      line = commandLine(parts, shell);
     } else {
       let command = task.command;
       if (command && typeof command === 'object') command = command.value;
       command = substVars(command || '');
       if (!command) return null;
-      // Args may be plain strings or { value, quoting } objects; "strong"/"weak"
-      // quoting means "always quote" (we can't do literal single-quoting portably,
-      // so both map to our double-quote — best effort).
+      // Args may be plain strings or { value, quoting } objects: "strong" is taken
+      // literally, "weak" still expands variables. A process task's args are argv,
+      // never shell syntax; a shell task's stay verbatim unless they'd be split.
       const args = (task.args || []).map((a) => {
         const raw = typeof a === 'object' && a !== null ? (a.value ?? '') : a;
-        const force = typeof a === 'object' && a !== null && (a.quoting === 'strong' || a.quoting === 'weak');
-        const v = substVars(raw);
-        return force && !/^".*"$/.test(v) ? `"${v}"` : quoteArg(v);
+        const quoting = typeof a === 'object' && a !== null ? a.quoting : undefined;
+        const v = String(substVars(raw));
+        if (task.type === 'process') return quoteArg(v, shell, { force: quoting === 'strong' });
+        if (quoting === 'weak') return quoteExpandable(v, shell);
+        if (quoting === 'strong') return quoteArg(v, shell, { force: true });
+        return /\s/.test(v) && !/^(".*"|'.*')$/.test(v) ? quoteArg(v, shell) : v;
       });
       line = task.type === 'process'
-        ? [quoteArg(command), ...args].join(' ')
+        ? [quoteProgram(command, shell), ...args].join(' ')
         : [command, ...args].join(' '); // shell task: command stays verbatim
     }
     return line == null ? null : wrapShell(line, task.options);
@@ -572,9 +585,40 @@ function makeRunConfigLib(repoPath, platform = process.platform, ctx = {}) {
   // the chain operator differs by platform — see chainCommands.
   function stepCommand(spec) {
     if (!spec.cwd || spec.cwd === repoPath) return spec.command;
+    return inFolder(spec.cwd, spec.command);
+  }
+
+  function inFolder(dir, command) {
     return platform === 'win32'
-      ? `Set-Location '${spec.cwd}'; ${spec.command}`
-      : `cd '${spec.cwd}' && ${spec.command}`;
+      ? `Set-Location ${psLiteral(dir)}; ${command}`
+      : `cd '${dir.replace(/'/g, "'\\''")}' && ${command}`;
+  }
+
+  // Merged specs whose command may leave the terminal in another folder.
+  const changesFolder = new WeakSet();
+
+  // stepCommand for steps that share one terminal: once a step has moved it, a
+  // later step that belongs at the repo root has to go back there.
+  function stepCommands(specs) {
+    let moved = false;
+    return specs.map((spec) => {
+      const atRoot = !spec.cwd || spec.cwd === repoPath;
+      const command = atRoot && moved ? inFolder(repoPath, spec.command) : stepCommand(spec);
+      moved = moved || !atRoot || changesFolder.has(spec);
+      return command;
+    });
+  }
+
+  // Collapse foreground steps into one terminal, each gated on the previous one.
+  function chainSpecs(specs, name) {
+    const merged = {
+      command: chainCommands(stepCommands(specs)),
+      cwd: repoPath,
+      env: Object.assign({}, ...specs.map((s) => s.env)),
+      name,
+    };
+    if (specs.some((s) => changesFolder.has(s) || (s.cwd && s.cwd !== repoPath))) changesFolder.add(merged);
+    return merged;
   }
 
   // Join commands so each runs only if the previous succeeded (VS Code's
@@ -593,8 +637,9 @@ function makeRunConfigLib(repoPath, platform = process.platform, ctx = {}) {
   // combines them per `dependsOrder`: "sequence" collapses them into ONE terminal
   // whose commands are chained so each waits for the previous to succeed; "parallel"
   // / "any" (the default) spreads them across one terminal each. A compound may also
-  // carry its own `command`, which VS Code runs after its dependencies. `seen` breaks
-  // reference cycles.
+  // carry its own `command`, which must wait for its dependencies to succeed; a
+  // terminal can't tell us when it finished, so that case is chained in one terminal
+  // whatever the dependsOrder. `seen` breaks reference cycles.
   function resolveTask(allTasks, task, seen = new Set()) {
     const label = task.label || task.taskName;
     if (label) {
@@ -627,25 +672,21 @@ function makeRunConfigLib(repoPath, platform = process.platform, ctx = {}) {
       return dep ? resolveTask(allTasks, dep, seen) : [];
     });
     // The compound's own command (if any) runs after its deps; resolve it as a leaf.
-    const ownSpecs = task.command ? resolveTask(allTasks, { ...task, dependsOn: undefined }, new Set()) : [];
-    const ordered = [...depSpecs, ...ownSpecs];
-    if (!ordered.length) return [];
+    const [own] = resolveTask(allTasks, { ...task, dependsOn: undefined }, new Set());
+    if (!own && task.dependsOrder !== 'sequence') return depSpecs; // parallel / any: one terminal per spec
 
-    if (task.dependsOrder === 'sequence') {
-      // One terminal, commands chained; merge the steps' envs onto it (last wins).
-      // A background step (a watcher) never exits, so chaining it would stall
-      // everything after it — those keep their own terminal and start alongside.
-      const bg = ordered.filter((s) => s.background);
-      const fg = ordered.filter((s) => !s.background);
-      if (!fg.length) return bg;
-      return [...bg, {
-        command: chainCommands(fg.map(stepCommand)),
-        cwd: repoPath,
-        env: Object.assign({}, ...fg.map((s) => s.env)),
-        name: label,
-      }];
-    }
-    return ordered; // parallel / any: one terminal per resolved spec
+    // One terminal, commands chained; the steps' envs merge onto it (last wins).
+    // A background dependency (a watcher) never exits, so chaining it would stall
+    // everything after it — those keep their own terminal and start alongside.
+    const bg = depSpecs.filter((s) => s.background);
+    const steps = depSpecs.filter((s) => !s.background);
+    if (own) steps.push(own);
+    if (!steps.length) return bg;
+    if (own && steps.length === 1) return [...bg, own];
+    const chain = chainSpecs(steps, label);
+    if (own && own.background) chain.background = true;
+    if (own && own.presentation) chain.presentation = own.presentation;
+    return [...bg, chain];
   }
 
   // Fold tasks.json's *global* scope onto each task: a top-level `options` (and
@@ -679,11 +720,12 @@ function makeRunConfigLib(repoPath, platform = process.platform, ctx = {}) {
     const background = pre.filter((s) => s.background);
     const chained = [...pre.filter((s) => !s.background), spec, ...postSpecs];
     if (chained.length === 1) return [...background, spec];
+    const commands = stepCommands(chained);
+    const gated = chained.length - postSpecs.length;
     const merged = {
       // Pre-launch steps gate the launch (`&&`), but a post-debug step is cleanup:
       // it runs whether the launch succeeded or not, hence the plain `;` join.
-      command: [chainCommands(chained.slice(0, chained.length - postSpecs.length).map(stepCommand)),
-        ...postSpecs.map(stepCommand)].join('; '),
+      command: [chainCommands(commands.slice(0, gated)), ...commands.slice(gated)].join('; '),
       cwd: repoPath,
       env: Object.assign({}, ...chained.map((s) => s.env || {})),
       name: spec.name,
@@ -744,7 +786,7 @@ function makeRunConfigLib(repoPath, platform = process.platform, ctx = {}) {
 }
 
 module.exports = {
-  parseJsonc, TYPE_RUNTIME, quoteArg, parseEnvFile, compoundMembers,
+  parseJsonc, TYPE_RUNTIME, parseEnvFile, compoundMembers,
   listRunConfigs, autoDetectedNpmTask, findInputIds, findCommandIds,
   defaultBuildTaskName, makeRunConfigLib,
 };

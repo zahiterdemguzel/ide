@@ -125,6 +125,18 @@ export function sendToBack(order, i) { return moveTo(order, i, 0); }
 export function forwardOne(order, i) { return moveTo(order, i, i + 1); }
 export function backwardOne(order, i) { return moveTo(order, i, i - 1); }
 
+// --- selection ------------------------------------------------------------
+
+// Drop items that sit inside another listed item. Selecting a paper.js group also
+// marks its descendants, and transforming both moves the children twice.
+export function topmostItems(items) {
+  const all = new Set(items);
+  return items.filter((item) => {
+    for (let p = item.parent; p; p = p.parent) if (all.has(p)) return false;
+    return true;
+  });
+}
+
 // --- align / distribute ---------------------------------------------------
 // `bounds`: array of { x, y, width, height }. Returns a parallel array of
 // { dx, dy } translations to apply. Centers/edges align to the union bounds;

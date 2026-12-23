@@ -6,9 +6,9 @@ const crypto = require('crypto');
 const { sendToRenderer } = require('./window');
 const { git, repoWrite } = require('./git');
 const { sessions, sessionCwd, trackedFiles, pathsClaimedByOthers, setSessionState, persistSession, guard } = require('./sessions');
-const { commitContent, inverseEdits, contentWithoutSession } = require('./edit-ops');
+const { commitContent, inverseEdits, contentWithoutSession, replayEdits, utf8Text } = require('./edit-ops');
 const { companionPaths } = require('./companion-files');
-const { sumNumstat } = require('./git-parse');
+const { sumNumstat, blobMode } = require('./git-parse');
 const { runCommitModel } = require('./commit-model');
 const { commitMessagePrompt, cleanCommitMessage, fallbackCommitMessage } = require('./commit-msg');
 const { createLimiter } = require('./concurrency');
@@ -26,6 +26,21 @@ const COMMIT_MSG_TIMEOUT_MS = 60000;
 // call (and forgetting one, which silently writes to the wrong repo).
 const boundGit = (cwd) => (args, opts = {}) => git(args, { ...opts, cwd });
 
+// The file mode each entry is committed with, as a lookup by path (see blobMode).
+async function entryModes(entries, headSha, g, cwd) {
+  const paths = entries.filter((e) => !e.delete).map((e) => e.path);
+  const headModes = new Map();
+  for (let i = 0; headSha && i < paths.length; i += 100) {
+    const r = await g(['ls-tree', '-z', headSha, '--', ...paths.slice(i, i + 100)]);
+    for (const row of r.stdout.split('\0').filter(Boolean)) headModes.set(row.slice(row.indexOf('\t') + 1), row.slice(0, 6));
+  }
+  return (rel) => {
+    let diskMode = null;
+    try { diskMode = fs.statSync(path.join(cwd, rel)).mode; } catch { /* gone: HEAD's mode stands */ }
+    return blobMode({ headMode: headModes.get(rel), diskMode, platform: process.platform });
+  };
+}
+
 // Build one commit whose tree is HEAD with only `entries` applied — via a
 // throwaway index + commit-tree, so the real index and the working tree are
 // never touched. That's what lets two sessions that edited the SAME file each
@@ -40,11 +55,12 @@ async function commitBlobs(entries, msg, cwd) {
   const headSha = head.stdout.trim();
   const idxFile = path.join(os.tmpdir(), `ide-sess-idx-${crypto.randomUUID()}`);
   const env = { ...process.env, GIT_INDEX_FILE: idxFile };
-  const staged = [];  // {path, sha} to sync into the real index after the commit
+  const staged = [];  // {path, sha, mode} to sync into the real index after the commit
   const removed = []; // paths to drop from the real index after the commit
   try {
     const seed = headSha ? await g(['read-tree', headSha], { env }) : await g(['read-tree', '--empty'], { env });
     if (!seed.ok) return seed;
+    const modeOf = await entryModes(entries, headSha, g, cwd);
     for (const e of entries) {
       if (e.delete) {
         const upd = await g(['update-index', '--force-remove', e.path], { env });
@@ -55,9 +71,10 @@ async function commitBlobs(entries, msg, cwd) {
       const hash = await g(['hash-object', '-w', '--stdin', '--path', e.path], { input: e.content });
       if (!hash.ok) return hash;
       const sha = hash.stdout.trim();
-      const upd = await g(['update-index', '--add', '--cacheinfo', `100644,${sha},${e.path}`], { env });
+      const mode = modeOf(e.path);
+      const upd = await g(['update-index', '--add', '--cacheinfo', `${mode},${sha},${e.path}`], { env });
       if (!upd.ok) return upd;
-      staged.push({ path: e.path, sha });
+      staged.push({ path: e.path, sha, mode });
     }
     const tree = await g(['write-tree'], { env });
     if (!tree.ok) return tree;
@@ -78,7 +95,7 @@ async function commitBlobs(entries, msg, cwd) {
     // session newly created), which would leave HEAD ahead of the index and
     // surface as a phantom staged-delete + untracked pair. --add covers both the
     // new-path and update-existing cases.
-    for (const e of staged) await g(['update-index', '--add', '--cacheinfo', `100644,${e.sha},${e.path}`]);
+    for (const e of staged) await g(['update-index', '--add', '--cacheinfo', `${e.mode},${e.sha},${e.path}`]);
     for (const p of removed) await g(['update-index', '--force-remove', p]);
     // --cacheinfo writes the entry with ZEROED stat data, so every later `git
     // status` has to re-hash those files to decide they're clean. Refresh once
@@ -90,6 +107,18 @@ async function commitBlobs(entries, msg, cwd) {
   } finally {
     try { fs.unlinkSync(idxFile); } catch {}
   }
+}
+
+// `git show` output is decoded as UTF-8, so a U+FFFD in it means the committed bytes
+// may not have been.
+const isNotText = (headText, bytes) => headText.includes('\uFFFD') || utf8Text(bytes) === null;
+
+// Whether `bytes` would commit as exactly what HEAD already holds for `rel`.
+async function matchesHead(g, rel, bytes) {
+  const headSha = await g(['rev-parse', '-q', '--verify', `HEAD:${rel}`]);
+  if (!headSha.ok) return false;
+  const curSha = await g(['hash-object', '--path', rel, '--stdin'], { input: bytes });
+  return curSha.ok && curSha.stdout.trim() === headSha.stdout.trim();
 }
 
 // Build the list of blob entries representing ONLY this session's changes vs
@@ -111,9 +140,17 @@ async function sessionEntries(s, repoPath) {
     const rel = path.relative(repoPath, abs).split(path.sep).join('/');
     if (!rel || rel.startsWith('..')) continue; // outside the repo
     const headFile = await g(['show', `HEAD:${rel}`]);
-    let working = null;
-    try { working = fs.readFileSync(abs, 'utf8'); } catch { /* gone */ }
-    const content = commitContent(headFile.ok ? headFile.stdout : '', ops, working);
+    let bytes = null;
+    try { bytes = fs.readFileSync(abs); } catch { /* gone */ }
+    const head = headFile.ok ? headFile.stdout : '';
+    // Not UTF-8 on either side: text ops can't be replayed without mangling it, so take
+    // the file's own bytes whole.
+    if (bytes && isNotText(head, bytes)) {
+      if (await matchesHead(g, rel, bytes)) emptyAbs.push(abs);
+      else { entries.push({ path: rel, content: bytes }); committedAbs.push(abs); }
+      continue;
+    }
+    const content = commitContent(head, ops, bytes && bytes.toString('utf8'));
     // content === null: an empty patch (replays back to HEAD) or the file is gone.
     // Either way there is nothing to commit, so drop it instead of committing a
     // no-op blob that inflates the file count and stages a diff-less change.
@@ -146,11 +183,7 @@ async function sessionEntries(s, repoPath) {
     if (buf == null) { emptyFileOps.push(abs); continue; }
     // Empty add: the current bytes already match what's committed at HEAD. Compare
     // by blob hash (binary-safe, same filters commitBlobs applies via --path).
-    const headSha = await g(['rev-parse', '-q', '--verify', `HEAD:${rel}`]);
-    if (headSha.ok) {
-      const curSha = await g(['hash-object', '--path', rel, '--stdin'], { input: buf });
-      if (curSha.ok && curSha.stdout.trim() === headSha.stdout.trim()) { emptyFileOps.push(abs); continue; }
-    }
+    if (await matchesHead(g, rel, buf)) { emptyFileOps.push(abs); continue; }
     entries.push({ path: rel, content: buf }); committedFileOps.push(abs);
   }
   // Fold in Godot sidecars (`<file>.uid`, `<file>.import`) for every resource we're
@@ -261,11 +294,12 @@ async function entriesToDiff(entries, withPatch, cwd) {
     const headSha = head.stdout.trim();
     const seed = headSha ? await g(['read-tree', headSha], { env }) : await g(['read-tree', '--empty'], { env });
     if (!seed.ok) return empty;
+    const modeOf = await entryModes(entries, headSha, g, cwd);
     for (const e of entries) {
       if (e.delete) { await g(['update-index', '--force-remove', e.path], { env }); continue; }
       const hash = await g(['hash-object', '-w', '--stdin', '--path', e.path], { input: e.content });
       if (!hash.ok) continue;
-      await g(['update-index', '--add', '--cacheinfo', `100644,${hash.stdout.trim()},${e.path}`], { env });
+      await g(['update-index', '--add', '--cacheinfo', `${modeOf(e.path)},${hash.stdout.trim()},${e.path}`], { env });
     }
     // --cached diffs the (throwaway) index against HEAD; with no HEAD it diffs the
     // empty tree, so a brand-new repo's first changes still show.
@@ -385,6 +419,14 @@ bridge.handle('commit-session', guard('committing a session', (_e, id) => repoWr
   return ct;
 }), (err) => ({ ok: false, stderr: err && err.message ? err.message : String(err) })));
 
+// Whether `working` is exactly HEAD plus these ops, ignoring line endings (a checkout
+// may have converted them).
+function holdsOnly(working, headText, ops) {
+  const lf = (text) => text.replace(/\r\n/g, '\n');
+  const { content, clean } = replayEdits(lf(headText), ops);
+  return clean && lf(content) === lf(working);
+}
+
 // Revert ONLY this session's working-tree changes by de-applying its own edits,
 // so another session's edits to the same file survive. Per touched file, in order:
 //   1. back its ops out of the current working contents (inverseEdits);
@@ -393,6 +435,9 @@ bridge.handle('commit-session', guard('committing a session', (_e, id) => repoWr
 //      it would be in had we never touched it (contentWithoutSession);
 //   3. if nothing else claims the path, hard reset to HEAD;
 //   4. otherwise skip it — clobbering another agent's work is worse than leaving ours.
+// When step 1 failed only because the session's text occurs more than once, a reset
+// must not take edits the session never made with it: the file is skipped unless
+// HEAD + this session's ops is all it holds.
 // Reverted files are forgotten so a later commit/revert won't double-apply them.
 // Same lock as the commit path: revert rewrites working files and runs `git
 // checkout`, so running it while another session's commit is reading those same
@@ -421,6 +466,7 @@ bridge.handle('revert-session', guard('reverting a session', (_e, id) => repoWri
     const others = otherEditsFor(abs);
     if (!others.length) return false;
     const head = await g(['show', `HEAD:${rel}`]);
+    if (head.ok && head.stdout.includes('\uFFFD')) return false; // not UTF-8: writing it back would mangle it
     const rebuilt = contentWithoutSession(head.ok ? head.stdout : '', others);
     if (rebuilt == null) return false;
     if (!head.ok && rebuilt === '') { try { fs.unlinkSync(abs); } catch {} } // nothing but our own work created it
@@ -431,15 +477,19 @@ bridge.handle('revert-session', guard('reverting a session', (_e, id) => repoWri
   for (const [abs, ops] of s.edits) {
     const rel = path.relative(repoPath, abs).split(path.sep).join('/');
     if (!rel || rel.startsWith('..')) continue; // outside the repo
-    let working = null;
-    try { working = fs.readFileSync(abs, 'utf8'); } catch { /* deleted */ }
+    let working = null; // stays null for a file that is not UTF-8, which text ops can't edit
+    try { working = utf8Text(fs.readFileSync(abs)); } catch { /* deleted */ }
     const inv = working == null ? { clean: false } : inverseEdits(working, ops);
     if (inv.clean) { fs.writeFileSync(abs, inv.content); reverted.push(abs); continue; }
     if (await rebuildFromOthers(abs, rel)) { reverted.push(abs); continue; }
     if (sharedWithOther(abs)) { skipped.push(rel); continue; }
     const head = await g(['show', `HEAD:${rel}`]);
-    if (head.ok) fs.writeFileSync(abs, head.stdout); // restore committed version
-    else { try { fs.unlinkSync(abs); } catch {} } // file was new this session
+    if (inv.ambiguous && !holdsOnly(working, head.ok ? head.stdout : '', ops)) { skipped.push(rel); continue; }
+    if (head.ok) {
+      // Let git write the committed version: byte-exact, with the tree's own line endings.
+      const restored = await g(['--literal-pathspecs', 'restore', '--source=HEAD', '--worktree', '--', rel]);
+      if (!restored.ok) { skipped.push(rel); continue; }
+    } else { try { fs.unlinkSync(abs); } catch {} } // file was new this session
     reverted.push(abs);
   }
   for (const abs of reverted) s.edits.delete(abs); // forget only what we backed out; skips stay tracked
@@ -460,7 +510,7 @@ bridge.handle('revert-session', guard('reverting a session', (_e, id) => repoWri
     }
     const inHead = (await g(['cat-file', '-e', `HEAD:${rel}`])).ok;
     if (inHead) {
-      const r = await g(['checkout', 'HEAD', '--', rel]); // restore the committed file (add modified it, or delete removed it)
+      const r = await g(['--literal-pathspecs', 'checkout', 'HEAD', '--', rel]); // restore the committed file (add modified it, or delete removed it)
       if (!r.ok) { skipped.push(rel); continue; }
     } else if (kind === 'add') {
       try { fs.unlinkSync(abs); } catch {} // file was new this session

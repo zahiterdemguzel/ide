@@ -2,7 +2,7 @@
 // language, and turn a resolved interpreter binary + file path into a shell
 // command line. No electron, no file IO, no PATH probing (that lives in
 // runners.js) — so this stays unit-testable, same split as run-configs-lib.js.
-const { quoteArg } = require('./run-configs-lib');
+const { shellFor, commandLine } = require('./shell-quote');
 
 // Languages the app can run from a single file. `bins` is the ordered list of
 // candidate interpreter names to look for on PATH (first found wins); `build`
@@ -37,10 +37,10 @@ function langById(id) {
 
 // Build the command line that runs `file` with interpreter `bin` under `lang`.
 // `args` is an optional, already-formed extra-argument string appended verbatim.
-function buildRunCommand(lang, bin, file, args = '') {
-  const parts = lang.build(bin, file).map(quoteArg);
+function buildRunCommand(lang, bin, file, args = '', platform = process.platform) {
+  const line = commandLine(lang.build(bin, file), shellFor(platform));
   const tail = args && String(args).trim() ? ' ' + String(args).trim() : '';
-  return parts.join(' ') + tail;
+  return line + tail;
 }
 
 module.exports = { LANGUAGES, extOf, langForFile, langById, buildRunCommand };

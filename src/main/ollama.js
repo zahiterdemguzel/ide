@@ -71,7 +71,7 @@ bridge.handle('ollama-ensure', async () => {
 bridge.handle('ollama-catalog', async (_e, query) => {
   try {
     const sys = await detectSystem();
-    return catalogFilter(CATALOG, query).map((m) => annotate(m, sys));
+    return catalogFilter(CATALOG, query).map((m) => ({ ...annotate(m, sys), pullPct: engine.pullProgress(m.name) }));
   } catch (err) { return report('listing the catalog', err); }
 });
 

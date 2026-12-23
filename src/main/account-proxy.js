@@ -12,6 +12,7 @@
 
 const http = require('http');
 const https = require('https');
+const { pipeline } = require('stream');
 const accounts = require('./accounts');
 const { readOauthCredsAsync, runCli } = require('./claude');
 const lib = require('./account-proxy-lib');
@@ -25,6 +26,9 @@ const { handleChatgptRequest } = require('./chatgpt-route');
 const loginCache = new Map();
 // account config dir -> in-flight login read, so a burst of requests reads once
 const pendingLogins = new Map();
+
+// Every request of the account waits on its one renewal, so a hung CLI must not hold it.
+const LOGIN_RENEW_TIMEOUT_MS = 2 * 60 * 1000;
 
 const loginKey = (account) => account.configDir || '';
 
@@ -50,7 +54,7 @@ async function readLogin(account, refusedToken) {
   let creds = await readOauthCredsAsync(account.configDir);
   const stillRefused = !!refusedToken && !!creds && creds.accessToken === refusedToken;
   if (stillRefused || lib.loginAction(creds) === 'renew') {
-    await runCli('.', { configDir: account.configDir });
+    await runCli('.', { configDir: account.configDir, timeoutMs: LOGIN_RENEW_TIMEOUT_MS });
     creds = await readOauthCredsAsync(account.configDir);
   }
   if (lib.loginAction(creds) !== 'use') {
@@ -121,6 +125,10 @@ function noAccountError(provider) {
   return { type: 'error', error: { type: 'authentication_error', message: `No signed-in ${menu} account: add one or sign in again from the account menu.` } };
 }
 
+// Hands the upstream body to the CLI. pipeline, not pipe: an upstream that dies
+// mid-answer must end the CLI's response too, or the CLI waits on it forever.
+const relayBody = (upstreamRes, res) => pipeline(upstreamRes, res, () => {});
+
 function sendJsonError(res, status, payload) {
   res.writeHead(status, { 'content-type': 'application/json' });
   res.end(JSON.stringify(payload));
@@ -160,7 +168,7 @@ async function handleMeteredRequest(req, res, accountId, path, track) {
     upstreamRes.on('end', count);
     upstreamRes.on('close', count);
   }
-  upstreamRes.pipe(res);
+  relayBody(upstreamRes, res);
 }
 
 // The credentials of the entry active in this instance for a provider route, or
@@ -220,12 +228,13 @@ async function handleProviderRequest(req, res, provider, path, track) {
   }
   if (res.destroyed) { upstreamRes.resume(); return; }
   res.writeHead(upstreamRes.statusCode, upstreamRes.headers);
-  upstreamRes.pipe(res);
+  relayBody(upstreamRes, res);
 }
 
 // Codex may open its streaming connection as a WebSocket: tunnel the upgrade to the
 // provider with the active account's credentials, then pipe both sockets.
 async function handleProviderUpgrade(req, socket, head) {
+  if (!lib.isLocalCliRequest(req.headers, socket.localPort)) { socket.destroy(); return; }
   const { provider, path } = providerLib.splitProviderPath(req.url);
   if (provider !== providerLib.PROVIDER_CODEX) { socket.destroy(); return; }
   try {
@@ -253,6 +262,11 @@ async function handleProviderUpgrade(req, socket, head) {
 }
 
 async function handleRequest(req, res) {
+  if (!lib.isLocalCliRequest(req.headers, req.socket.localPort)) {
+    req.resume();
+    sendJsonError(res, 403, { type: 'error', error: { type: 'permission_error', message: 'account proxy: only sessions of this app may use it' } });
+    return;
+  }
   let upstream = null;
   // The CLI dropping the request (Esc mid-stream) must cancel ours too.
   res.on('close', () => { if (upstream && !res.writableFinished) upstream.destroy(); });
@@ -295,7 +309,7 @@ async function handleRequest(req, res) {
     }
     if (res.destroyed) { upstreamRes.resume(); return; }
     res.writeHead(upstreamRes.statusCode, upstreamRes.headers);
-    upstreamRes.pipe(res);
+    relayBody(upstreamRes, res);
   } catch (err) {
     if (res.headersSent) { res.destroy(); return; }
     if (!res.destroyed) {

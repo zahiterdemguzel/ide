@@ -1,6 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { reconcileSmartCommitPlan, parseBlamePorcelain, parsePorcelain, parsePorcelainV2, parseStatusBranch, parseLog, markPushed, markIncoming, filterCommits, pageCommits, parseStashList, sumNumstat, pullNeedsMerge, pullBlockedByLocalChanges, isIndexLockError, autoResolveStrategy, pushNeedsMerge, mergeHitConflicts, parseBranches, orderBranchesByUsage, firstUrl, ignorePattern, appendIgnoreLine, CONFLICT } = require('../src/main/git-parse');
+const { unquotePath, blobMode, reconcileSmartCommitPlan, parseBlamePorcelain, parsePorcelain, parsePorcelainV2, parseStatusBranch, parseLog, markPushed, markIncoming, filterCommits, pageCommits, parseStashList, sumNumstat, pullNeedsMerge, pullBlockedByLocalChanges, isIndexLockError, autoResolveStrategy, pushNeedsMerge, mergeHitConflicts, parseBranches, orderBranchesByUsage, firstUrl, ignorePattern, appendIgnoreLine, CONFLICT } = require('../src/main/git-parse');
 
 test('parsePorcelain: splits staged, unstaged, and untracked', () => {
   const out = [
@@ -32,12 +32,12 @@ test('parsePorcelain: untracked never counts as staged', () => {
 
 test('parseStashList: splits selector, message, and relative date', () => {
   const out = [
-    'stash@{0}\x1fWIP on master: 1a2b3c4 Add feature\x1f2 hours ago',
-    'stash@{1}\x1fOn dev: tweak the parser\x1f3 days ago',
+    'stash@{0}\x1fWIP on master: 1a2b3c4 Add feature\x1f2 hours ago\x1faaa',
+    'stash@{1}\x1fOn dev: tweak the parser\x1f3 days ago\x1fbbb',
   ].join('\n');
   assert.deepEqual(parseStashList(out), [
-    { ref: 'stash@{0}', message: 'WIP on master: 1a2b3c4 Add feature', relDate: '2 hours ago' },
-    { ref: 'stash@{1}', message: 'On dev: tweak the parser', relDate: '3 days ago' },
+    { ref: 'stash@{0}', message: 'WIP on master: 1a2b3c4 Add feature', relDate: '2 hours ago', hash: 'aaa' },
+    { ref: 'stash@{1}', message: 'On dev: tweak the parser', relDate: '3 days ago', hash: 'bbb' },
   ]);
 });
 
@@ -458,4 +458,29 @@ test('parsePorcelainV2: detached HEAD and unborn initial repo match v1 semantics
   const unborn = parsePorcelainV2('# branch.oid (initial)\n# branch.head main\n');
   assert.equal(unborn.head, '');
   assert.equal(unborn.branch, '');
+});
+
+test('unquotePath: decodes git C-quoting and leaves plain paths alone', () => {
+  assert.equal(unquotePath('a.js'), 'a.js');
+  assert.equal(unquotePath('"b c.txt"'), 'b c.txt');
+  assert.equal(unquotePath('"tab\\there \\"q\\" back\\\\slash"'), 'tab\there "q" back\\slash');
+  assert.equal(unquotePath('"\\303\\251 x.txt"'), 'é x.txt');
+});
+
+test('parsePorcelain: paths with spaces and quoted renames', () => {
+  const r = parsePorcelain(' M "b c.txt"\nR  "old name" -> "new -> name"\n?? "a -> b.txt"\n');
+  assert.deepEqual(r.staged, [{ status: 'R', file: 'new -> name' }]);
+  assert.deepEqual(r.unstaged, [{ status: 'M', file: 'b c.txt' }, { status: '?', file: 'a -> b.txt' }]);
+});
+
+test('parsePorcelainV2: a name git had to quote is decoded', () => {
+  assert.deepEqual(parsePorcelainV2('? "say \\"hi\\".txt"').unstaged, [{ status: '?', file: 'say "hi".txt' }]);
+});
+
+test('blobMode: disk bit decides on posix, HEAD decides on Windows', () => {
+  assert.equal(blobMode({ headMode: '100755', diskMode: 0o100666, platform: 'win32' }), '100755');
+  assert.equal(blobMode({ headMode: undefined, diskMode: 0o100666, platform: 'win32' }), '100644');
+  assert.equal(blobMode({ headMode: '100755', diskMode: 0o100644, platform: 'linux' }), '100644');
+  assert.equal(blobMode({ headMode: undefined, diskMode: 0o100755, platform: 'linux' }), '100755');
+  assert.equal(blobMode({ headMode: '100755', diskMode: null, platform: 'linux' }), '100755');
 });

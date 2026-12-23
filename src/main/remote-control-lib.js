@@ -211,8 +211,17 @@ function enqueueControlOp(queue, op, maxPending, skippedUps) {
   return true;
 }
 
+// Which mouse buttons the ops run so far have left pressed. Call it just before each op.
+function trackHeldButtons(held, op) {
+  if (op.op === 'button-down') held.add(op.button);
+  else if (op.op === 'button-up') held.delete(op.button);
+}
+
+// The releases that let go of every held button, for when their own will never come.
+const releaseOps = (held) => [...held].map((button) => ({ op: 'button-up', button }));
+
 module.exports = {
   clampCaptureSize, clampFps, clampQuality, keyCandidates, normalizeMods,
-  toControlOps, normalizeCursor, clampRegion, regionSourceSize, cropRect, injectionSpace, enqueueControlOp,
+  toControlOps, normalizeCursor, clampRegion, regionSourceSize, cropRect, injectionSpace, enqueueControlOp, trackHeldButtons, releaseOps,
   MIN_CAP, MAX_CAP, DEFAULT_FPS, DEFAULT_QUALITY, MAX_TEXT,
 };

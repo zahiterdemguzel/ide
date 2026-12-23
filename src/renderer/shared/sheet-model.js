@@ -52,3 +52,20 @@ export function parseRange(s) {
     c2: Math.max(a.col, b.col), r2: Math.max(a.row, b.row),
   };
 }
+
+// Merge ranges after `n` rows ('r') or columns ('c') are inserted before `at`. A
+// merge the insertion lands inside grows to keep covering the same cells.
+export function mergesAfterInsert(merges, axis, at, n) {
+  const lo = axis + '1', hi = axis + '2';
+  return merges.map((m) => ({ ...m, [lo]: m[lo] >= at ? m[lo] + n : m[lo], [hi]: m[hi] >= at ? m[hi] + n : m[hi] }));
+}
+
+// Merge ranges after rows/columns `from`..`to` are deleted: later ones shift, ones
+// that overlap shrink, and ones left covering a single cell (or none) disappear.
+export function mergesAfterDelete(merges, axis, from, to) {
+  const lo = axis + '1', hi = axis + '2';
+  const removedBefore = (i) => Math.max(0, Math.min(i, to + 1) - from);
+  return merges
+    .map((m) => ({ ...m, [lo]: m[lo] - removedBefore(m[lo]), [hi]: m[hi] - removedBefore(m[hi] + 1) }))
+    .filter((m) => m.r2 >= m.r1 && m.c2 >= m.c1 && !(m.r1 === m.r2 && m.c1 === m.c2));
+}

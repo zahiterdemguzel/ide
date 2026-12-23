@@ -56,6 +56,18 @@ const deviceStore = {
   },
 };
 
+// Any window can revoke a phone, but the phone may be connected to another one, so
+// while remote access is on each window watches the shared store and drops the clients
+// whose device is no longer in it. An unreadable store says nothing about who was revoked.
+const DEVICE_STORE_POLL_MS = 2000;
+function dropRevokedDevices() {
+  let paired;
+  try { paired = new Set(JSON.parse(fs.readFileSync(devicesFile, 'utf8')).map((d) => d.id)); } catch { return; }
+  hub?.dropDevices((id) => !paired.has(id));
+}
+const watchDeviceStore = () => fs.watchFile(devicesFile, { interval: DEVICE_STORE_POLL_MS, persistent: false }, dropRevokedDevices);
+const unwatchDeviceStore = () => fs.unwatchFile(devicesFile, dropRevokedDevices);
+
 // The paired devices outlive the process, so the *service* they reach has to as
 // well: on/off and the relay room persist beside them (see remote-config-lib.js
 // for why the room can't be ephemeral).
@@ -231,6 +243,7 @@ async function enable() {
     log: (msg) => console.log(msg),
   });
   enabled = true;
+  watchDeviceStore();
   holdSystemAwake();
   push.setEnabled(true); // notifications are part of the service: off means silent
   // Now reachable, so say so: this is what puts this window in the list a phone
@@ -250,6 +263,7 @@ async function disable() {
   if (!enabled) return status();
   registry.remove();
   enabled = false;
+  unwatchDeviceStore();
   releaseSystemAwake();
   push.setEnabled(false);
   if (relay) relay.close();
@@ -359,10 +373,13 @@ ipcMain.handle('remote-devices', () =>
 
 ipcMain.handle('remote-revoke-device', (_e, id) => {
   deviceStore.save(deviceStore.load().filter((d) => d.id !== id));
+  hub?.dropDevices((deviceId) => deviceId === id);
   return true;
 });
 
-app.on('before-quit', () => {
+// 'will-quit', not 'before-quit': a quit cancelled at the unsaved-changes prompt must
+// not leave the running app with its phone connections torn down.
+app.on('will-quit', () => {
   // Drop out of the list before the socket goes: a phone must not be offered a window
   // that is on its way out. A window that is killed or crashes never reaches this, so
   // the reader prunes dead entries too (see instance-registry.js).

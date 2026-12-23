@@ -200,3 +200,25 @@ test('proxy passes websocket upgrades through (HMR)', async () => {
     await new Promise((r) => target.close(r));
   }
 });
+
+test('a dev server dying mid-body ends the response instead of leaving it open', async () => {
+  const target = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-length': '1000' });
+    res.write('partial');
+    setTimeout(() => res.destroy(), 30);
+  });
+  await new Promise((r) => target.listen(0, '127.0.0.1', r));
+  const proxy = await startPortForward({ targetPort: target.address().port, host: '127.0.0.1' });
+  try {
+    const complete = await new Promise((resolve, reject) => {
+      http.get({
+        host: '127.0.0.1', port: proxy.port, path: `/?_ideauth=${proxy.issueUrlToken()}`, headers: { 'x-ide-direct': '1' }, timeout: 3000,
+      }, (res) => {
+        res.resume();
+        res.on('error', () => {});
+        res.on('close', () => resolve(res.complete));
+      }).on('timeout', () => reject(new Error('response left open'))).on('error', reject);
+    });
+    assert.equal(complete, false);
+  } finally { await proxy.close(); target.close(); }
+});

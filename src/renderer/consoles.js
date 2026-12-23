@@ -1,5 +1,6 @@
 import { createTerminal, FitAddon, attachClipboard, trackTermTheme, untrackTermTheme, attachRenderer } from './shared/terminal.js';
 import { registerTerminalLinks } from './terminal-links.js';
+import { showError } from './shared/warn.js';
 import { sessionNameForWorktree, worktreeRootForPath } from './sessions.js';
 
 // --- git-pane consoles: multiple interactive shell terminals as tabs ---
@@ -226,12 +227,19 @@ async function createConsole(opts = {}) {
   // project root, so ordinary terminals look exactly as they always did.
   const treeRoot = worktreeRootForPath(opts.cwd || '');
   const tree = treeRoot ? (sessionNameForWorktree(treeRoot) || baseName(treeRoot)) : '';
-  const { id } = await window.api.termCreate({
+  const { id, error } = await window.api.termCreate({
     cols: term.cols, rows: term.rows,
     shell: opts.shell && opts.shell.path,
     command: opts.command, cwd: opts.cwd, env: opts.env,
     name, kind,
   });
+  if (error) {
+    untrackTermTheme(term);
+    term.dispose();
+    host.remove();
+    showError(error, `Can't open terminal "${name}"`, { mono: false });
+    return null;
+  }
   term.onData((d) => window.api.termInput(id, d));
 
   const tab = document.createElement('div');
@@ -299,11 +307,13 @@ export async function runSpecInConsole(spec) {
         c.term.reset();
         c.serverReady = serverReadyWatcher(spec);
         c.readyTail = '';
-        await window.api.termRestart({
+        const restarted = await window.api.termRestart({
           id, cols: c.term.cols, rows: c.term.rows,
           command: spec.command, cwd: spec.cwd, env: spec.env,
           name: spec.name, kind,
         });
+        // Main reported the tab as exited, which closes it.
+        if (restarted && restarted.error) { showError(restarted.error, `Can't run "${spec.name}"`, { mono: false }); return null; }
         reveal(id);
         return id;
       }
@@ -311,6 +321,7 @@ export async function runSpecInConsole(spec) {
   }
   const previous = activeConsole; // createConsole always selects the new tab
   const id = await createConsole({ command: spec.command, cwd: spec.cwd, env: spec.env, name: spec.name, kind });
+  if (!id) return null;
   const c = consoles.get(id);
   if (c) c.serverReady = serverReadyWatcher(spec);
   if (!wantsFocus(p) && previous && previous !== id && consoles.has(previous)) selectConsole(previous);

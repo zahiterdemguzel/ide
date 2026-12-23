@@ -19,6 +19,7 @@ const { killAllConsoles } = require('./consoles');
 const { cleanupGitTemps } = require('./git');
 const { installCrashLogging } = require('./crashlog');
 const { installQuitGuard } = require('./quit-guard');
+const { restrictBrowserPermissions } = require('./browser-permissions');
 
 // Requiring each subsystem registers its ipcMain handlers as a load side-effect.
 require('./repo');
@@ -116,6 +117,7 @@ app.commandLine.appendSwitch('enable-zero-copy');
 
 app.whenReady().then(() => {
   installCadcraftProtocol();
+  restrictBrowserPermissions('persist:browser');
   Menu.setApplicationMenu(null); // no native File/Edit/View menu — the in-app run toolbar replaces it
   startHookServer();
   createWindow();
@@ -134,8 +136,12 @@ app.on('window-all-closed', () => {
 
 // macOS keeps the app alive after the window closes; persist on the real quit too
 // so an active session that was never archived still survives the next launch.
-// Also tear the engine/proxy down here so nothing leaks on the darwin quit path.
-app.on('before-quit', () => {
+app.on('before-quit', () => persistSessions());
+
+// Teardown waits for 'will-quit': 'before-quit' fires before the windows close, so
+// the unsaved-changes prompt can still cancel the quit, and an app that keeps
+// running needs its hook server and proxies. Nothing can cancel once this fires.
+app.on('will-quit', () => {
   persistSessions();
   killAllConsoles();
   stopHookServer();

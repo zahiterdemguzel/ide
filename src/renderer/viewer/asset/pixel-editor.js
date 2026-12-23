@@ -1,4 +1,6 @@
 import { assetBtn } from './ui.js';
+import { unsavedGuard } from './unsaved.js';
+import { isTextEntry } from '../../shared/form-focus.js';
 import { PALETTE, hexToRgb, rgbToHex, shade } from './color.js';
 import { floodFill } from '../../shared/pixel-ops.js';
 import { refreshGit } from '../../git-pane.js';
@@ -41,9 +43,10 @@ export function renderPixelEditor(file, img, body, tools, registerCleanup) {
 
   // ponytail: 50-state ImageData ring — full-frame snapshots, fine for sub-200px art; switch to per-stroke diffs if memory bites.
   const undoStack = [], redoStack = [];
-  const pushUndo = () => { undoStack.push(ctx.getImageData(0, 0, w, h)); if (undoStack.length > 50) undoStack.shift(); redoStack.length = 0; };
-  const undo = () => { if (undoStack.length) { redoStack.push(ctx.getImageData(0, 0, w, h)); ctx.putImageData(undoStack.pop(), 0, 0); } };
-  const redo = () => { if (redoStack.length) { undoStack.push(ctx.getImageData(0, 0, w, h)); ctx.putImageData(redoStack.pop(), 0, 0); } };
+  let dirty = false, saving = false;
+  const pushUndo = () => { dirty = true; undoStack.push(ctx.getImageData(0, 0, w, h)); if (undoStack.length > 50) undoStack.shift(); redoStack.length = 0; };
+  const undo = () => { if (undoStack.length) { dirty = true; redoStack.push(ctx.getImageData(0, 0, w, h)); ctx.putImageData(undoStack.pop(), 0, 0); } };
+  const redo = () => { if (redoStack.length) { dirty = true; undoStack.push(ctx.getImageData(0, 0, w, h)); ctx.putImageData(redoStack.pop(), 0, 0); } };
 
   const coords = (e) => {
     const rect = canvas.getBoundingClientRect();
@@ -135,13 +138,13 @@ export function renderPixelEditor(file, img, body, tools, registerCleanup) {
   }, { passive: false });
 
   const keyHandler = (e) => {
-    if (!(e.ctrlKey || e.metaKey)) return;
+    if (!(e.ctrlKey || e.metaKey) || isTextEntry(document.activeElement)) return;
     const k = e.key.toLowerCase();
     if (k === 'z' && !e.shiftKey) { e.preventDefault(); undo(); }
     else if (k === 'y' || (k === 'z' && e.shiftKey)) { e.preventDefault(); redo(); }
   };
   document.addEventListener('keydown', keyHandler);
-  registerCleanup(() => document.removeEventListener('keydown', keyHandler));
+  registerCleanup(() => document.removeEventListener('keydown', keyHandler), ...unsavedGuard(() => dirty || saving));
 
   // --- controls (all live in the bottom panel, grouped into labeled sections) ---
 
@@ -228,7 +231,10 @@ export function renderPixelEditor(file, img, body, tools, registerCleanup) {
   saved.className = 'asset-pct';
   const saveBtn = assetBtn('Save', async () => {
     const base64 = canvas.toDataURL('image/png').split(',')[1];
+    saving = true; dirty = false;
     const r = await window.api.writeAsset(file, base64);
+    saving = false;
+    if (!r.ok) dirty = true;
     saved.textContent = r.ok ? 'Saved' : (r.error || 'Save failed');
     if (r.ok) refreshGit();
   });

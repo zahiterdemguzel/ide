@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluateFormula, isError } from '../src/renderer/shared/sheet-formula.js';
+import { evaluateFormula, tryFormula, isError } from '../src/renderer/shared/sheet-formula.js';
 import { parseA1 } from '../src/renderer/shared/sheet-model.js';
 
 // A tiny in-memory grid keyed by "col,row". Values can be literals or formulas
@@ -104,4 +104,26 @@ test('cycle is reported as #REF! by the caller contract', () => {
 test('empty / whitespace formula yields empty string', () => {
   assert.equal(evL('='), '');
   assert.equal(evL('=   '), '');
+});
+
+test('aggregates pass on an error cell; COUNT ignores it', () => {
+  const cells = { A1: 1, A2: '=1/0', A3: 3 };
+  assert.equal(evL('=SUM(A1:A3)', cells), '#DIV/0!');
+  assert.equal(evL('=AVERAGE(A1:A3)', cells), '#DIV/0!');
+  assert.equal(evL('=COUNT(A1:A3)', cells), 2);
+});
+
+test('RIGHT / MOD / ROUND edge cases match Excel', () => {
+  assert.equal(evL('=RIGHT("abc",5)'), 'abc');
+  assert.equal(evL('=MOD(-3,2)'), 1);
+  assert.equal(evL('=ROUND(-2.5,0)'), -3);
+  assert.equal(evL('=ROUND(1.005,2)'), 1.01);
+  assert.equal(evL('=ROUND(1234,-2)'), 1200);
+  assert.equal(evL('=ROUNDUP(1.1,2)'), 1.1);
+});
+
+test('tryFormula separates unsupported formulas from real errors', () => {
+  const ctx = { getCell: () => null };
+  for (const src of ['Data!A1+1', 'INDEX(A1,1)', 'SUM(A:A)', 'IFERROR(TODAY(),0)']) assert.equal(tryFormula(src, ctx).unsupported, true, src);
+  assert.deepEqual(tryFormula('1/0', ctx), { value: '#DIV/0!', unsupported: false });
 });

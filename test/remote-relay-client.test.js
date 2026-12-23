@@ -355,3 +355,31 @@ test('wake() redials and the desktop is reachable again', async () => {
     after.ws.close();
   } finally { await desktop.close(); await relay.close(); }
 });
+
+// The machine can wake while the old socket is mid-close. Its late close event used to
+// be taken for the new socket's, so the two kept replacing each other forever.
+test('wake() during a close leaves exactly one connection', async () => {
+  const { WebSocketServer } = require('ws');
+  const server = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise((r) => server.on('listening', r));
+  const dialed = [];
+  server.on('connection', (ws) => {
+    dialed.push(ws);
+    if (dialed.length === 1) { ws._socket.pause(); ws.close(4001, 'replaced'); } // leaves the client mid-close
+  });
+  const hub = createHub({ invoke: async () => null, deviceStore: { load: () => [], save() {} } });
+  const client = startRelayClient({ relayUrl: `http://127.0.0.1:${server.address().port}`, room: 'room-race', instance: 'w', hub });
+  try {
+    await settle();
+    client.wake();
+    await settle();
+    dialed[0].terminate(); // the old socket's close lands after its replacement is up
+    await new Promise((r) => setTimeout(r, 1500)); // past the first backoff
+    assert.equal(dialed.length, 2);
+    assert.equal(client.connected(), true);
+  } finally {
+    client.close();
+    for (const ws of server.clients) ws.terminate();
+    await new Promise((r) => server.close(r));
+  }
+});

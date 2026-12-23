@@ -124,6 +124,15 @@ function textInput(value, placeholderKey) {
   return input;
 }
 
+// An <input> silently drops line breaks, so a multi-line value gets a textarea.
+function descriptionInput(value) {
+  if (!value?.includes('\n')) return textInput(value, 'agents.description.placeholder');
+  const area = element('textarea', 'agent-instructions');
+  area.rows = 4;
+  area.value = value;
+  return area;
+}
+
 // A dropdown of fixed values plus a blank "default" entry; a value the file already
 // holds that isn't in the list (a full model id) stays selectable.
 function selectOf(values, current, blankLabel) {
@@ -140,7 +149,7 @@ function toolPicker(selectedTools) {
   const wrap = element('div', 'agent-tools');
   const input = textInput(selectedTools.join(', '), 'agents.tools.placeholder');
   const chips = element('div', 'agent-chips');
-  const currentTools = () => input.value.split(',').map((tool) => tool.trim()).filter(Boolean);
+  const currentTools = () => input.value.split(/,(?![^()]*\))/).map((tool) => tool.trim()).filter(Boolean);
   const syncChips = () => {
     const active = currentTools();
     chips.querySelectorAll('.agent-chip').forEach((chip) => chip.classList.toggle('active', active.includes(chip.textContent)));
@@ -164,7 +173,7 @@ function toolPicker(selectedTools) {
 function buildForm(agent) {
   const isClaude = agent.provider === 'claude';
   const name = textInput(agent.name, isClaude ? 'agents.name.placeholderClaude' : 'agents.name.placeholderCodex');
-  const description = textInput(agent.description, 'agents.description.placeholder');
+  const description = descriptionInput(agent.description);
   const model = isClaude
     ? selectOf(CLAUDE_MODELS, agent.model, t('agents.default'))
     : textInput(agent.model, 'agents.model.placeholderCodex');
@@ -207,6 +216,7 @@ function buildForm(agent) {
     description: description.value.trim(),
     model: model.value.trim(),
     tools: readTools(),
+    noTools: agent.noTools,
     color: color ? color.value : '',
     effort: effort ? effort.value : '',
     sandbox: sandbox ? sandbox.value : '',

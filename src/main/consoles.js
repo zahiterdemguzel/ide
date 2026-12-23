@@ -169,6 +169,7 @@ function spawnConsole(id, { cols, rows, shell, args, command, cwd, env, name, ki
   const shPath = shell || availableShells()[0].path;
   let p;
   try {
+    if (cwd && !fs.existsSync(cwd)) throw new Error(`Folder not found: ${cwd}`);
     p = pty.spawn(shPath, args || [], {
       name: PTY_TERM_NAME,
       cols: cols || 80,
@@ -183,13 +184,13 @@ function spawnConsole(id, { cols, rows, shell, args, command, cwd, env, name, ki
     });
   } catch (e) {
     // A bad shell path / cwd / winpty hiccup must never take the app down: report the
-    // tab as exited (the renderer reopens a default shell) and bail out of this spawn.
+    // tab as exited and hand the reason back to the caller.
     console.error('[console] spawn failed', e);
     consoles.delete(id);
     syncKeepAwake();
     sendToRenderer('term-exit', { id });
     broadcastTerminals();
-    return null;
+    return { error: e.message };
   }
   // The renderer names the tab; main just records what it was told, so the two
   // never disagree about what a terminal is called. A restart reuses the id but
@@ -234,13 +235,14 @@ function spawnConsole(id, { cols, rows, shell, args, command, cwd, env, name, ki
     broadcastTerminals();
   });
   if (command) setTimeout(sendCommand, 2000);
-  return p;
+  return {};
 }
 
 bridge.handle('term-shells', () => availableShells());
 bridge.handle('term-create', (_e, opts = {}) => {
   const id = crypto.randomUUID();
-  spawnConsole(id, opts);
+  const { error } = spawnConsole(id, opts);
+  if (error) return { error };
   broadcastTerminals();
   return { id };
 });
@@ -249,7 +251,8 @@ bridge.handle('term-create', (_e, opts = {}) => {
 bridge.handle('term-restart', (_e, opts = {}) => {
   const old = consoles.get(opts.id);
   if (old) { consoles.delete(opts.id); syncKeepAwake(); try { old.pty.kill(); } catch { /* already gone */ } }
-  spawnConsole(opts.id, { ...opts, name: opts.name || (old && old.name), kind: opts.kind || (old && old.kind) });
+  const { error } = spawnConsole(opts.id, { ...opts, name: opts.name || (old && old.name), kind: opts.kind || (old && old.kind) });
+  if (error) return { ok: false, error };
   broadcastTerminals();
   return { ok: true };
 });

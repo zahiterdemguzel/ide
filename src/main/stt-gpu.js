@@ -51,10 +51,13 @@ function createGpuEngine({ binary, model }) {
   let port = null;
   let starting = null;
   let stderrTail = '';
+  let stops = 0; // tells a launch still picking its port that it was stopped meanwhile
 
   function launch() {
+    const stopsAtLaunch = stops;
     return new Promise((resolve, reject) => {
       freePort().then((picked) => {
+        if (stops !== stopsAtLaunch) throw new Error('the GPU speech engine was stopped');
         port = picked;
         const proc = spawn(binary, whisperServerArgs({ model, port }), { stdio: ['ignore', 'ignore', 'pipe'] });
         child = proc;
@@ -68,7 +71,7 @@ function createGpuEngine({ binary, model }) {
         proc.once('error', (err) => failed(err.message));
         proc.once('exit', (code, signal) => failed(signal || `exit ${code}`));
         waitUntilServing(port, () => !exited).then(() => { if (!exited) resolve(); }, reject);
-      }, reject);
+      }).catch(reject);
     });
   }
 
@@ -76,7 +79,11 @@ function createGpuEngine({ binary, model }) {
   function start() {
     if (child && !starting) return Promise.resolve();
     if (!starting) {
-      starting = launch().then(() => { starting = null; }, (err) => { stop(); throw err; });
+      const attempt = launch().then(
+        () => { if (starting === attempt) starting = null; },
+        (err) => { if (starting === attempt) stop(); throw err; },
+      );
+      starting = attempt;
     }
     return starting;
   }
@@ -118,6 +125,7 @@ function createGpuEngine({ binary, model }) {
   }
 
   function stop() {
+    stops += 1;
     const proc = child;
     child = null;
     starting = null;

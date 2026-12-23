@@ -188,7 +188,11 @@ function contentBlocks(content, cwd) {
   return out;
 }
 
-const createState = () => ({ msgs: [], tools: new Map(), partial: '' });
+const createState = () => ({ msgs: [], tools: new Map(), partial: '', nextId: 0 });
+
+// The id of a message whose entry names none. Counted, not derived from the retained
+// window's size: that stops growing at MAX_MESSAGES, and clients upsert by id.
+const ownId = (state) => `cx-${state.nextId++}`;
 
 // ---- Codex rollout format --------------------------------------------------
 // A Codex session's transcript (`~/.codex/sessions/**/rollout-*.jsonl`, named by
@@ -277,7 +281,7 @@ function codexToolTitle(name, input) {
 const codexResultStatus = (output) => (/^Exit code: (?!0\b)\d/.test(String(output || '')) ? 'error' : 'ok');
 
 function pushCodexMessage(state, role, ts, blocks, uuid) {
-  const out = { uuid: uuid || `cx-${state.msgs.length}-${state.tools.size}`, role, ts: ts || '', blocks };
+  const out = { uuid: uuid || ownId(state), role, ts: ts || '', blocks };
   state.msgs.push(out);
   for (const b of blocks) if (b.t === 'tool' && b.id) state.tools.set(b.id, { msg: out, block: b });
   trim(state);
@@ -439,7 +443,7 @@ function applyEntry(state, e) {
   const blocks = contentBlocks(msg.content, e.cwd);
   if (!blocks.length) return null;
   const out = {
-    uuid: String(e.uuid || `${state.msgs.length}`),
+    uuid: String(e.uuid || ownId(state)),
     role: e.type,
     ts: e.timestamp || '',
     blocks,

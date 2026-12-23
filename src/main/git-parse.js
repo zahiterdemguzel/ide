@@ -6,6 +6,20 @@
 // Unmerged index states from `git status --porcelain` (both columns set).
 const CONFLICT = new Set(['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU']);
 
+// A path as porcelain prints it -> the real path. Git wraps a name in double quotes
+// with C escapes when it holds a quote, backslash or control character, and v1 also
+// for a plain space, even with core.quotePath=false.
+const C_ESCAPES = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, '\\': 92 };
+function unquotePath(raw) {
+  if (raw.length < 2 || !raw.startsWith('"') || !raw.endsWith('"')) return raw;
+  const parts = raw.slice(1, -1).split(/(\\[0-7]{3}|\\.)/).filter(Boolean).map((part) => {
+    if (part[0] !== '\\') return Buffer.from(part);
+    const escape = part.slice(1);
+    return Buffer.from([escape.length === 3 ? parseInt(escape, 8) : C_ESCAPES[escape]]);
+  });
+  return Buffer.concat(parts).toString('utf8');
+}
+
 // Parse `git status --porcelain=v1 --untracked-files=all` stdout into staged,
 // unstaged, and conflicts lists. Unmerged (conflicted) entries have both columns
 // set in one of the CONFLICT pairs; they must NOT go into staged/unstaged — the
@@ -18,7 +32,12 @@ function parsePorcelain(stdout) {
     if (!line || line.startsWith('## ')) continue; // `--branch` header (parseStatusBranch)
     const x = line[0], y = line[1];
     let file = line.slice(3);
-    if (file.includes(' -> ')) file = file.split(' -> ')[1]; // rename
+    // Only a rename/copy has two paths; a space inside either one means it is quoted.
+    if (/[RC]/.test(x + y)) {
+      const pair = /^("(?:[^"\\]|\\.)*"|.*?) -> (.+)$/.exec(file);
+      if (pair) file = pair[2];
+    }
+    file = unquotePath(file);
     if (CONFLICT.has(x + y)) { conflicts.push({ status: x + y, file }); continue; }
     if (x !== ' ' && x !== '?') staged.push({ status: x, file });
     if (y !== ' ') unstaged.push({ status: y === '?' ? '?' : y, file });
@@ -93,22 +112,22 @@ function parsePorcelainV2(stdout) {
     const kind = line[0];
     if (kind === '1') {
       const x = line[2], y = line[3];
-      const file = afterSpaces(line, 8);
+      const file = unquotePath(afterSpaces(line, 8));
       if (x !== '.') staged.push({ status: x, file });
       if (y !== '.') unstaged.push({ status: y, file });
     } else if (kind === '2') {
       const x = line[2], y = line[3];
       const rest = afterSpaces(line, 9);
       const tab = rest.indexOf('\t');
-      const file = tab >= 0 ? rest.slice(0, tab) : rest;
+      const file = unquotePath(tab >= 0 ? rest.slice(0, tab) : rest);
       if (x !== '.') staged.push({ status: x, file });
       if (y !== '.') unstaged.push({ status: y, file });
     } else if (kind === 'u') {
       const xy = line.slice(2, 4);
-      const file = afterSpaces(line, 10);
+      const file = unquotePath(afterSpaces(line, 10));
       conflicts.push({ status: xy, file });
     } else if (kind === '?') {
-      unstaged.push({ status: '?', file: line.slice(2) });
+      unstaged.push({ status: '?', file: unquotePath(line.slice(2)) });
     }
   }
   if (unborn) branch = '';
@@ -174,18 +193,27 @@ function pageCommits(commits, skip, limit) {
   };
 }
 
-// Parse `git stash list --pretty=format:%gd%x1f%s%x1f%cr` stdout. Fields are
+// Parse `git stash list --pretty=format:%gd%x1f%s%x1f%cr%x1f%H` stdout. Fields are
 // unit-separator (\x1f) delimited, one stash per line. `%gd` is the selector
 // (stash@{N}) used to apply/pop/drop a specific stash; `%s` is its message (git's
 // default "WIP on <branch>: …" unless the user named it); `%cr` a relative date.
+// `%H` is the stash's identity: a selector is only a position, and moves on every push.
 function parseStashList(stdout) {
   const stashes = [];
   for (const line of stdout.split('\n')) {
     if (!line) continue;
-    const [ref, message, relDate] = line.split('\x1f');
-    stashes.push({ ref, message, relDate });
+    const [ref, message, relDate, hash] = line.split('\x1f');
+    stashes.push({ ref, message, relDate, hash });
   }
   return stashes;
+}
+
+// The index mode for a file being committed. The disk's executable bit is the truth
+// where the filesystem has one; on Windows (and for a file that is gone) the mode
+// already committed at HEAD is kept, so a script stays executable.
+function blobMode({ headMode, diskMode, platform }) {
+  if (platform !== 'win32' && diskMode != null) return diskMode & 0o100 ? '100755' : '100644';
+  return headMode === '100755' ? '100755' : '100644';
 }
 
 // Sum `git diff --numstat` output into a per-diff total. Each line is
@@ -394,4 +422,4 @@ function reconcileSmartCommitPlan(rawCommits, files) {
   return commits;
 }
 
-module.exports = { reconcileSmartCommitPlan, parseBlamePorcelain, ignorePattern, appendIgnoreLine, CONFLICT, parsePorcelain, parsePorcelainV2, parseStatusBranch, parseLog, markPushed, markIncoming, filterCommits, pageCommits, parseStashList, sumNumstat, pullNeedsMerge, pullBlockedByLocalChanges, isIndexLockError, autoResolveStrategy, pushNeedsMerge, mergeHitConflicts, parseBranches, orderBranchesByUsage, firstUrl };
+module.exports = { unquotePath, blobMode, reconcileSmartCommitPlan, parseBlamePorcelain, ignorePattern, appendIgnoreLine, CONFLICT, parsePorcelain, parsePorcelainV2, parseStatusBranch, parseLog, markPushed, markIncoming, filterCommits, pageCommits, parseStashList, sumNumstat, pullNeedsMerge, pullBlockedByLocalChanges, isIndexLockError, autoResolveStrategy, pushNeedsMerge, mergeHitConflicts, parseBranches, orderBranchesByUsage, firstUrl };

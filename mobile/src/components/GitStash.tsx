@@ -17,7 +17,9 @@ import { Sheet } from './GitSheets';
 import { Button, EmptyState, ErrorState, IconButton, LoadingState } from './ui';
 import { color, font } from '../theme';
 
-type Stash = { ref: string; message: string; relDate: string };
+type Stash = { ref: string; hash?: string; message: string; relDate: string };
+// The hash lets main refuse if the list shifted; an older desktop sends none and takes a bare ref.
+const stashTarget = (s: Stash) => (s.hash ? { ref: s.ref, hash: s.hash } : s.ref);
 type Res = { ok: boolean; stdout?: string; stderr?: string };
 
 export default function StashSheet({ open, onClose, onChanged }: {
@@ -58,7 +60,7 @@ export default function StashSheet({ open, onClose, onChanged }: {
     if (!viewing || !conn) return;
     let cancelled = false;
     setPatchState('loading');
-    conn.req<Res>('git-stash-show', viewing.ref)
+    conn.req<Res>('git-stash-show', viewing.hash || viewing.ref)
       .then((r) => {
         if (cancelled) return;
         if (r?.ok) { setPatch(r.stdout || ''); setPatchState('ready'); }
@@ -94,15 +96,15 @@ export default function StashSheet({ open, onClose, onChanged }: {
     onChanged();
   };
 
-  const apply = (s: Stash) => run('Apply stash', `Applied ${s.ref}`, () => conn!.req<Res>('git-stash-apply', s.ref));
-  const pop = (s: Stash) => run('Pop stash', `Popped ${s.ref}`, () => conn!.req<Res>('git-stash-pop', s.ref));
+  const apply = (s: Stash) => run('Apply stash', `Applied ${s.ref}`, () => conn!.req<Res>('git-stash-apply', stashTarget(s)));
+  const pop = (s: Stash) => run('Pop stash', `Popped ${s.ref}`, () => conn!.req<Res>('git-stash-pop', stashTarget(s)));
   const drop = async (s: Stash) => {
     const ok = await confirmAction({
       title: 'Drop this stash?',
       message: `“${s.message}” is deleted without being applied. This can't be undone.`,
       confirmLabel: 'Drop',
     });
-    if (ok) run('Drop stash', `Dropped ${s.ref}`, () => conn!.req<Res>('git-stash-drop', s.ref));
+    if (ok) run('Drop stash', `Dropped ${s.ref}`, () => conn!.req<Res>('git-stash-drop', stashTarget(s)));
   };
 
   if (viewing) {

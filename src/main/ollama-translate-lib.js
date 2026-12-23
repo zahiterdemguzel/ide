@@ -55,6 +55,9 @@ function anthropicMessagesToOllama(messages) {
       else if (b.type === 'tool_use') toolCalls.push({ function: { name: b.name, arguments: b.input || {} } });
       else if (b.type === 'tool_result') toolResults.push({ role: 'tool', content: textFromBlocks(b.content) });
     }
+    // Results first: they answer the assistant turn just before, and text typed
+    // along with them comes after.
+    for (const tr of toolResults) out.push(tr);
     if (m.role === 'assistant') {
       const msg = { role: 'assistant', content: text };
       if (toolCalls.length) msg.tool_calls = toolCalls;
@@ -62,7 +65,6 @@ function anthropicMessagesToOllama(messages) {
     } else if (text || !toolResults.length) {
       out.push({ role: m.role, content: text });
     }
-    for (const tr of toolResults) out.push(tr);
   }
   return out;
 }
@@ -73,7 +75,7 @@ function anthropicToOllama(req = {}) {
   if (sys) messages.push({ role: 'system', content: sys });
   messages.push(...anthropicMessagesToOllama(req.messages));
 
-  const body = { model: req.model, messages, stream: req.stream !== false };
+  const body = { model: req.model, messages, stream: req.stream === true };
 
   if (Array.isArray(req.tools) && req.tools.length) {
     body.tools = req.tools.map((t) => ({

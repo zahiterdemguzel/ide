@@ -6,8 +6,10 @@ import { renderVideo } from './video.js';
 import { renderZoom } from './zoom.js';
 import { renderPixelEditor } from './pixel-editor.js';
 import { renderImageAdjust, canAdjust } from './image-adjust.js';
+import { isAnimatedWebp } from '../../shared/adjust-ops.js';
 import { renderIcoView } from './ico-view.js';
 import { assetBtn } from './ui.js';
+import { forwardGuard } from './unsaved.js';
 
 // --- asset view: image zoom / pixel editor / audio waveform / 3D model ---
 // Dispatches by file type. Peer overlays / session terminals are hidden by the
@@ -186,7 +188,7 @@ export async function showAsset(file, ext) {
     img.onload = img.onerror = null;
     if (session !== active) return;
     if (ext === 'png' && img.naturalWidth < 200 && img.naturalHeight < 200) renderPixelEditor(file, img, assetBody, assetTools, registerCleanup);
-    else renderImage(file, img, ext, assetBody, assetTools, registerCleanup);
+    else renderImage(file, img, ext, canAdjust(ext) && !isAnimatedWebp(r.base64), assetBody, assetTools, registerCleanup);
   };
   img.onerror = () => {
     img.onload = img.onerror = null;
@@ -201,22 +203,23 @@ export async function showAsset(file, ext) {
 // of header buttons (`.asset-view-tools`), kept separate from the shared
 // "Open externally" button so toggling doesn't wipe it. `registerCleanup` tears
 // down whichever sub-view is active when the asset view closes.
-function renderImage(file, img, ext, body, tools, registerCleanup) {
+function renderImage(file, img, ext, adjustable, body, tools, registerCleanup) {
   const viewTools = document.createElement('span');
   viewTools.className = 'asset-view-tools';
   tools.insertBefore(viewTools, tools.firstChild);
 
-  let subCleanup = null;
-  const registerSub = (fn) => { subCleanup = fn; };
+  let subCleanup = null, subGuard = null;
+  const registerSub = (fn, ...guard) => { subCleanup = fn; subGuard = guard; };
   const clear = () => {
     if (subCleanup) { subCleanup(); subCleanup = null; }
+    subGuard = null;
     viewTools.innerHTML = '';
     body.innerHTML = '';
   };
-  const showZoom = () => { clear(); renderZoom(img, body, viewTools, registerSub, canAdjust(ext) ? showAdjust : null); };
-  const showAdjust = () => { clear(); renderImageAdjust(file, img, ext, body, viewTools, registerSub, showZoom); };
+  const showZoom = () => { clear(); renderZoom(img, body, viewTools, registerSub, adjustable ? showAdjust : null); };
+  const showAdjust = () => { clear(); renderImageAdjust(file, img, ext, body, viewTools, registerSub, showZoom, (applied) => { img = applied; }); };
 
-  registerCleanup(() => { if (subCleanup) subCleanup(); });
+  registerCleanup(() => { if (subCleanup) subCleanup(); }, ...forwardGuard(() => subGuard));
   showZoom();
 }
 
@@ -235,14 +238,16 @@ function renderModelCoordinator(file, base64, ext, body, tools, registerCleanup)
 
   let disposed = false;
   let gen = 0;
-  let subCleanup = null;
-  const makeRegisterSub = (myGen) => (fn) => {
+  let subCleanup = null, subGuard = null;
+  const makeRegisterSub = (myGen) => (fn, ...guard) => {
     if (disposed || myGen !== gen) { fn(); return; }
     subCleanup = fn;
+    subGuard = guard;
   };
   const clear = () => {
     gen++;
     if (subCleanup) { subCleanup(); subCleanup = null; }
+    subGuard = null;
     viewTools.innerHTML = '';
     body.innerHTML = '';
   };
@@ -282,7 +287,7 @@ function renderModelCoordinator(file, base64, ext, body, tools, registerCleanup)
     gen++;
     if (subCleanup) { subCleanup(); subCleanup = null; }
     tools.classList.remove('asset-edit-mode');
-  });
+  }, ...forwardGuard(() => subGuard));
   showView();
 }
 
@@ -300,14 +305,16 @@ function renderSceneCoordinator(file, body, tools, registerCleanup) {
 
   let disposed = false;
   let gen = 0;
-  let subCleanup = null;
-  const makeRegisterSub = (myGen) => (fn) => {
+  let subCleanup = null, subGuard = null;
+  const makeRegisterSub = (myGen) => (fn, ...guard) => {
     if (disposed || myGen !== gen) { fn(); return; }
     subCleanup = fn;
+    subGuard = guard;
   };
   const clear = () => {
     gen++;
     if (subCleanup) { subCleanup(); subCleanup = null; }
+    subGuard = null;
     viewTools.innerHTML = '';
     body.innerHTML = '';
   };
@@ -315,7 +322,7 @@ function renderSceneCoordinator(file, body, tools, registerCleanup) {
     disposed = true;
     gen++;
     if (subCleanup) { subCleanup(); subCleanup = null; }
-  });
+  }, ...forwardGuard(() => subGuard));
 
   (async () => {
     let text;
@@ -386,14 +393,16 @@ function renderPdfCoordinator(file, base64, ext, body, tools, registerCleanup) {
 
   let disposed = false;
   let gen = 0;
-  let subCleanup = null;
-  const makeRegisterSub = (myGen) => (fn) => {
+  let subCleanup = null, subGuard = null;
+  const makeRegisterSub = (myGen) => (fn, ...guard) => {
     if (disposed || myGen !== gen) { fn(); return; }
     subCleanup = fn;
+    subGuard = guard;
   };
   const clear = () => {
     gen++;
     if (subCleanup) { subCleanup(); subCleanup = null; }
+    subGuard = null;
     viewTools.innerHTML = '';
     body.innerHTML = '';
   };
@@ -434,7 +443,7 @@ function renderPdfCoordinator(file, base64, ext, body, tools, registerCleanup) {
     gen++;
     if (subCleanup) { subCleanup(); subCleanup = null; }
     tools.classList.remove('asset-edit-mode');
-  });
+  }, ...forwardGuard(() => subGuard));
   showView();
 }
 
@@ -450,14 +459,16 @@ function renderVectorCoordinator(file, base64, ext, body, tools, registerCleanup
 
   let disposed = false;
   let gen = 0;
-  let subCleanup = null;
-  const makeRegisterSub = (myGen) => (fn) => {
+  let subCleanup = null, subGuard = null;
+  const makeRegisterSub = (myGen) => (fn, ...guard) => {
     if (disposed || myGen !== gen) { fn(); return; }
     subCleanup = fn;
+    subGuard = guard;
   };
   const clear = () => {
     gen++;
     if (subCleanup) { subCleanup(); subCleanup = null; }
+    subGuard = null;
     viewTools.innerHTML = '';
     body.innerHTML = '';
   };
@@ -495,6 +506,6 @@ function renderVectorCoordinator(file, base64, ext, body, tools, registerCleanup
     gen++;
     if (subCleanup) { subCleanup(); subCleanup = null; }
     tools.classList.remove('asset-edit-mode');
-  });
+  }, ...forwardGuard(() => subGuard));
   showView();
 }

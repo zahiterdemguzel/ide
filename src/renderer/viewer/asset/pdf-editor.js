@@ -1,4 +1,6 @@
 import { assetBtn } from './ui.js';
+import { unsavedGuard } from './unsaved.js';
+import { isFormField } from '../../shared/form-focus.js';
 import { openPdf, renderPageCanvas } from './pdf-doc.js';
 import { base64ToArrayBuffer, arrayBufferToBase64 } from '../../shared/base64.js';
 import { makePages, rotatePage, deletePage, movePage, isIdentity } from '../../shared/pdf-ops.js';
@@ -17,6 +19,8 @@ export async function renderPdfEditor(file, base64, body, tools, registerSub, on
   let destroyed = false;
   let doc = null;
   let onKey = null;
+  let isDirty = () => false; // nothing to lose until the pages are loaded
+  const [shouldClose, needsUnloadWarning] = unsavedGuard(() => isDirty());
   const thumbs = [];
 
   registerSub(() => {
@@ -25,7 +29,7 @@ export async function renderPdfEditor(file, base64, body, tools, registerSub, on
     if (doc) { doc.destroy(); doc = null; }
     for (const c of thumbs) { c.width = 0; c.height = 0; }
     thumbs.length = 0;
-  });
+  }, shouldClose, needsUnloadWarning);
 
   const loaded = await openPdf(base64);
   if (destroyed) { loaded.destroy(); return; }
@@ -47,6 +51,7 @@ export async function renderPdfEditor(file, base64, body, tools, registerSub, on
   if (destroyed) return;
 
   let pages = makePages(pageCount);
+  isDirty = () => !isIdentity(pages, pageCount);
   let selected = 0;
   const undoStack = [];
   const redoStack = [];
@@ -63,7 +68,7 @@ export async function renderPdfEditor(file, base64, body, tools, registerSub, on
   rotR.title = 'Rotate the selected page 90° clockwise';
   const del = assetBtn('Delete', () => apply(deletePage(pages, selected)));
   del.title = 'Delete the selected page';
-  const back = assetBtn('Done', () => onSaved(base64));
+  const back = assetBtn('Done', () => { if (shouldClose()) onSaved(base64); });
   back.title = 'Back to the PDF preview';
   tools.append(rotL, rotR, del, saveBtn, back);
 
@@ -101,14 +106,14 @@ export async function renderPdfEditor(file, base64, body, tools, registerSub, on
       };
       grid.appendChild(card);
     });
-    const dirty = !isIdentity(pages, pageCount);
+    const dirty = isDirty();
     saveBtn.disabled = !dirty;
     saveBtn.textContent = dirty ? 'Save •' : 'Save';
     del.disabled = pages.length <= 1;
   }
 
   async function save() {
-    if (isIdentity(pages, pageCount)) return;
+    if (!isDirty()) return;
     saveBtn.disabled = true;
     saveBtn.textContent = 'Saving…';
     try {
@@ -140,6 +145,7 @@ export async function renderPdfEditor(file, base64, body, tools, registerSub, on
   onKey = (e) => {
     const mod = e.ctrlKey || e.metaKey;
     if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); save(); }
+    else if (isFormField(document.activeElement)) return;
     else if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); undo(); }
     else if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); }
     else if (e.key === 'Delete') { e.preventDefault(); apply(deletePage(pages, selected)); }

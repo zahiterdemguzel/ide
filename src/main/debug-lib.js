@@ -1,4 +1,5 @@
 const path = require('path');
+const { shellFor, commandLine } = require('./shell-quote');
 
 // --- Debugger (Debug Adapter Protocol) — the Electron-free half ---
 // The IDE drives real debug adapters over DAP, the protocol VS Code speaks to
@@ -168,15 +169,9 @@ function compareVersions(a, b) {
 // ── runInTerminal ───────────────────────────────────────────────────────────
 // debugpy asks the client to start the debuggee in a terminal (`runInTerminal`)
 // with an argv array. Our terminals are interactive shells we type a line into,
-// so the argv must be quoted for that shell: POSIX single quotes, or PowerShell
-// single quotes plus the `&` call operator (a quoted first word is a string,
-// not a command, without it).
+// so the argv must be quoted for that shell.
 function shellCommandLine(argv, platform) {
-  if (platform === 'win32') {
-    const quoted = argv.map((a) => (/^[\w./:\\=-]+$/.test(a) ? a : `'${String(a).replace(/'/g, "''")}'`));
-    return (quoted[0] && quoted[0].startsWith("'") ? '& ' : '') + quoted.join(' ');
-  }
-  return argv.map((a) => (/^[\w./:=@%+,-]+$/.test(a) ? a : `'${String(a).replace(/'/g, "'\\''")}'`)).join(' ');
+  return argv.length ? commandLine(argv, shellFor(platform)) : '';
 }
 
 // runInTerminal's env maps a name to null to mean "unset it". Our terminal spawn

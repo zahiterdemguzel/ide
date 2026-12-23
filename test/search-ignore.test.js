@@ -1,6 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { IGNORED_DIRS, shouldSkipDir, GREP_EXCLUDE_PATHSPECS } = require('../src/main/search-ignore');
+const { IGNORED_DIRS, shouldSkipDir, isReportedChange, GREP_EXCLUDE_PATHSPECS } = require('../src/main/search-ignore');
 
 test('shouldSkipDir: skips dependency/build dirs across ecosystems', () => {
   for (const name of ['node_modules', 'venv', '.venv', '__pycache__', 'target', 'dist', 'build', '.git']) {
@@ -37,4 +37,12 @@ test('GREP_EXCLUDE_PATHSPECS: one exclude pathspec per named dir, no positive pa
   assert.equal(GREP_EXCLUDE_PATHSPECS.length, IGNORED_DIRS.size);
   assert.ok(GREP_EXCLUDE_PATHSPECS.includes(':(exclude,glob)**/node_modules/**'));
   assert.ok(GREP_EXCLUDE_PATHSPECS.every((p) => p.startsWith(':(exclude,glob)**/')));
+});
+
+test('isReportedChange: skipped folders stay quiet except for files open in the editor', () => {
+  const open = new Set(['.claude/memory/a.md']);
+  assert.equal(isReportedChange('src/a.js', open), true);
+  assert.equal(isReportedChange('build/out.js', open), false);
+  assert.equal(isReportedChange('.claude/memory/a.md', open), true);
+  assert.equal(isReportedChange('.claude/memory/b.md', open), false);
 });

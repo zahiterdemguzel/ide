@@ -274,3 +274,15 @@ test('isTranscriptTurnInterrupted detects Codex turn_aborted in the current turn
   ].join('\n');
   assert.equal(isTranscriptTurnInterrupted(nextTurnDone, 'codex'), false);
 });
+
+test('generated ids stay unique once the message window is full', () => {
+  const entry = (i) => line({ timestamp: 't', type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: `m${i}` }] } });
+  const state = createState();
+  const seen = new Set();
+  for (let i = 0; i < 450; i += 1) {
+    feed(state, entry(i));
+    seen.add(state.msgs[state.msgs.length - 1].uuid);
+  }
+  assert.ok(state.msgs.length < 450);
+  assert.equal(seen.size, 450);
+});

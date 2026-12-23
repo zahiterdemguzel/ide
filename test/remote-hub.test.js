@@ -353,3 +353,34 @@ test('hub accepts already-parsed objects in handle() and passes pre-serialized j
   assert.equal(ev1.json, JSON.stringify(ev1.msg));
   assert.strictEqual(ev1.json, ev2.json);
 });
+
+test('dropDevices ends a revoked device at once and leaves the others', async () => {
+  const calls = [];
+  const { hub } = makeHub(async (kind, ch) => { calls.push(ch); return null; });
+  const revoked = connect(hub);
+  const kept = connect(hub);
+  await revoked.next();
+  await kept.next();
+  revoked.send({ t: 'pair', pairToken: hub.pairing.issue(), deviceName: 'Lost' });
+  const { deviceId } = await revoked.next();
+  kept.send({ t: 'pair', pairToken: hub.pairing.issue(), deviceName: 'Mine' });
+  await kept.next();
+
+  hub.dropDevices((id) => id === deviceId);
+  assert.equal((await revoked.next()).t, 'auth-err');
+  assert.equal(hub.clientCount(), 1);
+
+  revoked.send({ t: 'req', id: 1, ch: 'get-recent-folders' });
+  assert.deepEqual(calls, []);
+  kept.send({ t: 'req', id: 2, ch: 'get-recent-folders' });
+  assert.equal((await kept.next()).ok, true);
+});
+
+test('dropDevices tells the transport, so a direct link can close', async () => {
+  const { hub } = makeHub();
+  let dropped = 0;
+  const c = hub.connect(() => {}, { onDropped: () => { dropped += 1; } });
+  await c.handle({ t: 'pair', pairToken: hub.pairing.issue(), deviceName: 'A' });
+  hub.dropDevices(() => true);
+  assert.equal(dropped, 1);
+});

@@ -1,4 +1,5 @@
 import { assetBtn } from './ui.js';
+import { unsavedGuard } from './unsaved.js';
 import { ADJUSTMENTS, DEFAULTS, isNeutral, applyAdjustments } from '../../shared/adjust-ops.js';
 import { refreshGit } from '../../git-pane.js';
 
@@ -12,8 +13,10 @@ export const canAdjust = (ext) => Boolean(ENCODE[ext]);
 // (brightness/contrast/saturation/exposure/vibrance/temperature/tint). Every
 // change re-renders the preview live; Apply bakes it back into the file. Mirrors
 // the pixel editor's layout (scroll viewport + bottom control panel) so the two
-// image views read consistently. `onDone` returns to the plain zoom view.
-export function renderImageAdjust(file, img, ext, body, tools, registerCleanup, onDone) {
+// image views read consistently. `onDone` returns to the plain zoom view;
+// `onApplied` hands over the saved picture so that view, and the next visit here,
+// start from it.
+export function renderImageAdjust(file, img, ext, body, tools, registerCleanup, onDone, onApplied) {
   const w = img.naturalWidth, h = img.naturalHeight;
 
   // Source pixels, read once; the preview is recomputed from these on every edit
@@ -81,12 +84,18 @@ export function renderImageAdjust(file, img, ext, body, tools, registerCleanup, 
   const resetBtn = assetBtn('Reset all', () => { for (const r of rows) { r.slider.value = '0'; r.onInput(); } });
 
   let saving = false;
+  const [shouldClose, needsUnloadWarning] = unsavedGuard(() => saving || !isNeutral(values));
   const applyBtn = assetBtn('Apply', async () => {
     if (saving || isNeutral(values)) return;
     saving = true; applyBtn.textContent = 'Saving…'; status.textContent = ''; refreshState();
     render(); // ensure the canvas holds the latest values before we encode it
-    const base64 = canvas.toDataURL(ENCODE[ext], 0.95).split(',')[1];
-    const r = await window.api.writeAsset(file, base64);
+    const dataUrl = canvas.toDataURL(ENCODE[ext], 0.95);
+    const r = await window.api.writeAsset(file, dataUrl.split(',')[1]);
+    if (r.ok) {
+      const applied = new Image();
+      applied.src = dataUrl;
+      await applied.decode().then(() => onApplied(applied), () => {});
+    }
     saving = false; applyBtn.textContent = 'Apply';
     if (r.ok) {
       // The applied pixels become the new baseline, so further tweaks start from
@@ -106,6 +115,7 @@ export function renderImageAdjust(file, img, ext, body, tools, registerCleanup, 
     const neutral = isNeutral(values);
     resetBtn.disabled = neutral;
     applyBtn.disabled = neutral || saving;
+    doneBtn.disabled = saving;
     if (!neutral) status.textContent = '';
   }
 
@@ -126,10 +136,10 @@ export function renderImageAdjust(file, img, ext, body, tools, registerCleanup, 
   editor.append(viewport, panel);
   body.appendChild(editor);
 
-  const doneBtn = assetBtn('Done', onDone);
+  const doneBtn = assetBtn('Done', () => { if (shouldClose()) onDone(); });
   doneBtn.title = 'Back to image view';
   tools.append(doneBtn);
 
   refreshState();
-  registerCleanup(() => cancelAnimationFrame(rafId));
+  registerCleanup(() => cancelAnimationFrame(rafId), shouldClose, needsUnloadWarning);
 }

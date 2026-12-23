@@ -22,12 +22,18 @@ const MAX_FRAME_CHARS = 16 * 1024 * 1024;
 const PART = '+';
 const LAST_PART = '.';
 
+// Each part is encoded to UTF-8 on its own, so a cut through a surrogate pair (an
+// emoji) would turn both halves into replacement characters: cut before the pair.
+const splitsPair = (text, at) => /[\uD800-\uDBFF]/.test(text[at - 1]) && /[\uDC00-\uDFFF]/.test(text[at] || '');
+
 function splitFrame(text, chunkChars = CHUNK_CHARS) {
   if (text.length <= chunkChars) return [text];
   const parts = [];
-  for (let at = 0; at < text.length; at += chunkChars) {
-    const isLast = at + chunkChars >= text.length;
-    parts.push((isLast ? LAST_PART : PART) + text.slice(at, at + chunkChars));
+  for (let at = 0; at < text.length;) {
+    let end = Math.min(at + chunkChars, text.length);
+    if (splitsPair(text, end)) end -= 1;
+    parts.push((end === text.length ? LAST_PART : PART) + text.slice(at, end));
+    at = end;
   }
   return parts;
 }

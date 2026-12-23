@@ -15,6 +15,21 @@ export function upsertBreakpoint(list, bp) {
   return [...list.filter((b) => b.line !== bp.line), { enabled: true, ...bp }].sort(byLine);
 }
 
+// A Map of file -> breakpoints after a file or folder moved from `oldPath` to
+// `newPath`; `moved` lists the [old, new] file pairs that held breakpoints.
+export function renameBreakpointFiles(byFile, oldPath, newPath) {
+  const out = new Map(byFile);
+  const moved = [];
+  for (const [file, list] of byFile) {
+    if (file !== oldPath && !file.startsWith(`${oldPath}/`)) continue;
+    const target = newPath + file.slice(oldPath.length);
+    out.delete(file);
+    out.set(target, list);
+    moved.push([file, target]);
+  }
+  return { byFile: out, moved };
+}
+
 // Only enabled breakpoints reach the adapter — disabling is a UI-side switch.
 export function enabledBreakpoints(list) {
   return (list || []).filter((bp) => bp.enabled !== false);

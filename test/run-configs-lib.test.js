@@ -34,6 +34,10 @@ test('parseJsonc: does not treat // or /* inside a string as a comment', () => {
   assert.equal(r.glob, '/* not a comment */');
 });
 
+test('parseJsonc: ignores a BOM and leaves commas inside strings alone', () => {
+  assert.deepEqual(parseJsonc('\uFEFF{ "a": "[x,]", "b": [1, // c\n ], }'), { a: '[x,]', b: [1] });
+});
+
 test('parseJsonc: respects escaped quotes inside strings', () => {
   const r = parseJsonc('{ "s": "a \\" // still in string", "n": 1 }');
   assert.equal(r.s, 'a " // still in string');
@@ -659,7 +663,7 @@ test('resolveTask: sequence step with its own cwd gets a cd prefix', () => {
   const b = { label: 'b', command: 'cmdB' };
   const comp = { label: 'all', dependsOn: ['a', 'b'], dependsOrder: 'sequence' };
   const specs = lin.resolveTask([a, b, comp], comp);
-  assert.equal(specs[0].command, "cd '/repo/sub' && cmdA && cmdB");
+  assert.equal(specs[0].command, "cd '/repo/sub' && cmdA && cd '/repo' && cmdB");
 });
 
 test('resolveTask: a compound may carry its own command, run after deps', () => {
@@ -669,12 +673,36 @@ test('resolveTask: a compound may carry its own command, run after deps', () => 
   assert.equal(specs[0].command, 'cmdA && cmdOwn');
 });
 
+test('resolveTask: a task waits for its dependencies in the default order too', () => {
+  const lib = makeRunConfigLib(REPO, 'win32');
+  const build = { label: 'build', command: 'cmdBuild' };
+  const watch = { label: 'watch', command: 'cmdWatch', isBackground: true };
+  const run = { label: 'test', command: 'cmdTest', dependsOn: ['build', 'watch'] };
+  assert.deepEqual(lib.resolveTask([build, watch, run], run).map((s) => s.command),
+    ['cmdWatch', 'cmdBuild; if ($?) { cmdTest }']);
+  const script = { label: 'dev', type: 'npm', script: 'dev', dependsOn: 'build', isBackground: true };
+  const [dev, ...rest] = lib.resolveTask([build, script], script);
+  assert.equal(dev.command, 'cmdBuild; if ($?) { npm run dev }');
+  assert.equal(dev.background, true);
+  assert.equal(rest.length, 0);
+});
+
+test('buildLaunchCommand / buildTaskCommand: quoting fits the shell that runs the line', () => {
+  const win = makeRunConfigLib('C:\\my proj', 'win32');
+  assert.equal(win.buildLaunchCommand({ type: 'cppdbg', program: '${workspaceFolder}/app.exe', args: ['a b'] }),
+    '& "C:\\my proj/app.exe" "a b"');
+  assert.equal(win.buildLaunchCommand({ type: 'chrome', url: 'http://x/?a=1&b=2' }), 'Start-Process "http://x/?a=1&b=2"');
+  assert.equal(win.buildTaskCommand({ command: 'echo', args: ['it\'s $x'], options: { shell: { executable: 'bash.exe' } } }),
+    "bash.exe -c 'echo ''it''\\''''s $x'''");
+  assert.equal(win.buildTaskCommand({ command: 'x', args: ['a b'], options: { shell: { executable: 'cmd.exe' } } }),
+    'cmd.exe /d /c \'x "a b"\'');
+});
+
 test('resolveTask: a dependency cycle terminates (no infinite recursion)', () => {
   const a = { label: 'a', command: 'cmdA', dependsOn: 'b' };
   const b = { label: 'b', command: 'cmdB', dependsOn: 'a' };
   const specs = lin.resolveTask([a, b], a);
-  // Must return *something* finite rather than hang/throw.
-  assert.ok(Array.isArray(specs));
+  assert.deepEqual(specs.map((s) => s.command), ['cmdB && cmdA']);
 });
 
 test('resolveTask: npm task path sets the spec cwd (options.cwd still wins)', () => {

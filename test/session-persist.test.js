@@ -1,6 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { MAX_PERSIST_BYTES, persistedState, serializeSession, deserializeSession, isSessionPersistable, sessionBytes, enforceLimit } = require('../src/main/session-persist');
+const { MAX_PERSIST_BYTES, persistedState, serializeSession, deserializeSession, isSessionPersistable, sessionBytes, enforceLimit, isStaleTempFile } = require('../src/main/session-persist');
 const { DEFAULT_EFFORT } = require('../src/main/agent-effort');
 
 // A live in-memory session entry the way sessions.js holds it.
@@ -276,4 +276,14 @@ test('isSessionPersistable: an active/completed session with an agent id or tran
   assert.equal(isSessionPersistable(liveSession({ agentSessionId: 'c1', state: 'working' })), true);
   assert.equal(isSessionPersistable(liveSession({ agentSessionId: 'c1', state: 'completed' })), true);
   assert.equal(isSessionPersistable(liveSession({ transcript: '/t.jsonl', state: 'interrupted' })), true);
+});
+
+test('isStaleTempFile: only old temp halves of a session write count as abandoned', () => {
+  const now = 10 * 60 * 60 * 1000;
+  const old = now - 2 * 60 * 60 * 1000;
+  assert.equal(isStaleTempFile('abc.json.tmp', old, now), true);
+  assert.equal(isStaleTempFile('abc.json.123.4.tmp', old, now), true);
+  assert.equal(isStaleTempFile('abc.json.123.4.tmp', now - 1000, now), false); // another window may be writing it
+  assert.equal(isStaleTempFile('abc.json', old, now), false);
+  assert.equal(isStaleTempFile('abc.json.corrupt', old, now), false);
 });

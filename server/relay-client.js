@@ -211,13 +211,16 @@ function startRelayClient({ relayUrl, room, instance, hub, tunnel, log = () => {
   function connect() {
     if (closed) return;
     debug('dialing', { url, room, instance, attempt: retry });
-    ws = new WebSocket(url);
+    // wake() can replace the socket while the old one is still closing; whatever the
+    // old one reports after that must not touch its successor.
+    const sock = new WebSocket(url);
+    ws = sock;
 
-    ws.on('open', () => {
+    sock.on('open', () => {
+      if (sock !== ws) return;
       retry = 0;
       debug('connected', { url });
       log(`[relay] connected to ${url}`);
-      const sock = ws;
       let alive = true;
       sock.on('pong', () => { alive = true; });
       clearInterval(ping);
@@ -234,7 +237,8 @@ function startRelayClient({ relayUrl, room, instance, hub, tunnel, log = () => {
       }, PING_INTERVAL_MS);
       ping.unref?.();
     });
-    ws.on('message', (raw) => {
+    sock.on('message', (raw) => {
+      if (sock !== ws) return;
       let msg;
       try { msg = JSON.parse(raw.toString()); } catch {
         debug('frame dropped', { reason: 'bad-json' });
@@ -247,7 +251,8 @@ function startRelayClient({ relayUrl, room, instance, hub, tunnel, log = () => {
     // A dead relay socket means every phone behind it is unreachable, whether or
     // not its own socket is still open — so let them go and let the hub release
     // whatever they held (a session's PTY, say). They come back on reconnect.
-    ws.on('close', (code) => {
+    sock.on('close', (code) => {
+      if (sock !== ws) return;
       debug('disconnected', { code, clients: clients.size, streams: streams.size });
       clearInterval(ping);
       dropClients();
@@ -258,7 +263,7 @@ function startRelayClient({ relayUrl, room, instance, hub, tunnel, log = () => {
       timer = setTimeout(connect, delay);
       timer.unref?.();
     });
-    ws.on('error', (err) => {
+    sock.on('error', (err) => {
       debug('socket error', { error: err.message });
       log(`[relay] ${err.message}`);
     });
@@ -279,13 +284,13 @@ function startRelayClient({ relayUrl, room, instance, hub, tunnel, log = () => {
       retry = 0;
       clearTimeout(timer);
       clearInterval(ping);
-      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
-        ws.removeAllListeners('close'); // this teardown is ours, not a reconnect trigger
-        ws.terminate();
+      const stale = ws;
+      connect(); // takes over `ws` first, so the stale socket's close is ignored
+      if (stale && stale.readyState !== WebSocket.CLOSED) {
+        stale.terminate();
         dropClients();
         dropStreams();
       }
-      connect();
     },
     close() {
       debug('closing', { clients: clients.size, streams: streams.size });

@@ -2,6 +2,8 @@
 // replay / de-apply them, so a single session's work can be committed or
 // reverted independently — even when two sessions edited the same file.
 
+const { isUtf8 } = require('buffer');
+
 // Turn one file-editing tool call into a replayable op, so we can later rebuild
 // "HEAD + only this session's edits" for the file. An op is one of:
 //   { t: 'write', content }                  full-content write (Write tool)
@@ -52,15 +54,29 @@ function commitContent(base, ops, working) {
   return resolved;
 }
 
+// A file's text, or null when the bytes are not UTF-8: decoding those replaces them
+// with U+FFFD, so a replayed blob would destroy the original characters.
+function utf8Text(buf) {
+  return isUtf8(buf) ? buf.toString('utf8') : null;
+}
+
+// Whether `needle` occurs in `text` more than once (overlaps included).
+function occursTwice(text, needle) {
+  const first = text.indexOf(needle);
+  return first >= 0 && text.indexOf(needle, first + 1) >= 0;
+}
+
 // De-apply a session's ops from the current working string (the inverse of
 // replayEdits) — back out just this session's substitutions, leaving any other
 // session's edits to the same file untouched. Ops are inverted newest-first:
 // for an Edit, new->old. Returns { content, clean }; clean=false means an op
 // can't be safely inverted (a full Write or opaque op has no stored pre-image,
 // a pure deletion can't be relocated, or the new_string is gone) — caller then
-// decides whether a hard reset to HEAD is safe.
+// decides whether a hard reset to HEAD is safe. `ambiguous` marks an op whose
+// new_string occurs more than once: which copy the session wrote (or, for
+// replace_all, which were there before) isn't recorded, so nothing is guessed.
 function inverseEdits(working, ops) {
-  let s = working, clean = true;
+  let s = working, clean = true, ambiguous = false;
   for (let i = ops.length - 1; i >= 0; i--) {
     const op = ops[i];
     if (op.t === 'write' || op.t === 'opaque') { clean = false; continue; }
@@ -69,11 +85,11 @@ function inverseEdits(working, ops) {
       const e = edits[j];
       if (!e.new) { clean = false; continue; } // pure deletion: can't relocate the old text
       if (!s.includes(e.new)) { clean = false; continue; }
-      s = e.all ? s.split(e.new).join(e.old)
-        : s.slice(0, s.indexOf(e.new)) + e.old + s.slice(s.indexOf(e.new) + e.new.length);
+      if (occursTwice(s, e.new)) { clean = false; ambiguous = true; continue; }
+      s = s.slice(0, s.indexOf(e.new)) + e.old + s.slice(s.indexOf(e.new) + e.new.length);
     }
   }
-  return { content: s, clean };
+  return ambiguous ? { content: s, clean, ambiguous } : { content: s, clean };
 }
 
 // Rebuild a file as "HEAD + every OTHER session's edits" — the state it would be
@@ -143,4 +159,4 @@ function diffPair(oldStr, newStr) {
   return { removed: a.length - head - tail, added: b.length - head - tail };
 }
 
-module.exports = { editOp, replayEdits, commitContent, inverseEdits, contentWithoutSession, diffStat };
+module.exports = { utf8Text, editOp, replayEdits, commitContent, inverseEdits, contentWithoutSession, diffStat };

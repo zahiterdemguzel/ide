@@ -186,14 +186,14 @@ function renderDirNodes(nodes, container, depth) {
       const kids = document.createElement('div');
       kids.style.display = e.open ? 'block' : 'none';
       frag.appendChild(kids);
-      let loaded = e.open;
       row.onclick = async () => {
         select(row, childRel, true);
         const open = kids.style.display === 'none';
         kids.style.display = open ? 'block' : 'none';
         twist.textContent = open ? '▾' : '▸';
         setFolderIcon(icon, open);
-        if (open && !loaded) { loaded = true; await loadDir(childRel, kids, depth + 1); }
+        // Re-listed every time: changes inside a collapsed folder aren't tracked.
+        if (open) await loadDir(childRel, kids, depth + 1, expandedWithin(kids));
       };
       if (e.open && e.children) renderDirNodes(e.children, kids, depth + 1);
     } else {
@@ -209,6 +209,12 @@ function renderDirNodes(nodes, container, depth) {
     }
   }
   container.replaceChildren(frag);
+}
+
+function expandedWithin(container) {
+  return new Set([...container.querySelectorAll('.tree-row')]
+    .filter((row) => row.querySelector('.tree-twist')?.textContent === '▾')
+    .map((row) => row.dataset.rel));
 }
 
 async function loadDir(rel, container, depth, expandedSet = null) {

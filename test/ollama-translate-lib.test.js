@@ -110,3 +110,15 @@ test('nonStreamToAnthropic: assembles a full message with text + tool_use', () =
   assert.equal(msg.stop_reason, 'tool_use');
   assert.deepEqual(msg.usage, { input_tokens: 3, output_tokens: 7 });
 });
+
+test('anthropicToOllama: tool results come before text sent with them', () => {
+  const body = anthropicToOllama({
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'now this' }, { type: 'tool_result', tool_use_id: 'x', content: 'out' }] }],
+  });
+  assert.deepEqual(body.messages, [{ role: 'tool', content: 'out' }, { role: 'user', content: 'now this' }]);
+});
+
+test('anthropicToOllama: streams only when asked to', () => {
+  assert.equal(anthropicToOllama({ messages: [] }).stream, false);
+  assert.equal(anthropicToOllama({ messages: [], stream: true }).stream, true);
+});

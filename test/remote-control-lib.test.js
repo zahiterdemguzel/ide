@@ -2,7 +2,7 @@ const { test } = require('node:test');
 const assert = require('node:assert');
 const {
   clampCaptureSize, clampFps, clampQuality, keyCandidates, normalizeMods,
-  toControlOps, normalizeCursor, clampRegion, regionSourceSize, cropRect, injectionSpace, enqueueControlOp,
+  toControlOps, normalizeCursor, clampRegion, regionSourceSize, cropRect, injectionSpace, enqueueControlOp, trackHeldButtons, releaseOps,
   MIN_CAP, MAX_CAP, DEFAULT_FPS, DEFAULT_QUALITY, MAX_TEXT,
 } = require('../src/main/remote-control-lib');
 
@@ -184,4 +184,16 @@ test('enqueueControlOp never splits a press from its release when full of pairs'
   queue.splice(3, 1); queue.push({ op: 'button-down', button: 'left' });
   assert.equal(enqueueControlOp(queue, { op: 'button-up', button: 'left' }, 4, skipped), true);
   assert.equal(queue[queue.length - 1].op, 'button-up');
+});
+
+test('a button still held when control stops is released, a finished click is not', () => {
+  const held = new Set();
+  for (const op of [
+    { op: 'button-down', button: 'right' }, { op: 'button-up', button: 'right' },
+    { op: 'button-down', button: 'left' }, { op: 'move', x: 1, y: 1 },
+  ]) trackHeldButtons(held, op);
+  const releases = releaseOps(held);
+  assert.deepEqual(releases, [{ op: 'button-up', button: 'left' }]);
+  trackHeldButtons(held, releases[0]);
+  assert.deepEqual(releaseOps(held), []);
 });

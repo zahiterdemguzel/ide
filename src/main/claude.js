@@ -191,6 +191,10 @@ function createSseParser(onEvent) {
 //   { ok: true, text, stopReason }  or
 //   { ok: false, status, errorType, message, aborted? }
 // where `text` is the untrimmed concatenation of all text blocks.
+// Longest silence tolerated on a Messages call. A buffered answer sends nothing until
+// it is complete, so this has to cover a whole generation.
+const API_IDLE_TIMEOUT_MS = 2 * 60 * 1000;
+
 function callMessages({
   token = readOauthToken(), model = HAIKU_MODEL, system = [], messages,
   maxTokens = 1024, stopSequences, stream = false, onText, signal, extra = {},
@@ -215,8 +219,13 @@ function callMessages({
       signal?.removeEventListener('abort', onAbort);
       resolve(result);
     };
-    const req = https.request(MESSAGES_URL, { method: 'POST', headers: oauthHeaders(token, payload) }, (res) => {
+    const failNetwork = (err) => finish({ ok: false, status: 0, errorType: 'network', message: err?.message || 'Connection closed early' });
+    const req = https.request(MESSAGES_URL, { method: 'POST', headers: oauthHeaders(token, payload), timeout: API_IDLE_TIMEOUT_MS }, (res) => {
       res.setEncoding('utf8');
+      // A connection lost mid-body never emits 'end'. After a complete body `finish`
+      // has already run and these do nothing.
+      res.on('error', failNetwork);
+      res.on('close', () => failNetwork());
       if (res.statusCode !== 200) {
         let body = '';
         res.on('data', (c) => { body += c; });
@@ -249,17 +258,19 @@ function callMessages({
         }
       });
       res.on('data', feed);
-      res.on('end', () => finish(streamError
-        ? { ok: false, status: 200, errorType: streamError.type, message: streamError.message || '' }
-        : { ok: true, text, stopReason }));
-      res.on('error', (err) => finish({ ok: false, status: 0, errorType: 'network', message: err.message }));
+      res.on('end', () => {
+        if (streamError) finish({ ok: false, status: 200, errorType: streamError.type, message: streamError.message || '' });
+        else if (!stopReason) failNetwork(); // cut off before the model said it was done
+        else finish({ ok: true, text, stopReason });
+      });
     });
     function onAbort() {
       req.destroy();
       finish({ ok: false, status: 0, errorType: 'aborted', message: 'Aborted', aborted: true });
     }
     signal?.addEventListener('abort', onAbort);
-    req.on('error', (err) => finish({ ok: false, status: 0, errorType: 'network', message: err.message }));
+    req.on('timeout', () => req.destroy(new Error('Timed out')));
+    req.on('error', failNetwork);
     req.end(payload);
   });
 }
@@ -317,10 +328,20 @@ const DEFAULT_CLI_SYSTEM = `${CC_IDENTITY} ${OUTPUT_RULE}`;
 // `model` and `systemPrompt` default to the Haiku one-shot setup; the inline
 // edit fallback passes `sonnet` and its own system prompt. The system prompt
 // must not contain a double quote (see the Windows quoting note below).
-// `signal` (an AbortSignal) kills the child; it then resolves null.
+// `signal` (an AbortSignal) kills the child, as does running past `timeoutMs`; it then
+// resolves null.
 // `envOverrides` points the CLI elsewhere (e.g. GPT through the account proxy); a proxy
 // token there must not lose to an API-key account's ANTHROPIC_API_KEY.
-async function runCli(prompt, { model = 'haiku', systemPrompt = DEFAULT_CLI_SYSTEM, signal, configDir = activeConfigDir(), envOverrides } = {}) {
+const CLI_TIMEOUT_MS = 10 * 60 * 1000;
+
+// On Windows the child is a shell around the CLI, so killing only it would leave the
+// CLI running, still holding the output pipes this call waits on.
+function killCli(child) {
+  if (process.platform !== 'win32' || !child.pid) { child.kill(); return; }
+  execFile('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }, () => child.kill());
+}
+
+async function runCli(prompt, { model = 'haiku', systemPrompt = DEFAULT_CLI_SYSTEM, signal, configDir = activeConfigDir(), envOverrides, timeoutMs = CLI_TIMEOUT_MS } = {}) {
   // No account: nothing to run as, unless the caller points the CLI at another
   // provider's credentials (envOverrides), which needs no Claude login.
   if (configDir === NO_ACCOUNT) {
@@ -344,9 +365,14 @@ async function runCli(prompt, { model = 'haiku', systemPrompt = DEFAULT_CLI_SYST
       env: cliEnv(configDir, envOverrides) },
       (err, stdout) => {
         signal?.removeEventListener('abort', kill);
+        clearTimeout(timer);
         resolve(err ? null : stdout.trim());
       });
-    function kill() { child.kill(); }
+    function kill() {
+      killCli(child);
+      resolve(null);
+    }
+    const timer = setTimeout(kill, timeoutMs);
     signal?.addEventListener('abort', kill);
     child.stdin.end(prompt);
   });
@@ -402,6 +428,7 @@ async function runHaiku(prompt) {
 // we parse them regardless of status code — that's exactly when the meter matters
 // most. usageView returns null when the headers are absent (a bad/expired token or
 // a transport error), so a non-usage failure still hides the meter.
+const PROBE_TIMEOUT_MS = 15000;
 function fetchUsage(token) {
   return new Promise((resolve) => {
     const payload = JSON.stringify({
@@ -410,10 +437,13 @@ function fetchUsage(token) {
       system: [{ type: 'text', text: CC_IDENTITY }],
       messages: [{ role: 'user', content: '.' }],
     });
-    const req = https.request(MESSAGES_URL, { method: 'POST', headers: oauthHeaders(token, payload) }, (res) => {
+    const req = https.request(MESSAGES_URL, { method: 'POST', headers: oauthHeaders(token, payload), timeout: PROBE_TIMEOUT_MS }, (res) => {
       res.on('data', () => {}); // drain so the socket can be reused/closed
-      res.on('end', () => resolve(usageView(res.headers, Date.now())));
+      res.on('error', () => {}); // a lost connection also closes
+      // The headers are the whole answer, so a body cut short is no loss.
+      res.on('close', () => resolve(usageView(res.headers, Date.now())));
     });
+    req.on('timeout', () => req.destroy());
     req.on('error', () => resolve(null));
     req.end(payload);
   });
@@ -430,9 +460,10 @@ function probeOauthToken(token) {
       system: [{ type: 'text', text: CC_IDENTITY }],
       messages: [{ role: 'user', content: '.' }],
     });
-    const req = https.request(MESSAGES_URL, { method: 'POST', headers: oauthHeaders(token, payload), timeout: 15000 }, (res) => {
+    const req = https.request(MESSAGES_URL, { method: 'POST', headers: oauthHeaders(token, payload), timeout: PROBE_TIMEOUT_MS }, (res) => {
       res.on('data', () => {});
-      res.on('end', () => resolve(res.statusCode || 0));
+      res.on('error', () => {});
+      res.on('close', () => resolve(res.statusCode || 0));
     });
     req.on('timeout', () => req.destroy());
     req.on('error', () => resolve(0));

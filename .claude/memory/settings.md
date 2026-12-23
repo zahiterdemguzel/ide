@@ -19,6 +19,10 @@ every change from that run. It is now mirrored, write by write, into
 - `main/settings-store.js` re-reads the file and applies each diff per key
   (`applyChanges` in the pure `settings-store-lib.js`), so two windows changing
   different settings both keep theirs. Writes are atomic (`atomic-write.js`).
+  A file that exists but can't be read (locked by antivirus) is retried, then
+  **never written over**: the batches are held and retried every second, because
+  writing would replace every setting with one batch. A corrupt file is copied to
+  `settings.json.bak` before being replaced.
 - `preload/settings-store.js` runs first in the preload and restores the file into
   `localStorage` (exactly — clear then set) through a sync IPC, before any page
   module reads it.

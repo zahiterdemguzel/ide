@@ -1,4 +1,5 @@
 import { refreshGit } from '../../git-pane.js';
+import { promptText } from '../../shared/prompt.js';
 import { t } from '../../../i18n/index.js';
 
 // --- database viewer/editor (renderer) ---
@@ -32,7 +33,15 @@ const LAST_PAGE = 1e6; // sentinel page number; openTable clamps it to the real 
 let state = null; // { file, engine, current: {table, meta, rows, page, total}, editing, keydown }
 let tableToken = 0;
 
+// Absolute paths of databases with unsaved edits. Those edits live on in the worker
+// when another file is shown, so the unload guard can't look at `state` alone.
+const dirtyFiles = new Set();
+window.addEventListener('beforeunload', (e) => {
+  if (dirtyFiles.size) { e.preventDefault(); e.returnValue = ''; }
+});
+
 export function hideDb() {
+  commitEdit(); // sent before the close below, which the worker skips for a dirty file
   tableToken++;
   if (statusTimer) { clearTimeout(statusTimer); statusTimer = null; }
   const currentRel = state && state.file;
@@ -81,6 +90,7 @@ export async function showDb(file) {
   }
 
   state.engine = res.engine;
+  state.path = res.path;
   engineLabel.textContent = res.engine.label;
   sqlToggle.hidden = false;
   setDirty(res.dirty);
@@ -158,10 +168,10 @@ async function openTable(name, page) {
   const maxPage = res.total > 0 ? Math.floor((res.total - 1) / res.pageSize) : 0;
   if (page > maxPage) { openTable(name, maxPage); return; } // clamp the LAST_PAGE sentinel
 
-  // The rowid-alias column (a single INTEGER PRIMARY KEY) doubles as the rowid, so
+  // The rowid-alias column (a single primary key declared exactly INTEGER) doubles as the rowid, so
   // editing it changes the row's identity — tracked so we can update it in place.
   const pkCols = res.columns.filter((c) => c.pk);
-  const rowidAlias = (res.identity.kind === 'rowid' && pkCols.length === 1 && /INT/i.test(pkCols[0].type)) ? pkCols[0].name : null;
+  const rowidAlias = (res.identity.kind === 'rowid' && pkCols.length === 1 && /^INTEGER$/i.test(pkCols[0].type)) ? pkCols[0].name : null;
 
   const rows = res.rows.map((r) => ({
     rowid: r.rowid,
@@ -177,6 +187,7 @@ function renderGrid() {
   const { meta, rows } = state.current;
   const table = document.createElement('table');
   table.className = 'db-table';
+  const generated = new Set(meta.columns.filter((c) => c.generated).map((c) => c.name));
 
   const thead = document.createElement('thead');
   const hr = document.createElement('tr');
@@ -221,9 +232,19 @@ function renderGrid() {
   if (!rows.length) gridEl.innerHTML = `<div class="db-empty">${esc(t('db.emptyTable'))}</div>`;
   else { gridEl.appendChild(table); }
   if (meta.editable) {
-    table.addEventListener('dblclick', onGridDblClick);
+    table.addEventListener('dblclick', (e) => {
+      const td = e.target.closest('.db-cell');
+      // BLOBs and generated columns aren't editable inline.
+      if (td && !td.classList.contains('db-blob') && !generated.has(td.dataset.col)) beginEdit(td);
+    });
     table.addEventListener('contextmenu', onGridContextMenu);
   }
+}
+
+// An integer beyond Number's range arrives as { __int: digits }.
+function valueText(value) {
+  if (value === null || value === undefined) return '';
+  return typeof value === 'object' && '__int' in value ? value.__int : String(value);
 }
 
 function paintCell(td, value) {
@@ -231,7 +252,7 @@ function paintCell(td, value) {
   if (value === null || value === undefined) { td.textContent = 'NULL'; td.classList.add('db-null'); }
   else if (value && typeof value === 'object' && '__blob' in value) {
     td.textContent = `[BLOB ${value.__blob} B]`; td.classList.add('db-blob');
-  } else td.textContent = String(value);
+  } else td.textContent = valueText(value);
 }
 
 function renderFooter() {
@@ -265,7 +286,7 @@ function renderFooter() {
   } else {
     const ro = document.createElement('span');
     ro.className = 'db-foot-readonly';
-    ro.textContent = meta.objType === 'view' ? t('db.viewReadonly') : t('db.tableReadonly');
+    ro.textContent = meta.readOnly ? t('db.walReadonly') : meta.objType === 'view' ? t('db.viewReadonly') : t('db.tableReadonly');
     footerEl.appendChild(ro);
   }
 }
@@ -280,12 +301,6 @@ function navButton(label, disabled, fn) {
 }
 
 // ── inline cell editing ──────────────────────────────────────────────────────
-function onGridDblClick(e) {
-  const td = e.target.closest('.db-cell');
-  if (!td || td.classList.contains('db-blob')) return; // BLOBs aren't editable inline
-  beginEdit(td);
-}
-
 function beginEdit(td) {
   commitEdit();
   const r = Number(td.closest('tr').dataset.r);
@@ -294,7 +309,7 @@ function beginEdit(td) {
   const cur = row.values[col];
   const input = document.createElement('input');
   input.className = 'db-cell-editor';
-  input.value = cur === null || cur === undefined ? '' : String(cur);
+  input.value = valueText(cur);
   td.textContent = '';
   td.appendChild(input);
   input.focus();
@@ -307,19 +322,21 @@ async function commitEdit() {
   if (!state || !state.editing) return;
   const { td, r, col, input } = state.editing;
   state.editing = null;
-  const row = state.current.rows[r];
+  const st = state;
+  const { current } = st;
+  const row = current.rows[r];
   const newText = input.value;
   const oldVal = row.values[col];
   // No-op if the text matches what's already there (NULL shown as empty).
-  const oldText = oldVal === null || oldVal === undefined ? '' : String(oldVal);
+  const oldText = valueText(oldVal);
   if (newText === oldText) { paintCell(td, oldVal); return; }
 
-  const res = await window.api.dbUpdateCell(state.file, state.current.table, row.rowid, row.values, col, newText);
-  if (!res || !res.ok) { paintCell(td, oldVal); if (res) showCellError(res.error); return; }
+  const res = await window.api.dbUpdateCell(st.file, current.table, row.rowid, row.values, col, newText);
+  if (!res || !res.ok) { paintCell(td, oldVal); if (res && state === st) showCellError(res.error); return; }
   row.values[col] = res.value;
-  if (col === state.current.rowidAlias) row.rowid = res.value; // INTEGER PK alias == rowid
+  if (col === current.rowidAlias) row.rowid = res.value; // INTEGER PK alias == rowid
   paintCell(td, res.value);
-  setDirty(true);
+  markDirty(st);
 }
 
 function showCellError(msg) { flashStatus(t('db.editFailed') + ': ' + msg); }
@@ -327,18 +344,34 @@ function showCellError(msg) { flashStatus(t('db.editFailed') + ': ' + msg); }
 // ── add / delete rows ────────────────────────────────────────────────────────
 async function addRow() {
   commitEdit();
-  const res = await window.api.dbInsertRow(state.file, state.current.table, {});
+  const st = state;
+  const { table, meta, rowidAlias } = st.current;
+  // Everything else fills itself in (default, generated, auto-numbered key or NULL).
+  const required = meta.columns.filter((c) => !c.hasDefault && !c.generated && c.name !== rowidAlias
+    && (c.notnull || (c.pk && meta.identity.kind === 'pk')));
+  const values = {};
+  for (const col of required) {
+    const label = `${col.name}${col.type ? ` (${col.type})` : ''}`;
+    const value = await promptText({ title: t('db.requiredValue'), label, ok: t('db.addRow') });
+    if (value === null) return;
+    values[col.name] = value;
+  }
+  const res = await window.api.dbInsertRow(st.file, table, values);
+  if (res && res.ok) markDirty(st);
+  if (state !== st) return;
   if (!res || !res.ok) { flashStatus(t('db.insertFailed') + (res ? ': ' + res.error : '')); return; }
-  setDirty(true);
-  openTable(state.current.table, LAST_PAGE); // jump to the page holding the new row
+  openTable(table, LAST_PAGE); // jump to the page holding the new row
 }
 
 async function deleteCurrentRow(r) {
-  const row = state.current.rows[r];
-  const res = await window.api.dbDeleteRow(state.file, state.current.table, row.rowid, row.values);
+  const st = state;
+  const { table, page, rows } = st.current;
+  const row = rows[r];
+  const res = await window.api.dbDeleteRow(st.file, table, row.rowid, row.values);
+  if (res && res.ok) markDirty(st);
+  if (state !== st) return;
   if (!res || !res.ok) { flashStatus(t('db.deleteFailed') + (res ? ': ' + res.error : '')); return; }
-  setDirty(true);
-  openTable(state.current.table, state.current.page);
+  openTable(table, page);
 }
 
 // ── right-click context menu (delete row) ────────────────────────────────────
@@ -373,9 +406,16 @@ async function runSql() {
   const sql = sqlInput.value.trim();
   if (!sql || !state) return;
   sqlStatus.textContent = t('db.running');
-  const res = await window.api.dbQuery(state.file, sql);
-  if (!state) return;
-  if (!res.ok) { sqlStatus.textContent = ''; sqlResult.innerHTML = `<div class="db-error">${esc(res.error)}</div>`; return; }
+  const st = state;
+  const res = await window.api.dbQuery(st.file, sql);
+  if (res.changed || (res.ok && !res.readonly)) markDirty(st);
+  if (state !== st) return;
+  if (!res.ok) {
+    sqlStatus.textContent = '';
+    sqlResult.innerHTML = `<div class="db-error">${esc(res.error)}</div>`;
+    if (res.changed) refreshAfterWrite(res.schema);
+    return;
+  }
 
   if (res.readonly) {
     sqlStatus.textContent = res.results.length && res.results[0].rows.length
@@ -383,16 +423,19 @@ async function runSql() {
       : t('db.noRowsReturned');
   } else {
     sqlStatus.textContent = t('db.rowsAffected').replace('{n}', res.rowsModified);
-    setDirty(true);
-    renderSidebar(res.schema); // a write may have changed the schema
-    if (state.current) {
-      const stillThere = res.schema.some((o) => o.name === state.current.table);
-      if (stillThere) { highlightSidebar(state.current.table); openTable(state.current.table, state.current.page); }
-      else if (res.schema.length) selectObject(res.schema[0].name);
-      else { gridEl.innerHTML = `<div class="db-empty">${esc(t('db.noTables'))}</div>`; footerEl.innerHTML = ''; }
-    }
+    refreshAfterWrite(res.schema);
   }
   renderSqlResult(res.results);
+}
+
+// A write may have changed the schema as well as the rows on screen.
+function refreshAfterWrite(schema) {
+  renderSidebar(schema);
+  if (!state.current) return;
+  const { table, page } = state.current;
+  if (schema.some((o) => o.name === table)) { highlightSidebar(table); openTable(table, page); }
+  else if (schema.length) selectObject(schema[0].name);
+  else { gridEl.innerHTML = `<div class="db-empty">${esc(t('db.noTables'))}</div>`; footerEl.innerHTML = ''; }
 }
 
 function renderSqlResult(results) {
@@ -428,9 +471,15 @@ sqlInput.addEventListener('keydown', (e) => {
 });
 
 // ── save / dirty ─────────────────────────────────────────────────────────────
+function markDirty(st) {
+  st.revision = (st.revision || 0) + 1;
+  if (state === st) setDirty(true); else dirtyFiles.add(st.path);
+}
+
 function setDirty(d) {
   if (!state) return;
   state.dirty = d;
+  if (d) dirtyFiles.add(state.path); else dirtyFiles.delete(state.path);
   saveBtn.hidden = false;
   saveBtn.disabled = !d;
   saveBtn.classList.toggle('dirty', d);
@@ -438,11 +487,14 @@ function setDirty(d) {
 }
 
 async function save() {
-  if (!state || !state.dirty) return;
-  commitEdit();
-  const res = await window.api.dbSave(state.file);
-  if (!res || !res.ok) { flashStatus(t('db.saveFailed') + (res ? ': ' + res.error : '')); return; }
-  setDirty(false);
+  const st = state;
+  await commitEdit();
+  if (!st || state !== st || !st.dirty) return;
+  const { revision } = st;
+  let res = await window.api.dbSave(st.file);
+  if (res && res.conflict && state === st && window.confirm(t('db.overwriteChanged'))) res = await window.api.dbSave(st.file, true);
+  if (!res || !res.ok) { if (state === st) flashStatus(t('db.saveFailed') + (res ? ': ' + res.error : '')); return; }
+  if (st.revision === revision) { if (state === st) setDirty(false); else dirtyFiles.delete(st.path); }
   refreshGit();
 }
 saveBtn.onclick = save;

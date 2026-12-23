@@ -236,10 +236,14 @@ function readModel(key) {
   return isKnownModel(v) ? v : DEFAULT_MODEL;
 }
 function isKnownModel(id) {
-  return [...MODELS, ...EVREN_MODELS, ...DEEPSEEK_MODELS, ...gptModels()].some((m) => m.id === id) || isOllamaId(id);
+  return [...MODELS, ...EVREN_MODELS, ...DEEPSEEK_MODELS, ...gptModels(), ...AGY_MODELS].some((m) => m.id === id) || isOllamaId(id);
 }
 export function getSessionModel() { return readModel(STORE.model); }
-export function getSubagentModel() { return readModel(STORE.subagentModel); }
+// Subagents run inside the `claude` CLI, which has no route to Antigravity.
+export function getSubagentModel() {
+  const id = readModel(STORE.subagentModel);
+  return isAgyId(id) ? DEFAULT_MODEL : id;
+}
 
 // Remember the last model chosen from the per-session picker so it sticks as the
 // default for the next session. Unknown ids fall back to the inherit default.

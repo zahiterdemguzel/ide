@@ -9,7 +9,8 @@ import { refreshGit } from '../git-pane.js';
 import { showRunFor } from './run.js';
 import { promptText } from '../shared/prompt.js';
 import { openDialog } from '../shared/dialog.js';
-import { getBreakpoints, saveBreakpoint, toggleBreakpoint, getExecLocation } from '../debug/state.js';
+import { showError } from '../shared/warn.js';
+import { getBreakpoints, saveBreakpoint, toggleBreakpoint, getExecLocation, renameBreakpoints } from '../debug/state.js';
 import { registerCommands } from '../command-palette.js';
 import { loadMonaco, preloadMonacoWhenIdle } from '../editor/monaco-loader.js';
 import { installEditorTheme } from '../editor/theme.js';
@@ -29,6 +30,7 @@ import { initStatusBar, updateStatusBar, showStatusBar } from '../editor/status-
 import { initBreadcrumbs, renderBreadcrumbs, setPlainTitle, clearSymbolCache } from '../editor/breadcrumbs.js';
 export { invalidateGitBaselines };
 import { toggleProblems } from '../editor/problems.js';
+import { problemItem } from '../editor/lsp-convert.js';
 import { openSymbolPicker, quickPick } from '../editor/symbol-picker.js';
 import {
   EDITOR_DEFAULTS, loadSettings, saveSettings, normalizeSettings, toMonacoOptions, toModelOptions,
@@ -54,6 +56,7 @@ const jsonBar = document.getElementById('editor-json-actions');
 const jsonAddItemBtn = document.getElementById('json-add-item');
 const jsonAddKeyBtn = document.getElementById('json-add-key');
 const conflictBar = document.getElementById('editor-conflict');
+const encodingBar = document.getElementById('editor-encoding');
 const tabStrip = document.getElementById('editor-tabs');
 
 const MAX_FILE_CHARS = 50 * 1024 * 1024;
@@ -74,7 +77,6 @@ let ai = null;              // editor/ai.js once loaded (optional)
 const lspStates = new Map(); // languageId -> { state, name, message }
 const closedFiles = [];      // recently closed files, for Reopen Closed Editor
 const flash = { decos: null, timer: null };
-let autoSaveTimer = null;
 
 // The file most recently opened in the editor — backs the run toolbar's
 // ${file}-family variable substitution (VS Code's "active editor" context).
@@ -283,12 +285,11 @@ function mountDoc(doc) {
     editor.setModel(doc.model);
     if (doc.viewState) editor.restoreViewState(doc.viewState);
   }
-  editor.updateOptions({ readOnly: doc.readOnly });
+  applyReadOnly(doc);
   showGutterFor(doc);
   trackWithLsp(doc);
   renderTabs(tabs);
   showStatusBar(true);
-  saveBtn.hidden = doc.readOnly;
   const ext = extOf(doc.file);
   previewToggle.hidden = !(HTML_EXT.has(ext) || SCENE_EXT.has(ext) || isMarkdown(doc.file));
   if (!previewToggle.hidden) syncToggle();
@@ -299,6 +300,12 @@ function mountDoc(doc) {
   showRunFor(isAbsolutePath(doc.file) ? '' : doc.file);
   disposeUntabbedDocs();
   requestAnimationFrame(() => { editor.layout(); editor.focus(); });
+}
+
+function applyReadOnly(doc) {
+  editor.updateOptions({ readOnly: doc.readOnly });
+  saveBtn.hidden = doc.readOnly;
+  encodingBar.hidden = !doc.lossy;
 }
 
 // Models loaded only for language-server navigation (Cmd+hover, peek, Find
@@ -347,6 +354,7 @@ function showNotice(msg) {
   previewToggle.hidden = true;
   jsonBar.hidden = true;
   conflictBar.hidden = true;
+  encodingBar.hidden = true;
   showStatusBar(false);
   renderTabs(tabs);
   if (activeFile) setPlainTitle(activeFile);
@@ -368,39 +376,69 @@ function showNotice(msg) {
 async function syncRepoRoot(knownRoot) {
   const root = knownRoot !== undefined ? knownRoot : await window.api.getRepoPath();
   const old = getRepoRoot();
-  if (root === old) return;
-  setRepoRoot(root);
-  invalidateGitBaselines();
-  if (old) await closeDocsFromRoot(old);
+  if (root !== old) {
+    setRepoRoot(root);
+    invalidateGitBaselines();
+    if (old) {
+      closingOldRoot = closingOldRoot.then(closeDocsFromOldRoot)
+        .catch((e) => console.error('[editor] closing the previous folder failed:', e));
+    }
+  }
+  await closingOldRoot; // the old folder's files share our relative keys until they're gone
 }
+let closingOldRoot = Promise.resolve();
 
 export async function onEditorRepoChanged(root) { if (editor) await syncRepoRoot(root); }
 
-async function closeDocsFromRoot(oldRoot) {
-  const dirty = allDocs().filter((doc) => isDirty(doc) && !doc.readOnly);
-  if (dirty.length) {
-    const save = await openDialog({
-      title: t('editor.folderSwitchTitle'),
-      body: t('editor.folderSwitchBody').replace('{n}', dirty.length),
-      cancelValue: false,
-      buttons: [
-        { label: t('editor.dontSave'), value: false, variant: 'secondary' },
-        { label: t('editor.saveAll'), value: true, variant: 'primary' },
-      ],
-    });
-    if (save) {
-      for (const doc of dirty) await window.api.writeTextAbs(`${oldRoot}/${doc.file}`, doc.model.getValue());
-    }
+async function closeDocsFromOldRoot() {
+  // The stored root, not a captured one: the user may have switched back by now.
+  // getRepoRoot() is null for "no folder", matching docs opened without one.
+  const leftovers = () => allDocs().filter((doc) => doc.root !== getRepoRoot());
+  await offerToSave(leftovers);
+  const closing = leftovers();
+  const closingActive = closing.includes(activeDoc);
+  for (const doc of closing) {
+    tabs = closeTab(tabs, doc.file);
+    disposeDoc(doc);
   }
-  for (const doc of allDocs()) disposeDoc(doc);
-  tabs = emptyTabs();
-  activeDoc = null;
-  if (editor) {
+  // A tab whose document never loaded has no root to compare; it goes too.
+  for (const tab of tabs.tabs) if (!getDoc(tab.file)) tabs = closeTab(tabs, tab.file);
+  if (closingActive) activeDoc = null;
+  if (editor && !activeDoc) {
     showGutterFor(null);
     editor.setModel(null);
   }
   clearSymbolCache();
   renderTabs(tabs);
+}
+
+// Ask about unsaved files until each is saved to its own folder or given up.
+// Pinned (no Esc): the folder has already switched, so there is nothing to cancel
+// back to, and dismissing must not mean "discard". A retry overwrites, because
+// the user has just been told which files couldn't be saved.
+async function offerToSave(listDocs) {
+  let failed = [];
+  for (;;) {
+    const dirty = listDocs().filter((doc) => isDirty(doc) && !doc.readOnly);
+    if (!dirty.length) return;
+    const save = await openDialog({
+      title: t('editor.folderSwitchTitle'),
+      body: failed.length
+        ? t('editor.folderSwitchFailed').replace('{files}', () => failed.join('\n'))
+        : t('editor.folderSwitchBody').replace('{n}', dirty.length),
+      dismissible: false,
+      buttons: [
+        { label: t('editor.dontSave'), value: false, variant: 'secondary' },
+        { label: t('editor.saveAll'), value: true, variant: 'primary' },
+      ],
+    });
+    if (!save) return;
+    const retry = new Set(failed);
+    failed = [];
+    for (const doc of dirty) {
+      if (!(await saveDoc(doc, { force: retry.has(doc.file) })).ok) failed.push(doc.file);
+    }
+  }
 }
 
 // ── Tabs ────────────────────────────────────────────────────────────────────
@@ -443,7 +481,14 @@ async function closeFile(file) {
       ],
     });
     if (choice === 'cancel') return false;
-    if (choice === 'save' && !(await saveDocWithHooks(doc)).ok) return false;
+    if (choice === 'save') {
+      const r = await saveDocWithHooks(doc);
+      if (!r.ok) {
+        if (doc !== activeDoc) await activateFile(file); // where the conflict bar shows
+        reportSaveFailure(doc, r);
+        return false;
+      }
+    }
   }
   const wasActive = tabs.active === file;
   tabs = closeTab(tabs, file);
@@ -476,6 +521,7 @@ async function closeFiles(files) {
 // A file or folder was renamed/moved in the explorer: tabs and buffers
 // (unsaved edits included) follow it.
 export function renameOpenFile(oldPath, newPath) {
+  renameBreakpoints(oldPath, newPath);
   const prefix = `${oldPath}/`;
   for (const doc of allDocs()) {
     if (doc.file !== oldPath && !doc.file.startsWith(prefix)) continue;
@@ -483,8 +529,9 @@ export function renameOpenFile(oldPath, newPath) {
     const newFile = newPath + oldFile.slice(oldPath.length);
     const wasActive = activeDoc === doc;
     if (wasActive) activeDoc = null;
-    const moved = renameDoc(oldFile, newFile);
+    // Tab first: a dirty buffer at a path with no tab would get a second one.
     tabs = renameTab(tabs, oldFile, newFile);
+    const moved = renameDoc(oldFile, newFile);
     if (wasActive && moved) mountDoc(moved);
   }
   renderTabs(tabs);
@@ -517,23 +564,48 @@ async function saveDocWithHooks(doc) {
   return r;
 }
 
+// A conflict already shows its own bar; anything else needs saying.
+function reportSaveFailure(doc, r) {
+  if (!r.conflict) showError(`${doc.file}\n${r.error || ''}`.trim(), t('editor.saveFailed'));
+}
+
 async function saveActiveFile() {
-  if (!activeDoc || !isDirty(activeDoc)) return;
-  await saveDocWithHooks(activeDoc);
+  const doc = activeDoc;
+  if (!doc || !isDirty(doc)) return;
+  const r = await saveDocWithHooks(doc);
+  if (!r.ok) reportSaveFailure(doc, r);
 }
 
 async function saveAllFiles() {
-  for (const doc of allDocs()) if (isDirty(doc) && !doc.readOnly) await saveDocWithHooks(doc);
+  for (const doc of allDocs()) {
+    if (!isDirty(doc) || doc.readOnly) continue;
+    const r = await saveDocWithHooks(doc);
+    if (!r.ok) reportSaveFailure(doc, r);
+  }
+}
+
+// Auto-save never decides a conflict: that file waits for the user's choice.
+function autoSave(doc) {
+  if (isDirty(doc) && !doc.readOnly && !doc.conflict) saveDocWithHooks(doc);
 }
 
 function scheduleAutoSave(doc) {
   if (settings.autoSave !== 'afterDelay' || doc.readOnly) return;
-  clearTimeout(autoSaveTimer);
-  autoSaveTimer = setTimeout(() => { if (isDirty(doc)) saveDocWithHooks(doc); }, settings.autoSaveDelay);
+  clearTimeout(doc.autoSaveTimer);
+  doc.autoSaveTimer = setTimeout(() => autoSave(doc), settings.autoSaveDelay);
 }
+
+// Closing, quitting or reloading the window drops every buffer; main turns this
+// veto into a "discard changes?" prompt (will-prevent-unload).
+window.addEventListener('beforeunload', (e) => {
+  if (!allDocs().some((doc) => isDirty(doc) && !doc.readOnly)) return;
+  e.preventDefault();
+  e.returnValue = '';
+});
 
 onDocumentChange((doc, reason) => {
   if (reason === 'disposed') {
+    clearTimeout(doc.autoSaveTimer);
     evictGitBaseline(doc.file);
     clearSymbolCache(doc.model);
     if (jsonTextCache.model === doc.model) jsonTextCache = { model: null, version: -1, text: '' };
@@ -541,11 +613,13 @@ onDocumentChange((doc, reason) => {
     return;
   }
   if (isDirty(doc) && !tabs.tabs.some((tab) => tab.file === doc.file)) tabs = addBackgroundTab(tabs, doc.file);
+  // Never mounted (edited by a rename across files): nothing else schedules its save.
+  if (reason === 'dirty' && isDirty(doc) && !doc.hooked) { hookDoc(doc); scheduleAutoSave(doc); }
   renderTabs(tabs);
   if (doc !== activeDoc) return;
   updateDirtyUi();
   showConflict(doc);
-  if (reason === 'reloaded') onContentChanged(doc);
+  if (reason === 'reloaded') { applyReadOnly(doc); onContentChanged(doc); }
 });
 
 // External edits (a Claude session rewriting an open file, a git checkout):
@@ -561,7 +635,7 @@ function showConflict(doc) {
   conflictBar.hidden = !(doc && doc.conflict);
   refreshStatus();
 }
-document.getElementById('editor-conflict-reload').onclick = () => { if (activeDoc) acceptDiskVersion(activeDoc); showConflict(activeDoc); };
+document.getElementById('editor-conflict-reload').onclick = async () => { if (activeDoc) await acceptDiskVersion(activeDoc); showConflict(activeDoc); };
 document.getElementById('editor-conflict-keep').onclick = () => { if (activeDoc) keepBufferVersion(activeDoc); showConflict(activeDoc); };
 document.getElementById('editor-conflict-compare').onclick = () => { if (activeDoc) openCompare(activeDoc); };
 
@@ -619,9 +693,9 @@ function wireEditorEvents() {
   editor.onDidChangeModelLanguage(() => refreshStatus());
   editor.onDidChangeModelOptions(() => refreshStatus());
   editor.onDidBlurEditorWidget(() => {
-    if (settings.autoSave === 'onFocusChange' && activeDoc && isDirty(activeDoc)) saveDocWithHooks(activeDoc);
+    if (settings.autoSave === 'onFocusChange' && activeDoc) autoSave(activeDoc);
   });
-  window.addEventListener('blur', () => { if (settings.autoSave === 'onFocusChange') saveAllFiles(); });
+  window.addEventListener('blur', () => { if (settings.autoSave === 'onFocusChange') allDocs().forEach(autoSave); });
   // Fires once per file per marker owner — a diagnostics burst across a workspace is
   // hundreds of events, each rebuilding every problem count. One update per frame.
   let markersFrame = 0;
@@ -871,7 +945,6 @@ initBreadcrumbs({
   isDirty: () => isDirty(activeDoc),
 });
 
-const LSP_TO_MARKER_SEVERITY = { 1: 8, 2: 4, 3: 2, 4: 1 };
 const MARKER_ERROR = 8;
 const MARKER_WARNING = 4;
 
@@ -884,13 +957,7 @@ function problemGroups() {
     for (const g of lsp.getAllDiagnostics()) {
       groups.push({
         file: g.path ? fileKeyForPath(g.path) : g.uri,
-        items: g.diagnostics.map((d) => ({
-          severity: LSP_TO_MARKER_SEVERITY[d.severity] || 2,
-          message: d.message,
-          source: d.source,
-          line: d.range.start.line + 1,
-          column: d.range.start.character + 1,
-        })),
+        items: g.diagnostics.map(problemItem),
       });
     }
   }

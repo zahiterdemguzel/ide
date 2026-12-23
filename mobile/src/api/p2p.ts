@@ -22,12 +22,18 @@ const CHUNK_CHARS = 64 * 1024;
 const PART = '+';
 const LAST_PART = '.';
 
+// Never cut through a surrogate pair: each part is encoded to UTF-8 on its own.
+const splitsPair = (text: string, at: number) =>
+  /[\uD800-\uDBFF]/.test(text[at - 1]) && /[\uDC00-\uDFFF]/.test(text[at] || '');
+
 export function splitFrame(text: string): string[] {
   if (text.length <= CHUNK_CHARS) return [text];
   const parts: string[] = [];
-  for (let at = 0; at < text.length; at += CHUNK_CHARS) {
-    const isLast = at + CHUNK_CHARS >= text.length;
-    parts.push((isLast ? LAST_PART : PART) + text.slice(at, at + CHUNK_CHARS));
+  for (let at = 0; at < text.length;) {
+    let end = Math.min(at + CHUNK_CHARS, text.length);
+    if (splitsPair(text, end)) end -= 1;
+    parts.push((end === text.length ? LAST_PART : PART) + text.slice(at, end));
+    at = end;
   }
   return parts;
 }

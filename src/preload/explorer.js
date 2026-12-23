@@ -25,8 +25,10 @@ module.exports = {
   openCadFile: (file) => ipcRenderer.invoke('open-cad-file', file),
   readText: (file) => ipcRenderer.invoke('read-text', file),
   readTextAbs: (abs) => ipcRenderer.invoke('read-text-abs', abs),
-  writeText: (file, text) => ipcRenderer.invoke('write-text', { file, text }),
-  writeTextAbs: (abs, text) => ipcRenderer.invoke('write-text-abs', { abs, text }),
+  // `opts` = { expected, root }: see write-text in main/explorer.js.
+  writeText: (file, text, opts) => ipcRenderer.invoke('write-text', { ...opts, file, text }),
+  writeTextAbs: (abs, text, opts) => ipcRenderer.invoke('write-text-abs', { ...opts, abs, text }),
+  setEditorOpenFiles: (files) => ipcRenderer.send('editor-open-files', files),
   // Resolve a repo-relative path to a file:// URL (the editor's HTML preview).
   fileUrl: (file) => ipcRenderer.invoke('file-url', file),
   resolveLinkPath: (raw, baseDir) => ipcRenderer.invoke('resolve-link-path', raw, baseDir),

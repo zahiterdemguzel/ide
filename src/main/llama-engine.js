@@ -176,6 +176,13 @@ function withGenLock(fn) {
   return run;
 }
 
+// Chat turns running or queued. Unloading waits for the lock, so the turns using the
+// model are aborted first; freeing it under a running one crashes the native code.
+const turns = new Set(); // { name, controller }
+function interruptTurns(affects = () => true) {
+  for (const turn of turns) if (affects(turn.name)) turn.controller.abort();
+}
+
 // --- one stateless generation turn -------------------------------------------
 // Runs a single model turn from the full history and streams Ollama-shaped chunks
 // to onChunk. Stops as soon as the model emits function call(s) (the CLI executes
@@ -184,9 +191,15 @@ function withGenLock(fn) {
 async function chat(ollamaBody = {}, { onChunk, signal } = {}) {
   const name = String(ollamaBody.model || '');
   clearIdleTimer();
+  const turn = { name, controller: new AbortController() };
+  turns.add(turn);
+  const assertNotInterrupted = () => {
+    if (turn.controller.signal.aborted) throw new Error(`Local model "${name}" was unloaded before it finished replying.`);
+  };
   return withGenLock(async () => {
     clearIdleTimer();
     try {
+      assertNotInterrupted();
       const { model } = await loadModel(name);
       const promptTokens = estimatePromptTokens(model, ollamaBody);
       console.error('[custom-models]', name, 'incoming prompt ~', promptTokens, 'tokens');
@@ -194,6 +207,7 @@ async function chat(ollamaBody = {}, { onChunk, signal } = {}) {
         throw new Error(`This session's prompt is ~${promptTokens} tokens, larger than the local model limit (${CTX_MAX}). Disable some MCP servers/tools for this session or use a smaller system prompt — local models can't hold a prompt this big.`);
       }
       const llamaChat = await ensureContext(desiredContextSize(promptTokens, model.trainContextSize));
+      assertNotInterrupted();
       const history = buildHistory(ollamaBody.messages);
       const functions = buildFunctions(ollamaBody.tools);
       const toolNames = functions ? Object.keys(functions) : [];
@@ -217,7 +231,7 @@ async function chat(ollamaBody = {}, { onChunk, signal } = {}) {
       const res = await llamaChat.generateResponse(history, {
         ...buildGenOptions(ollamaBody.options),
         functions,
-        signal,
+        signal: signal ? AbortSignal.any([signal, turn.controller.signal]) : turn.controller.signal,
         stopOnAbortSignal: true,
         onTextChunk(piece) {
           if (!piece) return;
@@ -229,6 +243,8 @@ async function chat(ollamaBody = {}, { onChunk, signal } = {}) {
           if (mode === 'stream') flushPending();
         },
       });
+
+      assertNotInterrupted();
 
       let toolCalls = toToolCalls(res.functionCalls);
       let salvaged = false;
@@ -247,6 +263,7 @@ async function chat(ollamaBody = {}, { onChunk, signal } = {}) {
 
       return { model: name, message: { role: 'assistant', content: suppressText ? '' : text, tool_calls: toolCalls }, done: true, done_reason: reason, prompt_eval_count: 0, eval_count: 0 };
     } finally {
+      turns.delete(turn);
       scheduleIdleUnload();
     }
   });
@@ -267,16 +284,33 @@ async function listInstalled() {
 }
 
 const activeDownloads = new Map(); // name -> downloader
+const activePulls = new Map(); // name -> { promise, pct }, from request to finish
 const cancelledPulls = new Set(); // names whose in-flight pull the user cancelled
 
 // Download a GGUF for `name` from the node-llama-cpp `source` URI, reporting the
 // same { phase, pct, done, error } progress shape the renderer already handles
 // (via parsePullProgress). Cancelable through cancelPull(name); resolves to
-// { cancelled } so callers can tell a user cancel from a finished download.
-async function pull(source, name, onProgress) {
+// { cancelled } so callers can tell a user cancel from a finished download. Asking
+// again for a model already downloading joins that download: two would write one file.
+function pull(source, name, onProgress) {
+  const active = activePulls.get(name);
+  if (active) return active.promise;
+  const entry = { promise: null, pct: 0 };
+  activePulls.set(name, entry);
+  entry.promise = download(source, name, (progress) => {
+    if (progress && typeof progress.pct === 'number') entry.pct = progress.pct;
+    if (onProgress) onProgress(progress);
+  }).finally(() => activePulls.delete(name));
+  return entry.promise;
+}
+
+// Percent downloaded so far, or null when `name` isn't downloading.
+const pullProgress = (name) => (activePulls.has(name) ? activePulls.get(name).pct : null);
+
+async function download(source, name, onProgress) {
   cancelledPulls.delete(name);
   fs.mkdirSync(MODELS_DIR, { recursive: true });
-  const report = (status) => { if (onProgress) onProgress(parsePullProgress(status)); };
+  const report = (status) => onProgress(parsePullProgress(status));
   try {
     const { createModelDownloader } = await nlc();
     const downloader = await createModelDownloader({
@@ -314,20 +348,26 @@ function cancelPull(name) {
 }
 
 async function remove(name) {
-  if (loaded && loaded.name === name) await unload();
-  const file = modelPathFor(name);
-  try { fs.rmSync(file, { force: true }); } catch { /* may be locked briefly */ }
+  interruptTurns((turnModel) => turnModel === name);
+  await withGenLock(async () => {
+    if (loaded && loaded.name === name) await unload();
+    try { fs.rmSync(modelPathFor(name), { force: true }); } catch { /* may be locked briefly */ }
+  });
 }
 
 async function removeAll() {
-  await unload();
-  try { fs.rmSync(LLAMA_DIR, { recursive: true, force: true }); } catch { /* may be locked briefly */ }
+  interruptTurns();
+  await withGenLock(async () => {
+    await unload();
+    try { fs.rmSync(LLAMA_DIR, { recursive: true, force: true }); } catch { /* may be locked briefly */ }
+  });
 }
 
 // Tear down on quit so nothing keeps the GPU/model memory or a partial download.
 async function stop() {
   for (const name of [...activeDownloads.keys()]) cancelPull(name);
-  await unload();
+  interruptTurns();
+  await withGenLock(() => unload());
 }
 
 // Rough machine memory probe reused by the fit warning. VRAM comes from
@@ -352,6 +392,7 @@ module.exports = {
   chat,
   listInstalled,
   pull,
+  pullProgress,
   cancelPull,
   remove,
   removeAll,

@@ -74,3 +74,10 @@ export function applyAdjustments(src, dst, v) {
     dst[i + 3] = src[i + 3];
   }
 }
+
+// An animated WebP (the VP8X header's animation bit). A canvas keeps only one
+// frame, so adjusting such a file would destroy it.
+export function isAnimatedWebp(base64) {
+  const head = atob(base64.slice(0, 32));
+  return head.startsWith('RIFF') && head.slice(8, 16) === 'WEBPVP8X' && (head.charCodeAt(20) & 2) !== 0;
+}

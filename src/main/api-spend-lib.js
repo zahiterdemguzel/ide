@@ -43,6 +43,16 @@ const FAMILY_FALLBACK = [
 ];
 const PRICE_KEYS_LONGEST_FIRST = Object.keys(MODEL_PRICES).sort((a, b) => b.length - a.length);
 
+// These keys price a whole generation, minor versions included (Opus 4.1, Sonnet 4.6).
+const GENERATION_KEYS = new Set(['claude-opus-4', 'claude-sonnet-4']);
+// A minor version the key doesn't name (`-6`), as opposed to a release date (`-20250929`).
+const OTHER_MINOR_VERSION = /^-\d{1,2}(?!\d)/;
+
+function keyCovers(key, id) {
+  if (!id.startsWith(key)) return false;
+  return GENERATION_KEYS.has(key) || !OTHER_MINOR_VERSION.test(id.slice(key.length));
+}
+
 const CACHE_WRITE_5M_MULTIPLIER = 1.25;
 const CACHE_WRITE_1H_MULTIPLIER = 2;
 const FAST_MODE_MULTIPLIER = 2;
@@ -53,7 +63,7 @@ const HAIKU_5_5_LONG_PROMPT_MULTIPLIER = 5;
 
 function priceKeyFor(model) {
   const id = String(model || '').toLowerCase();
-  const exact = PRICE_KEYS_LONGEST_FIRST.find((key) => id.startsWith(key));
+  const exact = PRICE_KEYS_LONGEST_FIRST.find((key) => keyCovers(key, id));
   if (exact) return exact;
   const family = FAMILY_FALLBACK.find(([word]) => id.includes(word));
   return family ? family[1] : 'claude-opus-5-5';

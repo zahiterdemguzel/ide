@@ -176,6 +176,10 @@ test('findExecutable: searches dirs in order, tries PATHEXT on Windows, accepts 
   assert.equal(findExecutable('nope', ['/a'], { platform: 'darwin', isFile }), null);
   assert.equal(findExecutable('/c/gopls', [], { platform: 'darwin', isFile }), '/c/gopls');
   assert.equal(findExecutable('intelephense', ['C:\\npm'], { platform: 'win32', isFile, pathext: '.EXE;.CMD' }), 'C:\\npm\\intelephense.cmd');
+  // npm also leaves an extensionless sh shim there, which Windows can't run.
+  files.add('C:\\npm\\intelephense');
+  assert.equal(findExecutable('intelephense', ['C:\\npm'], { platform: 'win32', isFile, pathext: '.EXE;.CMD' }), 'C:\\npm\\intelephense.cmd');
+  assert.equal(findExecutable('intelephense.cmd', ['C:\\npm'], { platform: 'win32', isFile, pathext: '.EXE;.CMD' }), 'C:\\npm\\intelephense.cmd');
 });
 
 test('parseLoginShellPath: extracts the PATH between markers despite rc-file noise', () => {

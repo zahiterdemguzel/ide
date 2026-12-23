@@ -11,6 +11,7 @@ const previewBtn = document.getElementById('diff-preview');
 const editorTabs = document.getElementById('editor-tabs');
 const editorStatus = document.getElementById('editor-status');
 const conflictBar = document.getElementById('editor-conflict');
+const encodingBar = document.getElementById('editor-encoding');
 const runSplit = document.getElementById('run-split');
 const jsonBar = document.getElementById('editor-json-actions');
 
@@ -31,6 +32,7 @@ export function hideDiff() {
   editorTabs.hidden = true;
   editorStatus.hidden = true;
   conflictBar.hidden = true;
+  encodingBar.hidden = true;
   diffBody.classList.remove('has-editor');
 }
 export function showDiffContainer() { diffView.style.display = 'flex'; runSplit.hidden = true; }

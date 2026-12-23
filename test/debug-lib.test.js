@@ -120,16 +120,16 @@ test('newestBundledDebugpy: picks the highest debugpy extension version', () => 
 
 // --- runInTerminal ---
 
-test('shellCommandLine: POSIX quoting leaves plain words bare and single-quotes the rest', () => {
+test('shellCommandLine: POSIX quoting leaves plain words bare and quotes the rest', () => {
   assert.equal(
     shellCommandLine(['/v/bin/python', '/x/launcher', '--', '/my dir/a.py', "it's"], 'darwin'),
-    "/v/bin/python /x/launcher -- '/my dir/a.py' 'it'\\''s'",
+    '/v/bin/python /x/launcher -- "/my dir/a.py" "it\'s"',
   );
 });
 
 test('shellCommandLine: PowerShell needs the call operator before a quoted program', () => {
-  assert.equal(shellCommandLine(['C:\\Py 3\\python.exe', 'a b'], 'win32'), "& 'C:\\Py 3\\python.exe' 'a b'");
-  assert.equal(shellCommandLine(['python', "it's"], 'win32'), "python 'it''s'");
+  assert.equal(shellCommandLine(['C:\\Py 3\\python.exe', 'a b'], 'win32'), '& "C:\\Py 3\\python.exe" "a b"');
+  assert.equal(shellCommandLine(['python', "it's"], 'win32'), 'python "it\'s"');
 });
 
 test('terminalEnv: drops the null "unset" entries and stringifies values', () => {

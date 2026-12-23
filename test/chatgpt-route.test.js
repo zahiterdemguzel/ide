@@ -89,13 +89,28 @@ test('a non-streaming request gets one assembled message with the tool call', as
   });
 });
 
-test('a stream cut off before its completed event still ends with message_stop', async () => {
+test('a stream cut off before its completed event is reported as an error, not a finished answer', async () => {
   await withRoute((res) => {
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.end(sse([{ type: 'response.output_text.delta', delta: 'partial' }]));
   }, async (port) => {
     const { text } = await post(port, '/v1/messages', askBody);
-    assert.match(text, /event: message_stop/);
+    assert.match(text, /event: error/);
+    assert.doesNotMatch(text, /event: message_stop/);
+    const buffered = await post(port, '/v1/messages', { ...askBody, stream: false });
+    assert.equal(buffered.status, 502);
+    assert.equal(JSON.parse(buffered.text).type, 'error');
+  });
+});
+
+test('a request that leaves out `stream` gets one JSON message', async () => {
+  await withRoute((res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(sse([{ type: 'response.output_text.delta', delta: 'Hello' }, { type: 'response.completed', response: {} }]));
+  }, async (port) => {
+    const { stream: _stream, ...body } = askBody;
+    const { text } = await post(port, '/v1/messages', body);
+    assert.equal(JSON.parse(text).content[0].text, 'Hello');
   });
 });
 

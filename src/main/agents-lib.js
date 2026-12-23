@@ -7,6 +7,8 @@
 // Both are parsed into one shape so the settings page edits them the same way:
 //   { provider, id, name, description, model, tools[], color, effort, sandbox,
 //     instructions, extra }
+// plus `noTools: true` on a Claude agent whose file says `tools: []` (no tools at all),
+// which an empty `tools` alone can't tell from a missing key (every tool).
 // `extra` is every part of the file this model doesn't understand (unknown
 // frontmatter keys, TOML tables such as [mcp_servers.x]) kept verbatim, so editing
 // an agent in the UI never drops settings the user wrote by hand.
@@ -66,6 +68,39 @@ function splitFrontmatterBlocks(frontmatterText) {
   return blocks;
 }
 
+// The indented lines continuing a key's value; an unindented comment ends them.
+function continuationLines(block) {
+  const rest = block.lines.slice(1);
+  const end = rest.findIndex((line) => line.trim() && !/^\s/.test(line));
+  return end === -1 ? rest : rest.slice(0, end);
+}
+
+// YAML folding: a line break is a space, a blank line is a newline.
+const foldLines = (lines, newline = '\n') => lines.reduce((text, line) => {
+  if (!line) return text + newline;
+  return text && !text.endsWith(newline) ? `${text} ${line}` : text + line;
+}, '');
+
+// A key's whole string value, which YAML lets span lines: a `|` (literal) or `>`
+// (folded) block, or a quoted/plain scalar continued on indented lines.
+function parseYamlString(block) {
+  if (!block) return '';
+  const inline = block.inline.trim();
+  const rest = continuationLines(block);
+  const blockStyle = /^([|>])[-+\d]*(?:\s+#.*)?$/.exec(inline);
+  if (blockStyle) {
+    const indents = rest.filter((line) => line.trim()).map((line) => /^\s*/.exec(line)[0].length);
+    const lines = rest.map((line) => line.slice(indents[0] || 0).trimEnd());
+    return (blockStyle[1] === '|' ? lines.join('\n') : foldLines(lines)).trim();
+  }
+  while (rest.length && !rest[rest.length - 1].trim()) rest.pop();
+  const newline = inline.startsWith('"') ? '\\n' : '\n';
+  return parseYamlScalar(foldLines([inline, ...rest.map((line) => line.trim())].slice(inline ? 0 : 1), newline));
+}
+
+// Split on the commas between tools, not those inside a rule: `Bash(git add, git log)`.
+const splitTools = (text) => text.split(/,(?![^()]*\))/);
+
 function blockListItems(block) {
   return block.lines.slice(1)
     .map((line) => /^\s*-\s+(.*)$/.exec(line))
@@ -75,13 +110,16 @@ function blockListItems(block) {
 
 function parseToolList(block) {
   if (!block) return [];
-  const inline = block.inline.trim();
-  const items = inline ? parseYamlScalar(inline).replace(/^\[|\]$/g, '').split(',') : blockListItems(block);
+  const items = block.inline.trim()
+    ? splitTools(parseYamlString(block).replace(/^\[|\]$/g, ''))
+    : blockListItems(block);
   return items.map((item) => parseYamlScalar(String(item))).filter(Boolean);
 }
 
+const withoutBom = (text) => String(text).replace(/^\uFEFF/, '');
+
 function parseClaudeAgent(text, id) {
-  const normalized = String(text).replace(/\r\n/g, '\n');
+  const normalized = withoutBom(text).replace(/\r\n/g, '\n');
   const agent = {
     provider: 'claude', id, name: id, description: '', model: '', tools: [], color: '',
     effort: '', sandbox: '', instructions: '', extra: '',
@@ -93,12 +131,13 @@ function parseClaudeAgent(text, id) {
   }
   const blocks = splitFrontmatterBlocks(match[1]);
   const byKey = (key) => blocks.find((block) => block.key === key);
-  const scalar = (key) => (byKey(key) ? parseYamlScalar(byKey(key).inline) : '');
+  const scalar = (key) => parseYamlString(byKey(key));
   agent.name = scalar('name') || id;
   agent.description = scalar('description');
   agent.model = scalar('model');
   agent.color = scalar('color');
   agent.tools = parseToolList(byKey('tools'));
+  if (byKey('tools')?.inline.trim() && !agent.tools.length) agent.noTools = true;
   agent.extra = blocks.filter((block) => !CLAUDE_KNOWN_KEYS.includes(block.key))
     .map((block) => block.lines.join('\n')).join('\n').trim();
   agent.instructions = match[2].replace(/^\n+/, '').replace(/\s+$/, '');
@@ -108,6 +147,7 @@ function parseClaudeAgent(text, id) {
 function serializeClaudeAgent(agent) {
   const lines = ['---', `name: ${formatYamlScalar(agent.name)}`, `description: ${formatYamlScalar(agent.description || '')}`];
   if (agent.tools?.length) lines.push(`tools: ${agent.tools.join(', ')}`);
+  else if (agent.noTools) lines.push('tools: []');
   if (agent.model) lines.push(`model: ${formatYamlScalar(agent.model)}`);
   if (agent.color) lines.push(`color: ${formatYamlScalar(agent.color)}`);
   if (agent.extra) lines.push(agent.extra);
@@ -168,7 +208,7 @@ function splitTomlEntries(text) {
 }
 
 function parseCodexAgent(text, id) {
-  const { entries, tail } = splitTomlEntries(String(text).replace(/\r\n/g, '\n'));
+  const { entries, tail } = splitTomlEntries(withoutBom(text).replace(/\r\n/g, '\n'));
   const valueOf = (key) => {
     const entry = entries.find((candidate) => candidate.key === key);
     return entry ? parseTomlString(entry.value) : '';

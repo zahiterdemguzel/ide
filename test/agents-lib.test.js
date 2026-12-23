@@ -92,3 +92,40 @@ test('agentProblem: names the first missing piece', () => {
   assert.equal(agentProblem({ ...ok, provider: 'x' }), 'agents.error.provider');
   assert.equal(agentProblem({ provider: 'codex', name: 'Any Name', instructions: 'x' }), null);
 });
+
+const claudeWith = (frontmatter) => parseClaudeAgent(`---\nname: a\n${frontmatter}\n---\nbody`, 'a');
+const roundTrip = (agent) => parseClaudeAgent(serializeClaudeAgent(agent), agent.id);
+
+test('claude: descriptions spanning lines survive an edit', () => {
+  const cases = [
+    ['description: |\n  First line.\n    indented\n\n  Last: line.\nmodel: opus', 'First line.\n  indented\n\nLast: line.'],
+    ['description: >-\n  Folded\n  text.\n\n  Next.\nmodel: opus', 'Folded text.\nNext.'],
+    ['description: Plain text\n  continued here\n# note\nmodel: opus', 'Plain text continued here'],
+    ['description: "Quoted\n  text"\nmodel: opus', 'Quoted text'],
+    ['description:\n  On the next line\nmodel: opus', 'On the next line'],
+  ];
+  for (const [frontmatter, description] of cases) {
+    const agent = claudeWith(frontmatter);
+    assert.equal(agent.description, description);
+    assert.equal(agent.model, 'opus');
+    assert.deepEqual(roundTrip(agent), agent);
+  }
+});
+
+test('claude: "no tools" stays different from "every tool"', () => {
+  const none = claudeWith('description: d\ntools: []');
+  assert.equal(none.noTools, true);
+  assert.match(serializeClaudeAgent(none), /^tools: \[\]$/m);
+  assert.deepEqual(roundTrip(none), none);
+  assert.doesNotMatch(serializeClaudeAgent(claudeWith('description: d')), /^tools:/m);
+  assert.match(serializeClaudeAgent({ ...none, tools: ['Read'] }), /^tools: Read$/m);
+});
+
+test('claude: commas inside a tool rule do not split it', () => {
+  assert.deepEqual(claudeWith('description: d\ntools: Read, Bash(git add:*, git log:*)').tools, ['Read', 'Bash(git add:*, git log:*)']);
+});
+
+test('a leading byte-order mark is ignored', () => {
+  assert.equal(parseClaudeAgent(`\uFEFF${claudeFile}`, 'x').name, 'code-reviewer');
+  assert.equal(parseCodexAgent(`\uFEFF${codexFile}`, 'x').name, 'reviewer');
+});

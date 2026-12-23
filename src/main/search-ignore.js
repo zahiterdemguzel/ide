@@ -34,6 +34,13 @@ function shouldSkipDir(name) {
   return name.startsWith('.') && !DOT_DIR_ALLOWLIST.has(name);
 }
 
+// Whether a changed path ('/'-separated, repo-relative) is worth telling the
+// renderer about: anything outside a skipped top-level dir, plus files open in the
+// editor wherever they are.
+function isReportedChange(rel, openFiles) {
+  return openFiles.has(rel) || !shouldSkipDir(rel.split('/')[0]);
+}
+
 // git-grep pathspecs that exclude every named ignored dir at any depth, so the
 // references search prunes the same folders the filename walk does (git grep
 // already honours .gitignore, but --untracked would otherwise dive into e.g. an
@@ -48,5 +55,5 @@ function shouldSkipDir(name) {
 const GREP_EXCLUDE_PATHSPECS = [...IGNORED_DIRS].map((d) => `:(exclude,glob)**/${d}/**`);
 
 module.exports = {
-  IGNORED_DIRS, shouldSkipDir, GREP_EXCLUDE_PATHSPECS,
+  IGNORED_DIRS, shouldSkipDir, isReportedChange, GREP_EXCLUDE_PATHSPECS,
 };

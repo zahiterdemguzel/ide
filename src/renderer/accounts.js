@@ -686,7 +686,11 @@ async function runLoginTerminal({ title, command, termName }) {
         const res = await window.api.termCreate({
           cols: term.cols || 80, rows: term.rows || 20, name: termName, kind: 'login', ...command,
         });
-        login.termId = res && res.id;
+        const id = res && res.id;
+        // Closed while the command was starting: teardown had no id to kill yet.
+        if (login.term !== term) { if (id) window.api.termKill(id); return; }
+        login.termId = id;
+        if (res && res.error) { term.write(res.error); return; }
         term.focus();
       });
     },

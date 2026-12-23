@@ -84,7 +84,7 @@ async function handleChatgptRequest(req, res, body, path, options) {
 async function relayStream(upstreamRes, res, request) {
   const messageId = `msg_gpt_${++messageSeq}_${Date.now()}`;
   const state = lib.newStreamState({ messageId, model: request.model });
-  const streaming = request.stream !== false;
+  const streaming = request.stream === true;
   const collected = [];
   const emit = (event) => { if (streaming) sseWrite(res, event); else collected.push(event); };
   if (streaming) res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
@@ -92,8 +92,12 @@ async function relayStream(upstreamRes, res, request) {
   const parser = lib.createSseParser((event) => { for (const out of lib.responsesEventToAnthropic(event, state)) emit(out); });
   upstreamRes.on('data', (chunk) => parser.feed(chunk));
   await new Promise((resolve) => { upstreamRes.on('end', resolve); upstreamRes.on('close', resolve); });
-  // A stream that ended without its completed event still has to end properly for the CLI.
-  if (!state.finished) for (const out of lib.responsesEventToAnthropic({ type: 'response.completed', response: {} }, state)) emit(out);
+  // Ending without a completed event means the answer was cut off. Say so: passed off as
+  // finished, the CLI would act on half a sentence or half a tool call instead of retrying.
+  if (!state.finished) {
+    const cutOff = { type: 'error', error: { message: 'ChatGPT closed the connection before the answer was finished' } };
+    for (const out of lib.responsesEventToAnthropic(cutOff, state)) emit(out);
+  }
   if (streaming) { res.end(); return; }
   const failed = collected.find((e) => e.type === 'error');
   if (failed) { sendJson(res, 502, failed); return; }

@@ -334,3 +334,10 @@ test('effectiveCapabilities: dynamic registrations add or override features', ()
   registrations.delete('1');
   assert.equal(conv.effectiveCapabilities({}, registrations).documentFormattingProvider, undefined);
 });
+
+test('problemItem reads what toEditorDiagnostic produces (1-based line, Monaco severity)', () => {
+  const lsp = { severity: 2, message: 'unused', source: 'ts', code: 6133, range: { start: { line: 4, character: 2 }, end: { line: 4, character: 9 } } };
+  assert.deepEqual(conv.problemItem(conv.toEditorDiagnostic(lsp)), {
+    severity: 4, message: 'unused', source: 'ts', line: 5, column: 3,
+  });
+});

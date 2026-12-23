@@ -13,6 +13,6 @@ module.exports = {
   dbDeleteRow: (file, table, rowid, originalRow) =>
     ipcRenderer.invoke('db-delete-row', { file, table, rowid, originalRow }),
   dbQuery: (file, sql) => ipcRenderer.invoke('db-query', { file, sql }),
-  dbSave: (file) => ipcRenderer.invoke('db-save', file),
+  dbSave: (file, force) => ipcRenderer.invoke('db-save', { file, force }),
   dbClose: (rel) => ipcRenderer.invoke('db-close', rel),
 };

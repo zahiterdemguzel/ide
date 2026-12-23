@@ -37,6 +37,13 @@ const debugpyProbeCache = new Map();
 
 function killWithEscalation(proc) {
   if (!proc || proc.exitCode != null) return;
+  // Killing only the shell would leave its build running, and Windows can't signal
+  // a process tree.
+  if (process.platform === 'win32' && proc.pid) {
+    const killer = spawn('taskkill', ['/pid', String(proc.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+    killer.on('error', () => { try { proc.kill(); } catch { /* already gone */ } });
+    return;
+  }
   try { proc.kill('SIGTERM'); } catch { /* already gone */ }
   const timer = setTimeout(() => {
     if (proc.exitCode == null) {

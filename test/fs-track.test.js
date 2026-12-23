@@ -1,6 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert');
-const { isBulkVcsCommand, tracksFs, editedFilePath, serialFsPlan } = require('../src/main/fs-track');
+const { isBulkVcsCommand, tracksFs, editedFilePath, serialFsPlan, parseStatusZ } = require('../src/main/fs-track');
 
 test('bulk working-tree movers are detected', () => {
   for (const c of [
@@ -264,4 +264,20 @@ test('existingFileAction: no hunk never sweeps in another session and never drop
   // The session already holds ops: an un-derivable change must force the
   // whole-file fallback instead of vanishing behind the older ops' clean replay.
   assert.strictEqual(existingFileAction(null, true, 'none'), 'opaque');
+});
+
+test('git state moves run through the PowerShell tool are not the session\'s work', () => {
+  const { turnFsPlan } = require('../src/main/fs-track');
+  const pull = { hook_event_name: 'PostToolUse', tool_name: 'PowerShell', tool_input: { command: 'git pull; npm test' } };
+  assert.equal(tracksFs(pull), false);
+  assert.equal(turnFsPlan(pull, true), 'snapshot');
+  assert.equal(tracksFs({ tool_name: 'PowerShell', tool_input: { command: 'python build.py' } }), true);
+});
+
+test('parseStatusZ: paths come back verbatim, spaces and arrows included', () => {
+  assert.deepEqual(parseStatusZ(' M b c.txt\0?? new -> file.txt\0'), [
+    { xy: ' M', rel: 'b c.txt' },
+    { xy: '??', rel: 'new -> file.txt' },
+  ]);
+  assert.deepEqual(parseStatusZ(''), []);
 });

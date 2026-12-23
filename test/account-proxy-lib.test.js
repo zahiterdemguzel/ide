@@ -93,3 +93,12 @@ test('canMeterThroughProxy: the session\'s own key is fine, another route is not
   assert.equal(lib.canMeterThroughProxy({ ANTHROPIC_API_KEY: 'sk', ANTHROPIC_BASE_URL: 'http://x' }, {}), false);
   assert.equal(lib.canMeterThroughProxy({ ANTHROPIC_API_KEY: 'sk' }, { CLAUDE_CODE_USE_BEDROCK: '1' }), false);
 });
+
+test('isLocalCliRequest: a web page is refused, a spawned CLI is not', () => {
+  assert.equal(lib.isLocalCliRequest({ host: '127.0.0.1:4000' }, 4000), true);
+  assert.equal(lib.isLocalCliRequest({ host: 'localhost:4000' }, 4000), true);
+  assert.equal(lib.isLocalCliRequest({ host: '127.0.0.1:4000', origin: 'https://evil.test' }, 4000), false);
+  assert.equal(lib.isLocalCliRequest({ host: '127.0.0.1:4000', origin: 'null' }, 4000), false);
+  assert.equal(lib.isLocalCliRequest({ host: 'evil.test:4000' }, 4000), false); // DNS rebinding
+  assert.equal(lib.isLocalCliRequest({}, 4000), false);
+});

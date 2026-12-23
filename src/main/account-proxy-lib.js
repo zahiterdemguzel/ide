@@ -64,6 +64,15 @@ function splitMeteredPath(url) {
   return { accountId, path: path.startsWith('/') ? path : `/${path}` };
 }
 
+// Whether a request can have come from a CLI this app spawned. The local proxies
+// lend out the user's logins, and any web page can reach a loopback port: a page's
+// own request carries an Origin, and one that rebinds its DNS name to 127.0.0.1
+// carries that name as Host. The CLIs send neither.
+function isLocalCliRequest(headers, port) {
+  if (!headers || headers.origin !== undefined) return false;
+  return headers.host === `127.0.0.1:${port}` || headers.host === `localhost:${port}`;
+}
+
 // Whether a request creates a message (the only billed call; count_tokens isn't).
 function isBilledMessagesRequest(method, path) {
   return method === 'POST' && /^\/v1\/messages(\?|$)/.test(path);
@@ -122,6 +131,6 @@ function isLoginRefused(status) {
 module.exports = {
   UPSTREAM_HOST, HOP_BY_HOP_HEADERS, LOGIN_REREAD_MS,
   canRouteThroughProxy, proxyRouteEnv, carriesClaudeLogin, upstreamHeaders,
-  splitMeteredPath, isBilledMessagesRequest, canMeterThroughProxy,
+  isLocalCliRequest, splitMeteredPath, isBilledMessagesRequest, canMeterThroughProxy,
   isCachedLoginFresh, loginAction, isLoginRefused,
 };

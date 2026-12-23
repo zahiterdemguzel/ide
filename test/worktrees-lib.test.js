@@ -4,7 +4,7 @@ const path = require('path');
 const {
   WORKTREES_REL, worktreeName, branchNameFor, worktreesRoot, worktreePath,
   branchSlug, titledBranchFor,
-  isUnder, copyRoots, applySkipList, prescanRows, isMergeConflict, removeVerdict,
+  isUnder, retargetLink, copyRoots, applySkipList, prescanRows, isMergeConflict, removeVerdict,
 } = require('../src/main/worktrees-lib');
 
 const ID = '9f1c2b3a-4d5e-6f70-8192-a3b4c5d6e7f8';
@@ -201,4 +201,14 @@ test('removeVerdict: recoverable states warn but are allowed', () => {
 
 test('removeVerdict: a clean merged worktree removes with no warning', () => {
   assert.deepEqual(removeVerdict({}), { allow: true, reason: '', warn: [] });
+});
+
+test('retargetLink: links into the project lead to the worktree copy, others are kept', () => {
+  const main = path.resolve('/proj');
+  const dir = worktreePath(main, ID);
+  const at = (...p) => path.join(main, ...p);
+  assert.equal(retargetLink(at('packages', 'ui'), main, dir), path.join(dir, 'packages', 'ui'));
+  assert.equal(retargetLink(path.resolve('/elsewhere/lib'), main, dir), path.resolve('/elsewhere/lib'));
+  // Not copied into the worktree, so only the project has it.
+  assert.equal(retargetLink(at('vendor', 'big'), main, dir, ['vendor']), at('vendor', 'big'));
 });

@@ -195,3 +195,15 @@ test('a phone peer reaches ready over a direct data channel', { skip: !nodeDataC
   phone.close();
   assert.equal(p2p.linkCount(), 0);
 });
+
+test('a split never cuts through an emoji', () => {
+  const text = `{"a":"${'x'.repeat(3)}${'😀'.repeat(50)}"}`;
+  for (const size of [10, 11]) {
+    const parts = splitFrame(text, size);
+    // Each part crosses the channel as UTF-8 on its own.
+    const got = [];
+    const assemble = createFrameAssembler((f) => got.push(f));
+    for (const p of parts) assemble(Buffer.from(p, 'utf8').toString('utf8'));
+    assert.deepEqual(got, [text]);
+  }
+});

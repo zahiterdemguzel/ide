@@ -2,9 +2,9 @@
 // ResourceFormatText). A scene file is an INI-like list of sections —
 // `[gd_scene ...]` descriptor, `[ext_resource ...]`, `[sub_resource ...]`,
 // `[node ...]`, `[connection ...]` — each with `key = value` property lines.
-// Parsing keeps every attribute and property as its raw source string so a
-// file round-trips losslessly through parse → serialize; only the values an
-// edit touches are rewritten. No DOM / three.js here so it stays unit-testable.
+// Parsing keeps every attribute and property as its raw source string, and the
+// source text around them, so a file round-trips byte for byte through parse →
+// serialize; only the lines an edit touches are rewritten. No DOM / three.js here so it stays unit-testable.
 
 // --- tokenizing ------------------------------------------------------------
 
@@ -24,17 +24,17 @@ function unbalanced(s) {
   return inStr || depth > 0;
 }
 
-// Parse a `[tag key=value ...]` header line. Values can be quoted strings,
+// Parse a `[tag key=value ...]` header (Godot 3 wraps `groups=[...]` over several lines). Values can be quoted strings,
 // bare tokens, calls like ExtResource("1_ab"), or arrays — scanned with the
 // same depth/string tracking so an embedded `]` doesn't end the header.
 function parseHeaderLine(line) {
   let i = 1; // past '['
   const readWhile = (test) => { const s = i; while (i < line.length && test(line[i])) i++; return line.slice(s, i); };
-  const skipWs = () => readWhile((c) => c === ' ' || c === '\t');
-  const tag = readWhile((c) => c !== ' ' && c !== '\t' && c !== ']');
+  const isWs = (c) => c === ' ' || c === '\t' || c === '\n';
+  const tag = readWhile((c) => !isWs(c) && c !== ']');
   const attrs = [];
   for (;;) {
-    skipWs();
+    readWhile(isWs);
     if (i >= line.length || line[i] === ']') break;
     const key = readWhile((c) => c !== '=');
     i++; // '='
@@ -49,7 +49,7 @@ function parseHeaderLine(line) {
       else if (c === '(' || c === '[' || c === '{') depth++;
       else if (c === ')' || c === '}') depth--;
       else if (c === ']') { if (depth === 0) break; depth--; }
-      else if ((c === ' ' || c === '\t') && depth === 0) break;
+      else if (isWs(c) && depth === 0) break;
       i++;
     }
     attrs.push({ key: key.trim(), value: line.slice(start, i) });
@@ -59,30 +59,52 @@ function parseHeaderLine(line) {
 
 // --- parse / serialize -----------------------------------------------------
 
-export function parseTscn(text) {
-  const lines = text.split(/\r?\n/);
-  let header = null;
-  const sections = [];
-  let current = null;
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    if (trimmed.startsWith('[')) {
-      const sec = parseHeaderLine(trimmed);
-      if (!header && (sec.tag === 'gd_scene' || sec.tag === 'gd_resource')) { header = sec; current = null; continue; }
-      current = { ...sec, props: [] };
-      sections.push(current);
-      continue;
-    }
-    let value = line;
-    while (unbalanced(value) && i + 1 < lines.length) { i++; value += '\n' + lines[i]; }
-    const eq = value.indexOf('=');
-    if (eq < 0) continue;
-    const prop = { key: value.slice(0, eq).trim(), value: value.slice(eq + 1).trim() };
-    if (current) current.props.push(prop);
+// The exact source text behind each parsed section and property, so whatever an
+// edit leaves alone is written back byte for byte (comments, spacing, line
+// endings). Keyed by object identity: a copied section has no source and is
+// written in Godot's own layout.
+const sources = new WeakMap();
+
+const stripEol = (line) => line.replace(/\r?\n$/, '');
+
+// The logical line starting at `at`: following physical lines are joined until
+// the brackets and quotes balance.
+function readLogicalLine(lines, at) {
+  let text = stripEol(lines[at]), raw = lines[at], next = at + 1;
+  while (unbalanced(text) && next < lines.length) {
+    text += '\n' + stripEol(lines[next]);
+    raw += lines[next++];
   }
-  return { header, sections };
+  return { text, raw, next };
+}
+
+export function parseTscn(text) {
+  const lines = text.split(/(?<=\n)/);
+  const sections = [];
+  let header = null, current = null;
+  let lead = ''; // blank and comment lines, kept with whatever follows them
+  for (let i = 0; i < lines.length;) {
+    const trimmed = lines[i].trim();
+    if (!trimmed || trimmed.startsWith(';')) { lead += lines[i++]; continue; }
+    let entry = readLogicalLine(lines, i);
+    if (trimmed.startsWith('[')) {
+      // A header that never closes must not swallow the rest of the file.
+      if (unbalanced(entry.text)) entry = { text: trimmed, raw: lines[i], next: i + 1 };
+      const sec = parseHeaderLine(entry.text.trim());
+      sources.set(sec, { lead, raw: entry.raw, line: headerLine(sec) });
+      if (!header && (sec.tag === 'gd_scene' || sec.tag === 'gd_resource')) { header = sec; current = null; }
+      else { sec.props = []; current = sec; sections.push(sec); }
+    } else {
+      const eq = entry.text.indexOf('=');
+      if (eq < 0 || !current) { lead += entry.raw; i = entry.next; continue; }
+      const prop = { key: entry.text.slice(0, eq).trim(), value: entry.text.slice(eq + 1).trim() };
+      sources.set(prop, { lead, raw: entry.raw, ...prop });
+      current.props.push(prop);
+    }
+    lead = '';
+    i = entry.next;
+  }
+  return { header, sections, eol: text.includes('\r\n') ? '\r\n' : '\n', tail: lead };
 }
 
 function headerLine({ tag, attrs }) {
@@ -90,17 +112,36 @@ function headerLine({ tag, attrs }) {
 }
 
 export function serializeTscn(doc) {
-  const out = [headerLine(doc.header)];
+  const eol = doc.eol || '\n';
+  let out = '';
+  const write = (chunk) => {
+    if (chunk && out && !out.endsWith('\n')) out += eol;
+    out += chunk;
+  };
+  const writeLine = (line) => write(line.replace(/\n/g, eol) + eol);
+  const writeHeader = (sec, newLead) => {
+    const src = sources.get(sec), line = headerLine(sec);
+    write(src ? src.lead : newLead);
+    if (src && src.line === line) write(src.raw);
+    else writeLine(line);
+  };
+
+  writeHeader(doc.header, '');
   let prevTag = null;
   for (const sec of doc.sections) {
     // Godot lists consecutive property-less ext_resources as adjacent lines;
     // every other section is preceded by a blank line.
-    if (!(prevTag === 'ext_resource' && sec.tag === 'ext_resource')) out.push('');
-    out.push(headerLine(sec));
-    for (const p of sec.props) out.push(`${p.key} = ${p.value}`);
+    writeHeader(sec, prevTag === 'ext_resource' && sec.tag === 'ext_resource' ? '' : eol);
+    for (const p of sec.props) {
+      const src = sources.get(p);
+      if (src) write(src.lead);
+      if (src && src.key === p.key && src.value === p.value) write(src.raw);
+      else writeLine(`${p.key} = ${p.value}`);
+    }
     prevTag = sec.tag;
   }
-  return out.join('\n') + '\n';
+  write(doc.tail || '');
+  return out;
 }
 
 // --- value helpers ----------------------------------------------------------
@@ -218,7 +259,8 @@ export function addNode(doc, { parentPath, type, name, props = [], instance }) {
   return node;
 }
 
-// Remove a node and its whole subtree, plus any signal connections into it.
+// Remove a node and its whole subtree, plus any signal connections and
+// editable-children markers into it.
 export function removeNodeTree(doc, path) {
   if (path === '.') throw new Error('cannot remove the scene root');
   doc.sections = doc.sections.filter((s) => {
@@ -227,6 +269,7 @@ export function removeNodeTree(doc, path) {
       const from = attrStr(s, 'from'), to = attrStr(s, 'to');
       return !(from !== undefined && inSubtree(from, path)) && !(to !== undefined && inSubtree(to, path));
     }
+    if (s.tag === 'editable') return !inSubtree(attrStr(s, 'path') ?? '', path);
     return true;
   });
 }
@@ -263,19 +306,20 @@ export function reparentNode(doc, path, newParentPath) {
 }
 
 // Rewrite every path that lives under `fromPath` — the moved subtree's own
-// `parent` attributes and any connection endpoints into it. Shared by the
+// `parent` attributes, and any connection endpoint or `[editable]` path into it
+// (`external`; a duplicate leaves the original's alone). Shared by the
 // rename / reparent / duplicate operations, which differ only in where the
 // subtree ends up.
-function rebasePaths(doc, subtree, fromPath, toPath, { connections = true } = {}) {
+const PATH_ATTRS = { connection: ['from', 'to'], editable: ['path'] };
+function rebasePaths(doc, subtree, fromPath, toPath, { external = true } = {}) {
   const rebase = (p) => (p === fromPath ? toPath : toPath + p.slice(fromPath.length));
   for (const s of subtree) {
     const parent = attrStr(s, 'parent');
     if (parent !== undefined && inSubtree(parent, fromPath)) setAttr(s, 'parent', quote(rebase(parent)));
   }
-  if (!connections) return;
+  if (!external) return;
   for (const s of doc.sections) {
-    if (s.tag !== 'connection') continue;
-    for (const key of ['from', 'to']) {
+    for (const key of PATH_ATTRS[s.tag] || []) {
       const p = attrStr(s, key);
       if (p !== undefined && inSubtree(p, fromPath)) setAttr(s, key, quote(rebase(p)));
     }
@@ -287,15 +331,21 @@ function subtreeSections(doc, path) {
   return doc.sections.filter((s) => s.tag === 'node' && inSubtree(nodePathOf(s), path));
 }
 
+// The characters Godot refuses in node names, because paths are built from them.
+export function sanitizeNodeName(name) {
+  return name.replace(/[.:@/"%]/g, '').trim();
+}
+
 // Rename a node, deduplicating against its siblings like Godot does, and
 // rebase every descendant path and connection endpoint onto the new name.
-export function renameNode(doc, path, newName) {
+export function renameNode(doc, path, requestedName) {
   if (path === '.') throw new Error('cannot rename the scene root');
   const node = findNode(doc, path);
   if (!node) throw new Error(`node not found: ${path}`);
   const parentPath = attrStr(node, 'parent');
   const oldName = attrStr(node, 'name');
-  if (newName === oldName) return { path, name: oldName };
+  const newName = sanitizeNodeName(requestedName);
+  if (!newName || newName === oldName) return { path, name: oldName };
   const subtree = subtreeSections(doc, path);
   setAttr(node, 'name', quote(' ')); // free the old name before deduping
   const name = uniqueChildName(doc, parentPath, newName);
@@ -315,13 +365,14 @@ export function duplicateNode(doc, path) {
   const subtree = subtreeSections(doc, path);
   const copies = subtree.map((s) => ({
     tag: s.tag,
-    attrs: s.attrs.map((a) => ({ ...a })),
+    // unique_id identifies one node; Godot assigns the copy its own.
+    attrs: s.attrs.filter((a) => a.key !== 'unique_id').map((a) => ({ ...a })),
     props: s.props.map((p) => ({ ...p })),
   }));
   const name = uniqueChildName(doc, parentPath, attrStr(node, 'name'));
   setAttr(copies[0], 'name', quote(name));
   const newPath = parentPath === '.' ? name : parentPath + '/' + name;
-  rebasePaths(doc, copies, path, newPath, { connections: false });
+  rebasePaths(doc, copies, path, newPath, { external: false });
   const lastIndex = doc.sections.lastIndexOf(subtree[subtree.length - 1]);
   doc.sections.splice(lastIndex + 1, 0, ...copies);
   return newPath;

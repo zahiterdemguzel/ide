@@ -92,11 +92,11 @@ ipcMain.handle('db-insert-row', (_e, { file, table, values }) => call('db-insert
 ipcMain.handle('db-delete-row', (_e, { file, table, rowid, originalRow }) =>
   call('db-delete-row', { file, table, rowid, originalRow }));
 ipcMain.handle('db-query', (_e, { file, sql }) => call('db-query', { file, sql }));
-ipcMain.handle('db-save', (_e, file) => call('db-save', { file }));
+ipcMain.handle('db-save', (_e, { file, force }) => call('db-save', { file, force }));
 
-// Switching projects frees every cached database (and its in-memory copy of the
-// file). Unsaved edits in the old repo are dropped — the same as closing a folder.
+// Switching projects or worktrees frees every cached database (and its in-memory copy
+// of the file) except those with unsaved edits, which are there when the user returns.
 // Only bother if a worker exists — no databases were ever opened otherwise.
-onRepoChange(() => { if (worker) call('close-all', {}); });
+onRepoChange(() => { if (worker) call('close-clean', {}); });
 
 module.exports = { stopDbWorker };

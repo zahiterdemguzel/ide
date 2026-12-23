@@ -289,3 +289,66 @@ test('tunnel aborts slow browser download when socket buffer exceeds cap', async
     sock.destroy();
   } finally { await relay.close(); }
 });
+
+// A bad request line used to throw inside the connection handler and end the process,
+// and with it every room on the relay.
+test('a malformed upgrade path or a non-object frame does not take the relay down', async () => {
+  const net = require('net');
+  const relay = await startRelay({ port: 0, host: '127.0.0.1' });
+  try {
+    await new Promise((resolve) => {
+      const sock = net.connect(relay.port, '127.0.0.1', () => sock.write([
+        'GET // HTTP/1.1', 'Host: relay', 'Connection: Upgrade', 'Upgrade: websocket',
+        'Sec-WebSocket-Version: 13', 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==', '', '',
+      ].join('\r\n')));
+      sock.on('data', () => { sock.destroy(); resolve(); }); // refused: the relay is still answering
+      sock.on('error', () => {});
+    });
+
+    const base = `ws://127.0.0.1:${relay.port}/?room=badframes`;
+    const desktop = await open(`${base}&role=desktop`);
+    const mobile = await open(`${base}&role=mobile`);
+    const { c } = await desktop.next();
+    for (const junk of [null, 7, 'text', [1]]) mobile.send(junk);
+    mobile.send({ t: 'auth' });
+    assert.deepEqual(await desktop.next(), { c, d: { t: 'auth' } });
+  } finally { await relay.close(); }
+});
+
+test('an adopted phone can talk back, and its leaving is reported', async () => {
+  const relay = await startRelay({ port: 0, host: '127.0.0.1' });
+  try {
+    const base = `ws://127.0.0.1:${relay.port}/?room=adoptedtalk`;
+    const mobile = await open(`${base}&role=mobile`);
+    const desktop = await open(`${base}&role=desktop&instance=fresh-uuid`);
+    const { c } = await desktop.next();
+    mobile.send({ t: 'auth' });
+    assert.deepEqual(await desktop.next(), { c, d: { t: 'auth' } });
+    mobile.ws.close();
+    assert.deepEqual(await desktop.next(), { c, gone: true });
+  } finally { await relay.close(); }
+});
+
+test('a download the desktop has finished sending still reaches a slow browser whole', async () => {
+  const net = require('net');
+  const relay = await startRelay({ port: 0, host: '127.0.0.1' });
+  try {
+    const desktop = await open(`ws://127.0.0.1:${relay.port}/?room=flushroom&role=desktop&instance=win-1`);
+    const sock = net.connect(relay.port, '127.0.0.1', () => {
+      sock.pause();
+      sock.write('GET / HTTP/1.1\r\nHost: relay\r\nCookie: _idetunnel=flushroom.win-1.3000\r\n\r\n');
+    });
+    const { h } = await desktop.next();
+    const chunk = Buffer.alloc(1024 * 1024, 65);
+    for (let i = 0; i < 12; i++) desktop.send({ h, t: 'data', b: chunk.toString('base64') });
+    desktop.send({ h, t: 'end' });
+    desktop.send({ h, t: 'close' });
+    await new Promise((r) => setTimeout(r, 300)); // the close is handled while bytes are still queued
+
+    let received = 0;
+    sock.on('data', (d) => { received += d.length; });
+    sock.resume(); // an explicit pause outlives adding a listener
+    await new Promise((resolve, reject) => { sock.on('close', resolve); sock.on('error', reject); });
+    assert.equal(received, 12 * chunk.length);
+  } finally { await relay.close(); }
+});

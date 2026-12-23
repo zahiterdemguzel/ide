@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ADJUSTMENTS, DEFAULTS, isNeutral, buildChannelLuts, applyAdjustments } from '../src/renderer/shared/adjust-ops.js';
+import { ADJUSTMENTS, DEFAULTS, isNeutral, buildChannelLuts, applyAdjustments, isAnimatedWebp } from '../src/renderer/shared/adjust-ops.js';
 
 // One RGBA pixel as a buffer the pipeline accepts.
 const px = (r, g, b, a = 255) => Uint8ClampedArray.from([r, g, b, a]);
@@ -75,4 +75,14 @@ test('applyAdjustments: vibrance boosts a muted pixel more than an already-vivid
   const vividGain = spread(vivid, run(vivid, { ...DEFAULTS, vibrance: 100 }));
   assert.ok(mutedGain > 0);
   assert.ok(mutedGain > vividGain);
+});
+
+test('isAnimatedWebp reads the VP8X animation bit', () => {
+  const webp = (fourcc, flags) => Buffer.concat([
+    Buffer.from('RIFF\0\0\0\0WEBP' + fourcc, 'latin1'), Buffer.from([10, 0, 0, 0, flags, 0, 0, 0]),
+  ]).toString('base64');
+  assert.equal(isAnimatedWebp(webp('VP8X', 0x12)), true);
+  assert.equal(isAnimatedWebp(webp('VP8X', 0x10)), false); // alpha only
+  assert.equal(isAnimatedWebp(webp('VP8 ', 0xff)), false);
+  assert.equal(isAnimatedWebp(Buffer.from('\x89PNG', 'latin1').toString('base64')), false);
 });

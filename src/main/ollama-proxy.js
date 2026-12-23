@@ -10,6 +10,8 @@ const http = require('http');
 const {
   anthropicToOllama, ollamaChunkToAnthropicEvents, nonStreamToAnthropic,
 } = require('./ollama-translate-lib');
+const { estimateInputTokens } = require('./chatgpt-translate-lib');
+const { isLocalCliRequest } = require('./account-proxy-lib');
 
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
 
@@ -80,7 +82,9 @@ function stopProxyServer() {
 }
 
 async function handle(req, res) {
+  if (!isLocalCliRequest(req.headers, req.socket.localPort)) return anthropicError(res, 403, 'only sessions of this app may use this proxy');
   const url = req.url || '';
+  if (req.method === 'POST' && /^\/v1\/messages\/count_tokens(\?|$)/.test(url)) return handleCountTokens(req, res);
   if (req.method === 'POST' && url.startsWith('/v1/messages')) return handleMessages(req, res);
   // The CLI may probe for a model list; an empty list is a harmless 200.
   if (url.startsWith('/v1/models')) {
@@ -91,6 +95,16 @@ async function handle(req, res) {
   return anthropicError(res, 404, `unsupported path ${url}`);
 }
 
+// Estimated, never generated: the engine runs one turn at a time, so counting by
+// running the model would stall the conversation it is counting for.
+async function handleCountTokens(req, res) {
+  let request;
+  try { request = JSON.parse(await readBody(req)); } catch { return anthropicError(res, 400, 'invalid JSON body'); }
+  res.writeHead(200, { 'content-type': 'application/json' });
+  res.end(JSON.stringify({ input_tokens: estimateInputTokens(request || {}) }));
+  return undefined;
+}
+
 async function handleMessages(req, res) {
   const raw = await readBody(req);
   let anthropicReq;
@@ -99,7 +113,7 @@ async function handleMessages(req, res) {
   // Lazy require avoids a load-order cycle (ollama.js requires this module).
   const engine = require('./llama-engine');
 
-  const streaming = anthropicReq.stream !== false;
+  const streaming = anthropicReq.stream === true;
   const ollamaBody = anthropicToOllama(anthropicReq);
   const messageId = `msg_${++msgSeq}_${Date.now()}`;
 

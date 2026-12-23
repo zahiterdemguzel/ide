@@ -87,6 +87,12 @@ button.bc-part:hover { color: var(--fg); background: var(--bg-3); }
   border-bottom: 1px solid color-mix(in srgb, var(--yellow) 45%, var(--border));
 }
 #editor-conflict[hidden] { display: none; }
+#editor-encoding {
+  flex: none; padding: 6px 12px; font-size: 12px; color: var(--fg);
+  background: color-mix(in srgb, var(--yellow) 18%, var(--bg-2));
+  border-bottom: 1px solid color-mix(in srgb, var(--yellow) 45%, var(--border));
+}
+#editor-encoding[hidden] { display: none; }
 #editor-conflict span { flex: 1; }
 #editor-conflict button {
   padding: 3px 10px; font-size: 12px; color: var(--fg); cursor: pointer;

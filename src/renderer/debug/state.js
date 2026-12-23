@@ -2,7 +2,7 @@
 // debug panel: breakpoints per file, persisted per project, and where execution
 // is paused. DOM-free so both sides can import it without a cycle.
 import {
-  toggleBreakpointAt, upsertBreakpoint, enabledBreakpoints, describeEdit, shiftBreakpoints,
+  toggleBreakpointAt, upsertBreakpoint, enabledBreakpoints, describeEdit, shiftBreakpoints, renameBreakpointFiles,
 } from '../shared/breakpoints-model.js';
 
 let repo = null;
@@ -63,6 +63,19 @@ export function saveBreakpoint(file, bp) { setList(file, upsertBreakpoint(getBre
 export function removeBreakpoint(file, line) { setList(file, getBreakpoints(file).filter((bp) => bp.line !== line)); }
 export function setBreakpointEnabled(file, line, enabled) {
   setList(file, getBreakpoints(file).map((bp) => (bp.line === line ? { ...bp, enabled } : bp)));
+}
+// A file or folder renamed in the explorer takes its breakpoints along.
+export function renameBreakpoints(oldPath, newPath) {
+  const { byFile, moved } = renameBreakpointFiles(breakpoints, oldPath, newPath);
+  if (!moved.length) return;
+  breakpoints = byFile;
+  persist();
+  for (const [from, to] of moved) {
+    unverified.delete(from);
+    sendFile(from);
+    sendFile(to);
+  }
+  notify();
 }
 export function removeAllBreakpoints() {
   const files = [...breakpoints.keys()];

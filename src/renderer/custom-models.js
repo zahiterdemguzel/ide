@@ -69,6 +69,8 @@ function catalogRow(m) {
   btn.onclick = () => install(m.name, controls);
   cancelBtn.onclick = () => cancelInstall(m.name, controls);
   action.append(note, btn, bar, cancelBtn);
+  // Rows are rebuilt on every search and settings open; pick a running download back up.
+  if (typeof m.pullPct === 'number') install(m.name, controls, m.pullPct);
 
   row.append(info, action);
   return row;
@@ -100,7 +102,7 @@ function installedRow(m) {
 
 // Toggle a catalog row between its idle (Install) and downloading (progress +
 // Cancel) looks.
-function showInstalling(controls, installing) {
+function showInstalling(controls, installing, pct = 0) {
   const { btn, bar, fill, cancelBtn, note } = controls;
   btn.disabled = installing;
   btn.textContent = t(installing ? 'settings.customModels.installing' : 'settings.customModels.install');
@@ -108,23 +110,35 @@ function showInstalling(controls, installing) {
   cancelBtn.hidden = !installing;
   cancelBtn.disabled = false;
   note.hidden = true;
-  if (installing) fill.style.width = '0%';
+  if (installing) fill.style.width = `${pct}%`;
 }
 
-async function install(name, controls) {
-  showInstalling(controls, true);
-  try {
-    const res = await window.api.ollamaPull(name);
-    if (res && res.error) throw new Error(res.error);
-    if (res && res.cancelled) {
-      showInstalling(controls, false);
-      controls.note.textContent = t('settings.customModels.cancelled');
-      controls.note.hidden = false;
-    }
-    // Success — the models-changed push refreshes the lists.
-  } catch (err) {
-    showWarning(err && err.message ? err.message : String(err), t('settings.customModels.installFailed'));
-    showInstalling(controls, false);
+// Downloads this window is waiting on, so several rows built for the same model share
+// one request and a failure is reported once.
+const pendingPulls = new Map(); // name -> Promise<{ ok } | { cancelled } | { failed }>
+
+function pullModel(name) {
+  if (!pendingPulls.has(name)) {
+    pendingPulls.set(name, window.api.ollamaPull(name)
+      .then((res) => { if (res?.error) throw new Error(res.error); return res || {}; })
+      .catch((err) => {
+        showWarning(err && err.message ? err.message : String(err), t('settings.customModels.installFailed'));
+        return { failed: true };
+      })
+      .finally(() => pendingPulls.delete(name)));
+  }
+  return pendingPulls.get(name);
+}
+
+async function install(name, controls, pct = 0) {
+  showInstalling(controls, true, pct);
+  const res = await pullModel(name);
+  // On success the models-changed push refreshes the lists.
+  if (!res.failed && !res.cancelled) return;
+  showInstalling(controls, false);
+  if (res.cancelled) {
+    controls.note.textContent = t('settings.customModels.cancelled');
+    controls.note.hidden = false;
   }
 }
 

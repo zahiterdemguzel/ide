@@ -10,6 +10,7 @@
 
 const http = require('http');
 const net = require('net');
+const { pipeline } = require('stream');
 const {
   createAuthState, rewriteResponseHeaders, rewriteRequestOrigin, HOP,
 } = require('./http-proxy-lib');
@@ -46,7 +47,8 @@ function startPortForward({ targetPort, host = '0.0.0.0', now } = {}) {
       (ur) => {
         debug('upstream', { target: targetPort, path: req.url.split('?')[0], status: ur.statusCode });
         res.writeHead(ur.statusCode, rewriteResponseHeaders(ur.headers, targetPort));
-        ur.pipe(res);
+        // pipeline, not pipe: a dev server dying mid-body must end the phone's response too.
+        pipeline(ur, res, () => {});
       });
     // A hung dev server would otherwise pin this connection (and, over the relay, the
     // spliced tunnel stream) open forever. Give the upstream a deadline.

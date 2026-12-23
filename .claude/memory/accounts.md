@@ -126,7 +126,9 @@ adding a key (`editSpendingLimit`; empty amount = no limit). Stored in
   response to `createUsageReader` (SSE `message_start` + `message_delta`, or JSON). On end
   (or close — an interrupted stream was still billed) `costOfUsage` prices it from the
   local price table and `recordApiSpend` adds it. **Prices are hardcoded** (first-party
-  list, 2026-11) — update `MODEL_PRICES` when Anthropic changes them. Only
+  list, 2026-11) — update `MODEL_PRICES` when Anthropic changes them. An unlisted minor
+  version (`claude-opus-5-6`) takes its family's fallback price, not that of a listed id it
+  merely starts with (`keyCovers`); the `claude-opus-4` / `claude-sonnet-4` keys cover their minors. Only
   `POST /v1/messages` counts; the app's own `claude -p` helpers (commit messages etc.) are
   not metered.
 - **Enforcement**: once `spentUsd >= limitUsd` the proxy answers billed calls with a 400
@@ -150,13 +152,19 @@ included; the CLI never notices. Verified against the real API (CLI 2.1.310): th
 OAuth bearer to a custom base URL without any extra env, responses carry the new account's org id
 and rate-limit headers.
 
+**Only this app's CLIs may use it** (`isLocalCliRequest`, also guarding `ollama-proxy.js`): the port lends out
+the user's logins and any web page can reach loopback, so a request with an `Origin` header or a `Host` other
+than `127.0.0.1`/`localhost` plus the port gets a 403. This stops browsers, not other programs of the same user;
+there is no secret in the URL because Codex takes its base URL on the command line, where it would be readable.
+Bodies are relayed with `pipeline`, so an upstream that dies mid-answer ends the CLI's response too.
+
 - **Cost**: the body is untouched, so prompt caching works as before. Caches are per org, so the
   first request after a switch writes the conversation into the new account's cache once (measured
   ~20k tokens on a 33k context), then reads resume. Restart-and-resume paid the same.
 - **Logins**: read with `readOauthCredsAsync` (non-blocking Keychain), cached per account
   (`isCachedLoginFresh`: re-read every 60s or near expiry; cache cleared on a switch). A login that
-  ran out with a refresh token (`loginAction` → `renew`) is renewed by a one-line `runCli` as that
-  account — **never refreshed by the proxy itself** (refresh tokens rotate). No usable login → the
+  ran out with a refresh token (`loginAction` → `renew`) is renewed by a one-line `runCli` (2 min limit,
+  since every request of the account waits on it) as that account — **never refreshed by the proxy itself** (refresh tokens rotate). No usable login → the
   request keeps the session's own.
 - **401** from an injected login (`isLoginRefused`): re-read; if the stored login is still the
   refused one, renew via the CLI; retry once. Without this the CLI would try to renew *its own*
@@ -337,7 +345,8 @@ own, so a switch needs no restart. Sessions always run in the default config (`~
   settings) and `CLAUDE_CODE_MAX_CONTEXT_TOKENS` = the model's usable window from the Codex catalog
   (`resolveContextTokens` in `agent-providers.js`; 258000 fallback), which silences Claude Code's
   "model isn't recognized · assumed 200k" warning. If the proxy can't start, the spawn throws rather
-  than falling back to the Claude login. `count_tokens` is estimated locally (chars/4). Model = `resolveCurrentModelId('codex:<family>')`.
+  than falling back to the Claude login. An upstream stream that ends without its completed event is
+  reported as an `error` (502 when not streaming), never as a finished answer. `count_tokens` is estimated locally (chars/4). Model = `resolveCurrentModelId('codex:<family>')`.
   **`/voice` works in GPT sessions**: when the session's Claude account holds a claude.ai login
   (`hasClaudeAiLogin` in `sessions.js` — not an API-key account, OAuth creds present), `chatgptSpawnEnv({claudeLogin})`
   leaves out the placeholder `ANTHROPIC_AUTH_TOKEN`. Claude Code offers voice only to a claude.ai login (its

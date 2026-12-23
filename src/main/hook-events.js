@@ -137,9 +137,19 @@ function deriveStatus(payload, tracking = {}, opts = {}) {
   // subagent stop arriving before any work would settle the session.
   let stopped = Boolean(tracking.stopped);
   // `now` of 0 means the caller isn't supplying a clock (tests, mostly) — then
-  // nothing ages out and the set is driven purely by stops.
-  let active = (tracking.active || []).filter((a) => !now || now - a.at < ORIGIN_STALE_MS);
-  const touchOrigin = () => { active = [...active.filter((a) => a.id !== origin), { id: origin, at: now }]; };
+  // nothing ages out and the set is driven purely by stops. The main conversation is
+  // also kept while a tool of its is running: a long build fires no hook until it ends.
+  const isRunningMain = (a) => a.id === MAIN_ORIGIN && a.tools > 0;
+  let active = (tracking.active || []).filter((a) => !now || now - a.at < ORIGIN_STALE_MS || isRunningMain(a));
+  // `toolDelta` counts the tools in flight; without one the count starts over, since a
+  // new prompt means any tool still counted ended without telling us (denied, errored).
+  const touchOrigin = (toolDelta = null) => {
+    const previous = active.find((a) => a.id === origin);
+    const tools = toolDelta === null ? 0 : Math.max(0, (previous?.tools || 0) + toolDelta);
+    const entry = { id: origin, at: now };
+    if (tools) entry.tools = tools;
+    active = [...active.filter((a) => a.id !== origin), entry];
+  };
   const dropOrigin = () => { active = active.filter((a) => a.id !== origin); };
   // Agent ids already counted as stopped this turn. A finishing subagent can
   // announce itself twice — a `SubagentStop` AND a mis-routed `Stop`, both with
@@ -198,8 +208,11 @@ function deriveStatus(payload, tracking = {}, opts = {}) {
     // An unmatched legacy spawn may never have started (e.g. a denied tool).
     // An identified agent can still be working across several main turns.
     if (ev === 'UserPromptSubmit' && !active.length && !agents.length && origin === MAIN_ORIGIN) {
-      subagents = 0; stoppedIds = []; stopped = false;
+      subagents = 0; stoppedIds = [];
     }
+    // The main turn is open again whatever still runs behind it, so an agent finishing
+    // must not settle it on the strength of the previous turn's Stop.
+    if (ev === 'UserPromptSubmit' && origin === MAIN_ORIGIN) stopped = false;
     if (origin === MAIN_ORIGIN || (!active.length && !agents.length && !subagents)) interrupted = false;
     touchOrigin();
   } else if (ev === 'PreToolUse' || ev === 'PostToolUse') {
@@ -207,7 +220,7 @@ function deriveStatus(payload, tracking = {}, opts = {}) {
     // agent re-invoked to process a finished background task — so a stop
     // arriving mid-work must not settle the session out from under it.
     if (spawnsSubagent(payload)) subagents += 1;
-    touchOrigin();
+    touchOrigin(ev === 'PreToolUse' ? 1 : -1);
   } else if (ev === 'Stop') {
     // Only the conversation that stopped leaves the in-flight set; a fork's Stop
     // must not stand in for the main agent's (or another fork's).

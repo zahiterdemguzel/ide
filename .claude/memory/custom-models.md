@@ -19,7 +19,8 @@ Anthropic ⇄ the model, set per-session via `ANTHROPIC_BASE_URL`.
 1. **Translation proxy** — `src/main/ollama-proxy.js`, an in-process `http` server on
    an ephemeral `127.0.0.1` port (mirrors [hook-server.js](architecture.md)). It
    speaks `POST /v1/messages` (streaming SSE + `tool_use`) and calls the in-process
-   engine directly (no upstream HTTP). All shape-mapping is the pure, unit-tested
+   engine directly (no upstream HTTP). `count_tokens` is estimated, never generated. Streams only on
+   `stream: true`, as the real API does. Browser requests are refused (see [accounts.md](accounts.md)). All shape-mapping is the pure, unit-tested
    `ollama-translate-lib.js` (`anthropicToOllama`, `ollamaChunkToAnthropicEvents`,
    `ollamaDoneToStopReason`, `nonStreamToAnthropic`); the engine emits the same
    **Ollama `/api/chat` chunk shape** those functions already consume, so the
@@ -97,6 +98,9 @@ Anthropic ⇄ the model, set per-session via `ANTHROPIC_BASE_URL`.
    `ollama-models-changed`, and the renderer resets the row (Install re-enabled) with a
    quiet "Cancelled" note instead of the install-failed warning. `stop()` on quit uses
    the same `cancelPull` path.
+   **One download per model:** `pull()` joins a download of the same name already
+   running. Catalog rows are rebuilt on every search and settings open, so
+   `ollama-catalog` adds `pullPct` to a downloading row and the renderer re-attaches to it.
 4. **RAM/VRAM fit warning** — `llama-engine.js` `detectSystem()` probes RAM
    (`os.totalmem()`) + VRAM (node-llama-cpp `llama.getVramState()`; a non-zero
    `unifiedSize` marks Apple-Silicon unified memory). The pure `ollama-fit-lib.js`
@@ -125,7 +129,11 @@ teardown while `s.respawning` is set. Same-family switches keep the fast in-plac
 
 ## Lifecycle / cleanup (no leaks)
 
-`index.js`'s `window-all-closed` **and** `before-quit` call `stopOllamaRuntime()` →
+Uninstall, remove-all and quit abort the chat turns using the model (`interruptTurns`) and
+then unload **inside `withGenLock`**: freeing a model under a running generation crashes
+the native code. An interrupted turn fails with an error rather than ending as a short reply.
+
+`index.js`'s `window-all-closed` **and** `will-quit` call `stopOllamaRuntime()` →
 `ollama.stopOllama()` (→ engine `stop()`: cancels in-flight downloads, disposes the
 loaded model + context) + `ollama-proxy.stopProxyServer()`. There's no external process
 to kill anymore. **Uninstall:** there is no installer/uninstaller on any platform

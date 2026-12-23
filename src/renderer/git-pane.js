@@ -93,7 +93,7 @@ function gitItem(file, status, staged, action, label) {
       return;
     }
     hideArmHint();
-    const r = await window.api.gitRevert({ file, untracked: status === '?' });
+    const r = await window.api.gitRevert({ file, untracked: status === '?', staged });
     if (r && !r.ok) showGitErrorDialog(r.stderr || 'Discard failed', 'Discard failed');
     refreshGit();
   };
@@ -291,7 +291,7 @@ revertAllBtn.onclick = async () => {
   const untracked = unstagedFiles.filter((it) => it.status === '?').map((it) => it.file);
   const tracked = unstagedFiles.filter((it) => it.status !== '?').map((it) => it.file);
   if (untracked.length) await window.api.gitRevert({ file: untracked, untracked: true });
-  if (tracked.length) await window.api.gitRevert({ file: tracked, untracked: false });
+  if (tracked.length) await window.api.gitRevert({ file: tracked, untracked: false, staged: false });
   refreshGit();};
 
 // --- tabs: Changes / History ---
@@ -692,9 +692,10 @@ async function runStash(op, errTitle) {
 function stashItem(s) {
   // Reuses the commit-row layout (.commit-main / subject / meta) since a stash
   // reads the same way: a message line over a muted ref · date meta line.
+  const target = { ref: s.ref, hash: s.hash }; // the hash lets main refuse if the list shifted
   const li = document.createElement('li');
   li.className = 'stash-item';
-  li.onclick = () => openStash(s.ref, s.message);
+  li.onclick = () => openStash(s.hash, s.message);
 
   const main = document.createElement('div');
   main.className = 'commit-main';
@@ -711,13 +712,13 @@ function stashItem(s) {
   apply.className = 'git-btn stash-act';
   apply.innerHTML = STASH_APPLY_SVG;
   apply.title = t('git.stashApplyTitle');
-  apply.onclick = (e) => { e.stopPropagation(); runStash(() => window.api.gitStashApply(s.ref), 'Apply failed'); };
+  apply.onclick = (e) => { e.stopPropagation(); runStash(() => window.api.gitStashApply(target), 'Apply failed'); };
 
   const pop = document.createElement('button');
   pop.className = 'git-btn stash-act';
   pop.innerHTML = STASH_POP_SVG;
   pop.title = t('git.stashPopTitle');
-  pop.onclick = (e) => { e.stopPropagation(); runStash(() => window.api.gitStashPop(s.ref), 'Pop failed'); };
+  pop.onclick = (e) => { e.stopPropagation(); runStash(() => window.api.gitStashPop(target), 'Pop failed'); };
 
   // Dropping a stash is destructive and unrecoverable, so it keeps the same
   // two-click armed pattern as the discard buttons (the .git-revert class drives
@@ -736,7 +737,7 @@ function stashItem(s) {
       return;
     }
     hideArmHint();
-    runStash(() => window.api.gitStashDrop(s.ref), 'Drop failed');
+    runStash(() => window.api.gitStashDrop(target), 'Drop failed');
   };
 
   li.append(main, apply, pop, drop);
@@ -746,13 +747,13 @@ function stashItem(s) {
 // Re-render the stash rows only when the set actually changed. The poll/focus
 // paths call this every few seconds; rebuilding the DOM each time would wipe a
 // hovered row's effects and disarm a half-clicked Drop button. The signature is
-// the stash identities (ref + message) — NOT the relative date, so a cosmetic
+// the stash identities (ref + hash) — NOT the relative date, so a cosmetic
 // "2 hours ago" → "3 hours ago" tick doesn't force a pointless redraw.
 let lastStashSig = null;
 async function refreshStashes() {
   const r = await window.api.gitStashList();
   const stashes = r.ok ? r.stashes : [];
-  const sig = stashes.map((s) => s.ref + '\x1f' + s.message).join('\n');
+  const sig = stashes.map((s) => s.ref + '\x1f' + s.hash).join('\n');
   if (sig === lastStashSig) return;
   lastStashSig = sig;
   stashListEl.innerHTML = '';

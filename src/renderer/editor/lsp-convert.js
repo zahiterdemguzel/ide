@@ -95,6 +95,23 @@ export function severityToMonaco(severity) {
   return MONACO_SEVERITY[severity] ?? MarkerSeverity.Error;
 }
 
+// The Problems list / status bar row for one of lsp-client's getAllDiagnostics
+// entries, whose range and severity are already Monaco's.
+export function problemItem(d) {
+  return {
+    severity: d.severity,
+    message: d.message,
+    source: d.source,
+    line: d.range.startLineNumber,
+    column: d.range.startColumn,
+  };
+}
+
+// An LSP diagnostic in the editor's terms (Monaco range and severity).
+export function toEditorDiagnostic(d) {
+  return { severity: severityToMonaco(d.severity), message: d.message, range: toMonacoRange(d.range), source: d.source, code: d.code };
+}
+
 // LSP DiagnosticTag Unnecessary=1 Deprecated=2 match monaco.MarkerTag exactly.
 export function diagnosticTagsToMonaco(tags) {
   return Array.isArray(tags) ? tags.filter((t) => t === 1 || t === 2) : [];

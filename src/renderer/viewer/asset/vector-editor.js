@@ -1,9 +1,11 @@
-import { loadPaper, createCanvas, importSvg, exportSvg, zoomAt, fitView } from './vector-paper.js';
+import { loadPaper, createCanvas, importSvg, unwrapRoot, releaseGroup, exportSvg, zoomAt, fitView } from './vector-paper.js';
 import { createTools } from './vector-tools.js';
 import { createPanels } from './vector-panels.js';
 import { assetBtn } from './ui.js';
+import { unsavedGuard } from './unsaved.js';
+import { isTextEntry } from '../../shared/form-focus.js';
 import { base64ToText, textToBase64 } from '../../shared/base64.js';
-import { parseSvgSize, applySvgSize, ensureSvgXmlns, alignOffsets, bringToFront, sendToBack, forwardOne, backwardOne } from '../../shared/svg-ops.js';
+import { topmostItems, parseSvgSize, applySvgSize, ensureSvgXmlns, alignOffsets, bringToFront, sendToBack, forwardOne, backwardOne } from '../../shared/svg-ops.js';
 import { refreshGit } from '../../git-pane.js';
 
 // The SVG vector editor — the model-editor.js analogue. Orchestrates the paper.js
@@ -42,7 +44,7 @@ export function renderVectorEditor(file, base64, ext, body, tools, registerClean
     if (navRaf) { cancelAnimationFrame(navRaf); navRaf = 0; }
     if (keyHandler) document.removeEventListener('keydown', keyHandler, true);
     if (core) core.dispose();
-  });
+  }, ...unsavedGuard(() => dirty || saving));
 
   const originalSize = parseSvgSize(safeText(base64));
 
@@ -79,7 +81,7 @@ export function renderVectorEditor(file, base64, ext, body, tools, registerClean
     // Import artwork into the initial layer, then add a separate overlay layer on
     // top for transform handles. Keep a content layer active so new items land in
     // the artwork, never the overlay.
-    const root = importSvg(scope, safeText(base64));
+    unwrapRoot(importSvg(scope, safeText(base64)), originalSize.viewBox !== null);
     let activeContentLayer = project.activeLayer;
     const uiLayer = new scope.Layer();
     activeContentLayer.activate();
@@ -106,7 +108,7 @@ export function renderVectorEditor(file, base64, ext, body, tools, registerClean
 
     // --- selection helpers ---
     const isContent = (it) => it && it.layer !== uiLayer;
-    const getSelection = () => project.selectedItems.filter(isContent);
+    const getSelection = () => topmostItems(project.selectedItems.filter(isContent));
     const setSelection = (items) => {
       for (const it of project.selectedItems) it.selected = false;
       for (const it of items) if (it) { it.selected = true; }
@@ -190,7 +192,7 @@ export function renderVectorEditor(file, base64, ext, body, tools, registerClean
       group: () => { const sel = getSelection(); if (sel.length < 2) return; const g = new scope.Group(sel); ctx.register(g); setSelection([g]); commit(); },
       ungroup: () => {
         const sel = getSelection(); let any = false; const out = [];
-        for (const it of sel) { if (it.className === 'Group') { const kids = it.removeChildren(); it.parent.insertChildren(it.index, kids); it.remove(); out.push(...kids); any = true; } else out.push(it); }
+        for (const it of sel) { if (it.className === 'Group') { out.push(...releaseGroup(it)); any = true; } else out.push(it); }
         if (any) { setSelection(out); commit(); }
       },
       duplicate: () => { const sel = getSelection(); if (!sel.length) return; const clones = sel.map((it) => { const c = it.clone(); ctx.register(c); c.position = c.position.add(new scope.Point(12, 12)); return c; }); setSelection(clones); commit(); },
@@ -383,6 +385,7 @@ export function renderVectorEditor(file, base64, ext, body, tools, registerClean
       if (e.ctrlKey || e.metaKey) {
         const k = e.key.toLowerCase();
         if (k === 's') { e.preventDefault(); save(); }
+        else if (isTextEntry(document.activeElement)) return;
         else if (k === 'z' && !e.shiftKey) { e.preventDefault(); undo(); }
         else if (k === 'y' || (k === 'z' && e.shiftKey)) { e.preventDefault(); redo(); }
         else if (k === 'g' && !e.shiftKey) { e.preventDefault(); actions.group(); }
@@ -405,16 +408,16 @@ export function renderVectorEditor(file, base64, ext, body, tools, registerClean
     // --- save: export → re-stamp size → write ---
     async function save() {
       if (!dirty || saving) return;
-      saving = true; refreshSave(); setStatus('Saving…');
+      saving = true; dirty = false; refreshSave(); setStatus('Saving…');
       try {
         let svg = withoutUI(() => exportSvg(scope));
         svg = ensureSvgXmlns(applySvgSize(svg, originalSize));
         const r = await window.api.writeAsset(file, textToBase64(svg));
         saving = false;
-        if (r.ok) { dirty = false; setStatus('Saved'); refreshGit(); }
-        else setStatus(r.error || 'Save failed');
+        if (r.ok) { setStatus(dirty ? '' : 'Saved'); refreshGit(); }
+        else { dirty = true; setStatus(r.error || 'Save failed'); }
       } catch (err) {
-        saving = false;
+        saving = false; dirty = true;
         setStatus('Export failed: ' + (err && err.message ? err.message : err));
       }
       refreshSave();
@@ -430,7 +433,7 @@ export function renderVectorEditor(file, base64, ext, body, tools, registerClean
     requestAnimationFrame(() => {
       if (disposed || !core) return;
       core.resize();
-      fitView(scope, root || contentBounds());
+      fitView(scope, contentBounds());
       if (active && active.refresh) active.refresh();
     });
   }

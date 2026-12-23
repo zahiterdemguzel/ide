@@ -12,6 +12,7 @@ Opening a text file shows it in a **Monaco** editor (the editor component of VS 
 | `editor/gdscript-lang.js` | A Monarch tokenizer and language config for GDScript (Monaco has none). |
 | `editor/languages.js` *(pure)* | file name → Monaco language id (Godot/shader/config extensions Monaco doesn't know). |
 | `editor/documents.js` | One Monaco model per open file: load, dirty tracking, save, disk sync, conflicts, rename. |
+| `editor/text-format.js` *(pure)* | What Monaco drops from a file: byte order mark, dominant line ending. |
 | `editor/tabs-model.js` *(pure)* | Tab state transitions (preview tabs, MRU, reorder, rename, background tabs). |
 | `editor/tabs.js` | The tab strip DOM (`#editor-tabs`): click, middle-click, double-click to pin, drag to reorder, context menu. |
 | `editor/gutter.js` | Margin decorations: breakpoints and the paused line, git change bars against HEAD, inline blame. |
@@ -40,13 +41,18 @@ Opening a text file shows it in a **Monaco** editor (the editor component of VS 
 - **Keys and URIs.** A document is keyed by its repo-relative path. A file outside the repo, such as an LSP jump into a stdlib stub, is keyed by its absolute path and opens **read-only** via `read-text-abs`. The model URI is always `monaco.Uri.file(absPath)`, which is what language servers expect.
 - **Dirty tracking.** A document is dirty when `model.getAlternativeVersionId() !== savedVersionId`, so undoing back to the saved state clears the dirty dot, as in VS Code.
 - **Edits never touch disk until saved.** Switching tabs, files or sessions writes nothing.
+- **Closing the window** with unsaved edits is vetoed by `beforeunload` in `file.js`; main turns the veto into the "Discard unsaved changes" prompt (`will-prevent-unload`).
+- **Saves check the disk first.** `saveDoc` sends the text it last saw as `expected`; if the file differs, `write-text` answers `{ conflict, text }` instead of writing and the conflict bar appears. Callers that omit `expected` (phone, scene/sheet editors) just overwrite. Auto-save (one timer per document) skips a document in conflict. Failed manual saves show an error dialog.
+- **Encoding.** Only UTF-8 is editable. Other files are flagged `lossy` by main and open read-only with the `#editor-encoding` notice. `write-text` also refuses a save over such a file when the caller sends no `expected` text (the phone). A byte order mark is kept across saves.
 - **External edits** (a Claude session rewriting the file, a git checkout) arrive through `tree-changed`, which carries the changed paths, or `null` when unknown. `syncFromDisk(paths)` reloads a clean buffer as one undoable edit. A dirty buffer instead gets `conflict` and the **conflict bar** (`#editor-conflict`):
   - **Compare** opens a Monaco diff: disk on the left, your buffer on the right and editable.
   - **Keep mine** keeps your buffer; saving will overwrite the disk.
-  - **Reload from disk** discards your edits.
+  - **Reload from disk** discards your edits. It re-reads the file first.
+  - If the disk goes back to the version you started from, the conflict clears by itself.
+  - The watcher skips folders like `.claude` and `build`, except for files open in the editor, which the renderer reports to main (`editor-open-files`).
 - **Files edited in the background.** A rename or quick fix can edit files that have no tab. The LSP client loads them through `ensureModel`, and the first time such a document turns dirty it gets a **background tab** (`addBackgroundTab`), so the edit is visible and can be saved.
 - **Untabbed models are swept.** LSP navigation (Cmd+hover, peek, Find References) loads a model per target file through `ensureModel`, and none of them get a tab. `disposeUntabbedDocs()` runs at the end of every `mountDoc` and disposes each clean doc that has no tab and isn't active (disposing sends `didClose`), so those models don't pile up until a folder switch. Dirty background edits are kept (they get a background tab). A file over `MAX_FILE_CHARS` is disposed straight away, since it is never shown.
-- **Folder switch.** `index.js` calls `onEditorRepoChanged(r.repo)`. The new root is applied synchronously, because the LSP client re-checks the root one tick later. Documents from the old root are then closed. If any have unsaved edits, the user is first offered to save them to the old location (`write-text-abs`, which only overwrites existing files).
+- **Folder switch.** `index.js` calls `onEditorRepoChanged(r.repo)`. The new root is applied synchronously, because the LSP client re-checks the root one tick later. Documents from the old root are then closed. Each document remembers its `root`: `write-text` refuses when that isn't the open folder (`rootChanged`) and the save goes to the old location through `write-text-abs`, which only overwrites existing files. Unsaved files are offered for saving in a dialog that Esc can't dismiss and that reappears, listing them, if any could not be saved. No file opens until this is settled.
 
 ## Tabs
 
@@ -56,7 +62,7 @@ These follow VS Code's rules.
 - **Closing.** Closing the active tab activates the most recently used remaining tab. Closing a dirty tab asks Save / Don't Save / Cancel. Closing the last tab closes the overlay.
 - **Shortcuts.** Cmd/Ctrl+W closes the tab. Cmd/Ctrl+Shift+T reopens the last closed file (up to 30 are remembered). Ctrl+PageUp/PageDown or Cmd+Alt+←/→ switch tabs.
 - **Context menu.** Keep Open, Close, Close Others, Close to the Right, Close Saved, Close All, Copy Path, Reveal in Explorer.
-- **Explorer renames.** Renaming a file or folder in the explorer calls `renameOpenFile(old, new)`, which moves every matching buffer, unsaved edits included.
+- **Explorer renames.** Renaming a file or folder in the explorer calls `renameOpenFile(old, new)`, which moves every matching buffer, unsaved edits included. Tabs, breakpoints and a pending conflict move too. The tab is renamed before the buffer, or the dirty buffer would get a second tab.
 
 ## Gutter
 

@@ -57,7 +57,7 @@ const ARG_OPTS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace',
 // we skip) and then its subcommand.
 function isBulkVcsCommand(command) {
   if (!command || typeof command !== 'string') return false;
-  const tokens = command.split(/\s+/).filter(Boolean);
+  const tokens = command.split(/[\s;]+/).filter(Boolean);
   for (let i = 0; i < tokens.length; i++) {
     if (tokens[i] !== 'git') continue;
     let j = i + 1;
@@ -78,6 +78,14 @@ function isBulkVcsCommand(command) {
 
 // Tools whose effect the session tracker replays as text ops (handled via
 // `edits` in sessions.js, not the filesystem diff).
+// The CLI's shell tools. On Windows Claude Code runs commands through its
+// PowerShell tool as well as Bash; both carry the command line in `command`.
+const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
+
+function runsBulkVcs(payload) {
+  return SHELL_TOOLS.has(payload.tool_name) && isBulkVcsCommand(payload.tool_input && payload.tool_input.command);
+}
+
 const TEXT_EDIT_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 
 // Tools that never change the working tree — skip the (two `git status`) snapshot
@@ -95,14 +103,14 @@ const READONLY_TOOLS = new Set(['Read', 'Grep', 'Glob', 'LS', 'WebFetch',
 
 // Whether a tool call should be tracked by the working-tree diff. A tool is
 // fs-tracked when it isn't a text-edit tool (those replay as ops) and isn't
-// read-only — UNLESS it's a Bash command that only MOVES git state (pull/merge/
+// read-only — UNLESS it's a shell command that only MOVES git state (pull/merge/
 // reset/…): those files aren't the session's work, so attributing them would
 // inflate the per-session commit. Computed from the whole payload, and used
 // identically on Pre and Post so the in-flight counter stays balanced.
 function tracksFs(payload) {
   const name = payload.tool_name;
   if (!name || TEXT_EDIT_TOOLS.has(name) || READONLY_TOOLS.has(name)) return false;
-  if (name === 'Bash' && isBulkVcsCommand(payload.tool_input && payload.tool_input.command)) return false;
+  if (runsBulkVcs(payload)) return false;
   return true;
 }
 
@@ -172,7 +180,7 @@ const TURN_END_EVENTS = new Set(['Stop', 'StopFailure', 'TurnInterrupted', 'Suba
 //   absorbed into the baseline rather than blamed on the session.
 // - `Stop`/`SubagentStop` diff and immediately re-baseline, so a write that
 //   lands just after the stop hook is still caught at the next turn end.
-// - The Post of a bulk-VCS Bash command re-baselines too: a `git pull` mid-turn
+// - The Post of a bulk-VCS shell command re-baselines too: a `git pull` mid-turn
 //   is excluded from the per-tool diff (isBulkVcsCommand) and must not sneak
 //   back in through the wider turn window.
 // Returns 'snapshot' | 'diff-and-snapshot' | null.
@@ -180,9 +188,16 @@ function turnFsPlan(payload, hasBaseline) {
   const ev = payload.hook_event_name;
   if (ev === 'UserPromptSubmit') return payload.agent_id ? null : 'snapshot';
   if (TURN_END_EVENTS.has(ev)) return hasBaseline ? 'diff-and-snapshot' : 'snapshot';
-  if (ev === 'PostToolUse' && payload.tool_name === 'Bash'
-    && isBulkVcsCommand(payload.tool_input && payload.tool_input.command)) return 'snapshot';
+  if (ev === 'PostToolUse' && runsBulkVcs(payload)) return 'snapshot';
   return null;
+}
+
+// Entries of `git status --porcelain=v1 -z --no-renames`. NUL-separated on purpose:
+// the line format wraps a path containing a space in quotes, which then names no
+// file on disk, so those files were lost to the tracker.
+function parseStatusZ(stdout) {
+  return String(stdout || '').split('\0').filter((row) => row.length > 3)
+    .map((row) => ({ xy: row.slice(0, 2), rel: row.slice(3) }));
 }
 
 // A snapshot entry is the porcelain code plus a content stamp (`XY:<size>:<mtimeMs>`).
@@ -285,4 +300,4 @@ function existingFileAction(op, hasOwnEdits, claim) {
   return hasOwnEdits ? 'opaque' : 'fileop';
 }
 
-module.exports = { bulkDirs, isUnderBulkDir, isUnderIgnored, isBulkVcsCommand, tracksFs, editedFilePath, pendingEditChange, changedPaths, serialFsPlan, turnFsPlan, newlyStagedPaths, statusCode, isInsideRepo, otherClaim, existingFileAction, TEXT_EDIT_TOOLS, TURN_END_EVENTS };
+module.exports = { parseStatusZ, bulkDirs, isUnderBulkDir, isUnderIgnored, isBulkVcsCommand, tracksFs, editedFilePath, pendingEditChange, changedPaths, serialFsPlan, turnFsPlan, newlyStagedPaths, statusCode, isInsideRepo, otherClaim, existingFileAction, TEXT_EDIT_TOOLS, TURN_END_EVENTS };

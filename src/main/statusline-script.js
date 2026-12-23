@@ -8,7 +8,13 @@
 // disk and wires `node <thisfile>` into each session's `claude --settings`
 // statusLine config — so it never touches the user's global settings.
 const fs = require('fs');
-const { summarizeTranscript, resolveContextUsage, formatStatusLine } = require('./statusline-lib');
+const path = require('path');
+const crypto = require('crypto');
+const {
+  createSummary, addTranscriptText, serializeSummary, parseSummary, resolveContextUsage, formatStatusLine,
+} = require('./statusline-lib');
+
+const NEWLINE = 0x0a;
 
 let input = '';
 process.stdin.setEncoding('utf8');
@@ -26,8 +32,7 @@ process.stdin.on('end', () => {
   let lastContextTokens = null;
   if (data.transcript_path) {
     try {
-      ({ totalTokens: tokens, lastContextTokens } = summarizeTranscript(
-        fs.readFileSync(data.transcript_path, 'utf8')));
+      ({ totalTokens: tokens, lastContextTokens } = readTranscriptSummary(data.transcript_path));
     } catch {}
   }
   // The live context-window fill: Claude's stdin `context_window` when present,
@@ -44,6 +49,53 @@ process.stdin.on('end', () => {
   process.stdout.write(formatStatusLine({ model, tokens, cost, context, width, margin: 1 }));
   reportContext(process.argv[2], context);
 });
+
+// A long transcript is many megabytes and this runs on every refresh, so the summary
+// so far is cached beside the script and only the lines appended since are read.
+function readTranscriptSummary(transcriptPath) {
+  const cacheDir = path.join(__dirname, 'cache');
+  const cacheFile = path.join(cacheDir, crypto.createHash('sha1').update(transcriptPath).digest('hex') + '.json');
+  let summary = null;
+  try { summary = parseSummary(fs.readFileSync(cacheFile, 'utf8')); } catch {}
+  const fd = fs.openSync(transcriptPath, 'r');
+  try {
+    // Read again from the last newline consumed: if it isn't there any more the file
+    // was rewritten rather than appended to, and the cache is about something else.
+    let fresh = summary && summary.offset > 0 ? readFrom(fd, summary.offset - 1) : null;
+    if (fresh && fresh[0] === NEWLINE) fresh = fresh.subarray(1);
+    else { summary = createSummary(); fresh = readFrom(fd, 0); }
+    // Only whole lines; one still being written is picked up by the next refresh.
+    const end = fresh.lastIndexOf(NEWLINE) + 1;
+    if (end > 0) {
+      addTranscriptText(summary, fresh.toString('utf8', 0, end));
+      summary.offset += end;
+      saveSummary(cacheDir, cacheFile, summary);
+    }
+  } finally { fs.closeSync(fd); }
+  return summary;
+}
+
+function readFrom(fd, start) {
+  const buffer = Buffer.alloc(Math.max(0, fs.fstatSync(fd).size - start));
+  let filled = 0;
+  while (filled < buffer.length) {
+    const count = fs.readSync(fd, buffer, filled, buffer.length - filled, start + filled);
+    if (!count) break;
+    filled += count;
+  }
+  return buffer.subarray(0, filled);
+}
+
+// Renamed into place because refreshes can overlap. Best effort: without a cache the
+// next refresh just reads the whole file.
+function saveSummary(cacheDir, cacheFile, summary) {
+  const tmp = `${cacheFile}.${process.pid}`;
+  try {
+    fs.mkdirSync(cacheDir, { recursive: true });
+    fs.writeFileSync(tmp, serializeSummary(summary));
+    fs.renameSync(tmp, cacheFile);
+  } catch { try { fs.rmSync(tmp, { force: true }); } catch {} }
+}
 
 // Hand the context gauge to the IDE (the session bar's badge) when the spawn
 // gave a report URL. Fire-and-forget with a short timeout: the line above is

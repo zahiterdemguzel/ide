@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { enumerateTextures } from '../src/renderer/shared/model-textures.js';
+import { enumerateTextures, withoutWireframe } from '../src/renderer/shared/model-textures.js';
 
 // Minimal duck-typed scene-graph builders — enumerateTextures only reads
 // `.children`, `.isMesh`, and the material map slots, so plain objects suffice.
@@ -57,4 +57,15 @@ test('falls back to the material name then an index for unnamed textures', () =>
   const entries = enumerateTextures(mesh({ map: t, name: undefined }, []));
   // material has no name either → "Texture 1"
   assert.equal(entries[0].label, 'Texture 1');
+});
+
+test('withoutWireframe hides wireframe from the export and restores it even on failure', async () => {
+  const wired = { wireframe: true }, plain = { wireframe: false };
+  const root = { children: [{ isMesh: true, material: [wired, plain], children: [] }] };
+  let during;
+  assert.equal(await withoutWireframe(root, async () => { during = wired.wireframe; return 'out'; }), 'out');
+  assert.equal(during, false);
+  assert.deepEqual([wired.wireframe, plain.wireframe], [true, false]);
+  await assert.rejects(withoutWireframe(root, () => { throw new Error('export failed'); }), /export failed/);
+  assert.equal(wired.wireframe, true);
 });

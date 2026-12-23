@@ -60,7 +60,9 @@ function createP2pHost({
     negotiating.delete(peer.signalNo);
     links.add(peer);
     debug('link open', { client: peer.signalNo, links: links.size });
-    peer.hubClient = hub.connect((frame, json) => { if (!peer.done) sendFrame(peer, frame, json); });
+    peer.hubClient = hub.connect((frame, json) => { if (!peer.done) sendFrame(peer, frame, json); }, {
+      onDropped: () => teardown(peer, 'device-revoked'),
+    });
     const assemble = createFrameAssembler((text) => peer.hubClient.handle(text));
     peer.channel.onMessage((message) => assemble(typeof message === 'string' ? message : Buffer.from(message).toString()));
   }

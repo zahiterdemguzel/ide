@@ -497,6 +497,31 @@ test('deriveStatus: a fork that replaced the conversation ages its old id out', 
   assert.deepEqual(states, ['working', 'working', 'completed']);
 });
 
+test('deriveStatus: a tool running past the stale limit keeps the main turn open', () => {
+  const later = ORIGIN_STALE_MS * 2;
+  const { states } = runEvents([
+    { hook_event_name: 'Stop', at: 1 },
+    { hook_event_name: 'SubagentStart', agent_id: 'a1', at: 2 },
+    { hook_event_name: 'UserPromptSubmit', at: 3 },
+    { hook_event_name: 'PreToolUse', tool_name: 'Bash', at: 4 },
+    { hook_event_name: 'SubagentStop', agent_id: 'a1', at: later },
+    { hook_event_name: 'PostToolUse', tool_name: 'Bash', at: later + 1 },
+    { hook_event_name: 'Stop', at: later + 2 },
+  ]);
+  assert.deepEqual(states, ['completed', 'bg-agents', 'working', 'working', 'working', 'working', 'completed']);
+});
+
+test('deriveStatus: the previous turn\'s Stop does not settle a new one that has gone quiet', () => {
+  const { states } = runEvents([
+    { hook_event_name: 'Stop', at: 1 },
+    { hook_event_name: 'SubagentStart', agent_id: 'a1', at: 2 },
+    { hook_event_name: 'UserPromptSubmit', at: 3 },
+    { hook_event_name: 'SubagentStop', agent_id: 'a1', at: ORIGIN_STALE_MS + 10 }, // still thinking
+    { hook_event_name: 'Stop', at: ORIGIN_STALE_MS + 20 },
+  ]);
+  assert.deepEqual(states, ['completed', 'bg-agents', 'working', 'working', 'completed']);
+});
+
 test('shouldApplyState: any non-idle state always applies', () => {
   assert.equal(shouldApplyState('working', 'completed'), true);
   assert.equal(shouldApplyState('pushed', 'idle'), true);

@@ -29,6 +29,11 @@ select the terminal and type speech into its prompt for review and Enter.
    `stt-busy` and `stt-error`. Decodes run one at a time (the addon is not reentrant)
    through `createLimiter(1)` from `concurrency.js`, so a failed decode settles on its
    own promise instead of poisoning the queue for the rest of the session.
+   `stt-release` and the idle timer go through `releaseWhenIdle`: behind the queued
+   decodes, and skipped if the engine was asked for again meanwhile or a phone clip is
+   being transcribed. `stopStt` (quit) is immediate. A load still in flight when the
+   engine is released is discarded when it lands (`releases` counter), including a GPU
+   sidecar still starting.
 3. **Capture** — `src/renderer/audio/pcm-worklet.js`, an `AudioWorkletProcessor`
    that batches mono Float32 frames to 1024 samples (~64 ms) before posting them.
    It's a **real file, not a blob URL**, because the renderer's CSP is

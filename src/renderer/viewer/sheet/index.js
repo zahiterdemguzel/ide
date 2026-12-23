@@ -1,6 +1,6 @@
-import { evaluateFormula } from '../../shared/sheet-formula.js';
-import { colToLetter, toA1, parseA1 } from '../../shared/sheet-model.js';
-import { toModel, serialize, formatValue, key } from './workbook.js';
+import { colToLetter, toA1, parseA1, mergesAfterInsert, mergesAfterDelete } from '../../shared/sheet-model.js';
+import { csvCell } from '../../shared/sheet-csv.js';
+import { toModel, csvModel, computeSheet, serialize, formatValue, key } from './workbook.js';
 import { refreshGit } from '../../git-pane.js';
 import { t } from '../../../i18n/index.js';
 
@@ -34,7 +34,14 @@ let XLSX = null;          // the SheetJS namespace, loaded once on first open
 let state = null;         // { file, ext, model, dirty, sel, editing, tdMap, computed, hasFormulas, truncated, ... }
 let loadToken = 0;        // monotonic token to cancel stale async loads on hide/reopen
 
+window.addEventListener('beforeunload', (e) => {
+  if (state?.dirty) { e.preventDefault(); e.returnValue = ''; }
+});
+
+// Returns false when the user chose to stay with their unsaved edits.
 export function hideSheet() {
+  if (state?.editing) commitEdit();
+  if (state?.dirty && !window.confirm(t('sheet.discard'))) return false;
   loadToken++;
   if (state) {
     if (state.keydown) document.removeEventListener('keydown', state.keydown, true);
@@ -45,6 +52,7 @@ export function hideSheet() {
   body.innerHTML = '';
   tabsEl.innerHTML = '';
   state = null;
+  return true;
 }
 
 export async function showSheet(file, ext) {
@@ -77,14 +85,14 @@ export async function showSheet(file, ext) {
 
   let model;
   try {
-    model = isCsv ? toModel(XLSX, r.text, 'string') : toModel(XLSX, r.base64, 'base64');
+    model = isCsv ? csvModel(r.text, ext) : toModel(XLSX, r.base64);
   } catch (e) {
     body.innerHTML = `<div class="sheet-error">${esc(t('sheet.parseFailed'))}: ${esc(e.message || e)}</div>`;
     return;
   }
 
   state = {
-    file, ext, model, dirty: false, sel: null, editing: null,
+    file, ext, model, isCsv, revision: 0, dirty: false, sel: null, editing: null,
     tdMap: new Map(), colHeadMap: new Map(), rowHeadMap: new Map(),
     selEls: { cells: [], active: null, cols: [], rows: [] },
     computed: null, hasFormulas: false, truncated: false,
@@ -105,34 +113,14 @@ export async function showSheet(file, ext) {
 function sheet() { return state.model.sheets[state.model.active]; }
 function cellAt(c, r) { return sheet().cells.get(key(c, r)) || null; }
 
-// ── recompute ────────────────────────────────────────────────────────────────
-// Build a "c,r" → computed-value map for every formula cell on a sheet, with
-// memoization and cycle detection (a cell referenced while it's still being
-// evaluated resolves to #REF!). Literals are read straight from cell.v.
-function computeSheet(s) {
-  const cache = new Map();
-  const visiting = new Set();
-  const ctx = {
-    getCell(c, r) {
-      const k = key(c, r);
-      const cell = s.cells.get(k);
-      if (!cell) return null;
-      if (cell.f == null) return cell.v == null ? null : cell.v;
-      if (cache.has(k)) return cache.get(k);
-      if (visiting.has(k)) return '#REF!';
-      visiting.add(k);
-      const v = evaluateFormula(cell.f, ctx);
-      visiting.delete(k);
-      cache.set(k, v);
-      return v;
-    },
-  };
-  for (const [k, cell] of s.cells) {
-    if (cell.f != null) { const [c, r] = k.split(',').map(Number); ctx.getCell(c, r); }
-  }
-  return cache;
+// What an editor shows for a cell: its formula, else the literal as stored.
+function cellText(cell) {
+  if (!cell) return '';
+  if (cell.f != null) return '=' + cell.f;
+  return cell.v == null ? '' : String(cell.v);
 }
 
+// ── recompute ────────────────────────────────────────────────────────────────
 function recompute() {
   state.computed = computeSheet(sheet());
   state.hasFormulas = state.computed.size > 0;
@@ -319,7 +307,7 @@ function paintCell(td, c, r) {
   const text = displayValue(c, r);
   td.textContent = text;
   td.className = 'sheet-cell';
-  const computed = cell && cell.f != null && state.computed ? state.computed.get(key(c, r)) : (cell ? cell.v : null);
+  const computed = cell && cell.f != null && state.computed ? state.computed.get(key(c, r)) : (cell ? cell.n ?? cell.v : null);
   const isNum = typeof computed === 'number';
   td.style.cssText = '';
   if (cell && cell.s) {
@@ -426,7 +414,7 @@ function syncToolbarToSelection() {
   const { ac, ar } = state.sel;
   nameBox.value = toA1(ac, ar);
   const cell = cellAt(ac, ar);
-  formulaBox.value = cell ? (cell.f != null ? '=' + cell.f : (cell.v == null ? '' : String(cell.v))) : '';
+  formulaBox.value = cellText(cell);
   const st = cell && cell.s;
   boldBtn.classList.toggle('active', !!(st && st.bold));
   italicBtn.classList.toggle('active', !!(st && st.italic));
@@ -484,7 +472,7 @@ function beginEdit(c, r, seed) {
   const cell = cellAt(c, r);
   const input = document.createElement('input');
   input.className = 'sheet-editor';
-  input.value = seed != null ? seed : (cell ? (cell.f != null ? '=' + cell.f : (cell.v == null ? '' : String(cell.v))) : '');
+  input.value = seed != null ? seed : cellText(cell);
   td.textContent = '';
   td.appendChild(input);
   input.focus();
@@ -499,6 +487,7 @@ function commitEdit() {
   if (!state.editing) return;
   const { c, r, input } = state.editing;
   state.editing = null;
+  if (input.value === cellText(cellAt(c, r))) { repaint(c, r); return; }
   setCellInput(c, r, input.value);
   repaintAfterValueEdit([[c, r]]);
 }
@@ -511,7 +500,8 @@ function cancelEdit() {
 }
 
 // Apply a raw text entry to a cell: '=' → formula, numeric → number,
-// TRUE/FALSE → boolean, empty → clear, else string. Preserves style/format.
+// TRUE/FALSE → boolean, empty → clear, else string. Preserves style/format. A CSV
+// has no types, so there the text is kept exactly as typed.
 function setCellInput(c, r, raw) {
   const k = key(c, r);
   const s = sheet();
@@ -519,12 +509,14 @@ function setCellInput(c, r, raw) {
   const text = raw;
   const make = () => { if (!cell) { cell = {}; s.cells.set(k, cell); } return cell; };
   if (text === '') {
-    if (cell) { delete cell.f; delete cell.v; if (!cell.s && !cell.z) s.cells.delete(k); }
+    clearCell(k);
+  } else if (state.isCsv && text[0] !== '=') {
+    make(); dropContent(cell); Object.assign(cell, csvCell(text));
   } else if (text[0] === '=') {
-    make(); cell.f = text.slice(1); delete cell.v;
+    make(); dropContent(cell); cell.f = text.slice(1);
     state.hasFormulas = true;
   } else {
-    make(); delete cell.f;
+    make(); dropContent(cell);
     const trimmed = text.trim();
     const up = trimmed.toUpperCase();
     if (trimmed !== '' && !Number.isNaN(Number(trimmed)) && /^[-+]?[\d.eE]+$/.test(trimmed)) cell.v = Number(trimmed);
@@ -537,13 +529,27 @@ function setCellInput(c, r, raw) {
   setDirty(true);
 }
 
+function dropContent(cell) { for (const field of ['f', 'v', 'n', 'e', 'raw']) delete cell[field]; }
+
+// Empty a cell but keep its formatting. A CSV field stays as an empty field, so its
+// row keeps the same number of columns.
+function clearCell(k) {
+  const { cells } = sheet();
+  const cell = cells.get(k);
+  if (!cell) return;
+  dropContent(cell);
+  if (state.isCsv) cell.raw = '';
+  else if (!cell.s && !cell.z) cells.delete(k);
+}
+
 // ── keyboard ─────────────────────────────────────────────────────────────────
 function onKeydown(e) {
   if (view.style.display === 'none' || !state) return;
   // The formula bar / name box own their keys (their own listeners handle
-  // Enter/Escape); don't let the grid's capture-phase handler hijack typing.
-  if (e.target === formulaBox || e.target === nameBox) return;
+  // Enter/Escape), and so does any other field in the window (commit message,
+  // search); don't let the grid's capture-phase handler hijack typing.
   const ed = state.editing;
+  if (e.target !== ed?.input && e.target.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) return;
   if (ed) {
     if (e.key === 'Enter') { e.preventDefault(); commitEdit(); move(0, 1); }
     else if (e.key === 'Tab') { e.preventDefault(); commitEdit(); move(e.shiftKey ? -1 : 1, 0); }
@@ -602,12 +608,17 @@ function toggleStyle(prop) {
 }
 
 function applyNumFmt(z) {
-  eachSelected((c, r) => { const cell = ensureCell(c, r); if (z) cell.z = z; else delete cell.z; });
+  eachSelected((c, r) => {
+    const cell = ensureCell(c, r);
+    if (z) cell.z = z; else delete cell.z;
+    // A CSV stores the formatted text, so a formatted number stops being its source text.
+    if (state.isCsv && typeof (cell.n ?? cell.v) === 'number') { cell.v = cell.n ?? cell.v; delete cell.n; delete cell.raw; }
+  });
   setDirty(true); repaintSelectedVisible();
 }
 
 function clearSelection() {
-  eachSelected((c, r) => { const cell = cellAt(c, r); if (cell) { delete cell.f; delete cell.v; if (!cell.s && !cell.z) sheet().cells.delete(key(c, r)); } });
+  eachSelected((c, r) => clearCell(key(c, r)));
   setDirty(true);
   if (state.hasFormulas) repaintAll();
   else repaintSelectedVisible();
@@ -620,8 +631,7 @@ function copySelection() {
   for (let r = r1; r <= r2; r++) {
     const line = [];
     for (let c = c1; c <= c2; c++) {
-      const cell = cellAt(c, r);
-      line.push(cell ? (cell.f != null ? '=' + cell.f : (cell.v == null ? '' : String(cell.v))) : '');
+      line.push(cellText(cellAt(c, r)));
     }
     rows.push(line.join('\t'));
   }
@@ -629,8 +639,9 @@ function copySelection() {
 }
 
 async function pasteSelection() {
+  const target = state;
   const text = await window.api.clipboardRead();
-  if (!text || !state || !state.sel) return;
+  if (!text || state !== target || !state.sel) return;
   const { ac, ar } = state.sel;
   const rows = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
   if (rows.length && rows[rows.length - 1] === '') rows.pop();
@@ -678,23 +689,25 @@ function shiftCells(predicate, remap) {
 }
 function insertRows(at, n) {
   shiftCells((c, r) => r >= at, (c, r) => key(c, r + n));
-  sheet().merges.forEach((m) => { if (m.r1 >= at) { m.r1 += n; m.r2 += n; } });
+  sheet().merges = mergesAfterInsert(sheet().merges, 'r', at, n);
   sheet().nRows += n; setDirty(true); renderGrid(); select(state.sel.ac, Math.min(at, state.nRows - 1));
 }
 function insertCols(at, n) {
   shiftCells((c) => c >= at, (c, r) => key(c + n, r));
   sheet().cols.splice(at, 0, ...Array(n).fill(0));
-  sheet().merges.forEach((m) => { if (m.c1 >= at) { m.c1 += n; m.c2 += n; } });
+  sheet().merges = mergesAfterInsert(sheet().merges, 'c', at, n);
   sheet().nCols += n; setDirty(true); renderGrid(); select(Math.min(at, state.nCols - 1), state.sel.ar);
 }
 function deleteRows() {
   const { r1, r2 } = selRect(); const n = r2 - r1 + 1;
   shiftCells((c, r) => r >= r1, (c, r) => (r > r2 ? key(c, r - n) : null));
+  sheet().merges = mergesAfterDelete(sheet().merges, 'r', r1, r2);
   sheet().nRows = Math.max(1, sheet().nRows - n); setDirty(true); renderGrid(); select(state.sel.ac, Math.min(r1, state.nRows - 1));
 }
 function deleteCols() {
   const { c1, c2 } = selRect(); const n = c2 - c1 + 1;
   shiftCells((c) => c >= c1, (c, r) => (c > c2 ? key(c - n, r) : null));
+  sheet().merges = mergesAfterDelete(sheet().merges, 'c', c1, c2);
   sheet().cols.splice(c1, n);
   sheet().nCols = Math.max(1, sheet().nCols - n); setDirty(true); renderGrid(); select(Math.min(c1, state.nCols - 1), state.sel.ar);
 }
@@ -714,6 +727,7 @@ function renderTabs() {
 // ── save / dirty ─────────────────────────────────────────────────────────────
 function setDirty(d) {
   state.dirty = d;
+  if (d) state.revision++;
   saveBtn.disabled = !d;
   saveBtn.classList.toggle('dirty', d);
   fileLabel.textContent = state.file + (d ? ' •' : '');
@@ -722,14 +736,20 @@ function setDirty(d) {
 async function save() {
   if (!state || !state.dirty) return;
   commitEdit();
-  const isCsv = state.ext === 'csv' || state.ext === 'tsv';
+  const saved = state;
+  const { isCsv, revision } = saved;
   const bookType = isCsv ? 'csv' : (['xls', 'xlsm', 'xlsb', 'ods'].includes(state.ext) ? state.ext : 'xlsx');
   let out;
-  try { out = serialize(XLSX, state.model, bookType, computeSheet); }
+  try { out = serialize(XLSX, state.model, bookType); }
   catch (e) { saveBtn.textContent = t('sheet.saveFailed'); console.error('sheet serialize failed:', e); return; }
   const r = isCsv ? await window.api.writeText(state.file, out) : await window.api.writeAsset(state.file, out);
-  if (!r.ok) { saveBtn.textContent = t('sheet.saveFailed'); console.error('sheet save failed:', r.error); return; }
-  setDirty(false);
+  if (!r.ok) {
+    console.error('sheet save failed:', r.error);
+    if (state === saved) saveBtn.textContent = t('sheet.saveFailed');
+    return;
+  }
+  // Closed, switched or edited again while the write was in flight.
+  if (state === saved && saved.revision === revision) setDirty(false);
   refreshGit();
 }
 

@@ -67,3 +67,27 @@ test('hunks without a diff --git header still parse; garbage yields nothing', ()
   assert.deepEqual(parseUnifiedDiff(''), []);
   assert.deepEqual(parseUnifiedDiff(undefined), []);
 });
+
+test('reads a merge conflict\'s combined diff', () => {
+  const [file, ...rest] = parseUnifiedDiff([
+    'diff --cc src/a.js',
+    'index 111,222..000',
+    '--- a/src/a.js',
+    '+++ b/src/a.js',
+    '@@@ -1,3 -1,3 +1,7 @@@',
+    '  keep',
+    '++<<<<<<< HEAD',
+    ' +ours',
+    '+ theirs',
+    '- gone',
+    '  tail',
+  ].join('\n'));
+  assert.equal(rest.length, 0);
+  assert.equal(file.path, 'src/a.js');
+  assert.equal(file.additions, 3);
+  assert.equal(file.deletions, 1);
+  assert.deepEqual(file.rows.map((r) => [r.kind, r.text]).slice(1), [
+    ['ctx', 'keep'], ['add', '<<<<<<< HEAD'], ['add', 'ours'], ['add', 'theirs'], ['del', 'gone'], ['ctx', 'tail'],
+  ]);
+  assert.equal(file.rows.at(-1).newLine, 5);
+});

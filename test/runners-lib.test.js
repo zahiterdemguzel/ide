@@ -43,8 +43,8 @@ test('buildRunCommand: deno gets `run`, other ts runners do not', () => {
 test('buildRunCommand: quotes paths/binaries with spaces', () => {
   const py = langById('python');
   assert.equal(
-    buildRunCommand(py, 'C:\\Program Files\\Python\\python.exe', 'my script.py'),
-    '"C:\\Program Files\\Python\\python.exe" "my script.py"',
+    buildRunCommand(py, 'C:\\Program Files\\Python\\python.exe', 'my script.py', '', 'win32'),
+    '& "C:\\Program Files\\Python\\python.exe" "my script.py"',
   );
 });
 

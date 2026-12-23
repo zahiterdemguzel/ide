@@ -157,6 +157,7 @@ function teardownTerminal() {
 async function startTerminal(args, watch) {
   termView.hidden = false;
   buildTerminal();
+  const ownTerm = term;
   watchInstall = watch;
   outBuf = '';
   // The view just un-hid; fit on the next frame so the host has real dimensions.
@@ -164,6 +165,10 @@ async function startTerminal(args, watch) {
   let res;
   try { res = await window.api.termCreate({ cols: term.cols || 80, rows: term.rows || 24, args }); }
   catch { return; }
+  // Closed or moved to another step while the shell was starting: teardown had no
+  // id to kill yet.
+  if (term !== ownTerm) { if (res.id) window.api.termKill(res.id); return; }
+  if (res.error) { statusEl.textContent = res.error; statusEl.className = 'setup-status err'; return; }
   termId = res.id;
   term.onData((d) => window.api.termInput(termId, d));
   requestAnimationFrame(fitTerminal);

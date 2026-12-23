@@ -3,7 +3,7 @@ import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
 import { base64ToArrayBuffer, arrayBufferToBase64 } from '../../shared/base64.js';
 import { ADJUSTMENTS, DEFAULTS, isNeutral, applyAdjustments } from '../../shared/adjust-ops.js';
-import { enumerateTextures } from '../../shared/model-textures.js';
+import { enumerateTextures, withoutWireframe } from '../../shared/model-textures.js';
 import {
   createViewer, loadModel, frameObject, disposeScene,
   applyColliderWireframe, addEmptyMarkers, buildHierarchy,
@@ -11,6 +11,8 @@ import {
 } from './model-scene.js';
 import { createAnimationBar } from './model-anim.js';
 import { assetBtn } from './ui.js';
+import { unsavedGuard } from './unsaved.js';
+import { isTextEntry } from '../../shared/form-focus.js';
 import { refreshGit } from '../../git-pane.js';
 
 // 3D editor mode for glTF/GLB models. Built on the same shared scene core as the
@@ -426,7 +428,7 @@ export function renderModelEditor(file, base64, ext, body, tools, registerCleanu
   // --- save: re-export the live model root → file ---
   async function save() {
     if (!dirty || saving || !modelRoot) return;
-    saving = true; refreshSave(); setStatus('Saving…');
+    saving = true; dirty = false; refreshSave(); setStatus('Saving…');
 
     // The exporter serialises the live graph, so a playing animation would bake
     // whatever frame is showing into the saved node transforms. Stop it and put
@@ -443,17 +445,17 @@ export function renderModelEditor(file, base64, ext, body, tools, registerCleanu
       // The clips are passed back through explicitly — the exporter reads them
       // from the options, not from the root — so saving an edit doesn't strip a
       // model's animations.
-      const result = await new GLTFExporter().parseAsync(modelRoot, {
+      const result = await withoutWireframe(modelRoot, () => new GLTFExporter().parseAsync(modelRoot, {
         binary: ext === 'glb', onlyVisible: false, animations: modelRoot.animations || [],
-      });
+      }));
       const bytes = ext === 'glb' ? result : new TextEncoder().encode(JSON.stringify(result));
       const out64 = arrayBufferToBase64(bytes);
       const r = await window.api.writeAsset(file, out64);
       saving = false;
-      if (r.ok) { dirty = false; setStatus('Saved'); refreshGit(); }
-      else { setStatus(r.error || 'Save failed'); }
+      if (r.ok) { setStatus(dirty ? '' : 'Saved'); refreshGit(); }
+      else { dirty = true; setStatus(r.error || 'Save failed'); }
     } catch (err) {
-      saving = false;
+      saving = false; dirty = true;
       setStatus('Export failed: ' + (err && err.message ? err.message : err));
     } finally {
       for (const [marker, parent] of detached) parent && parent.add(marker);
@@ -466,6 +468,7 @@ export function renderModelEditor(file, base64, ext, body, tools, registerCleanu
     if (e.ctrlKey || e.metaKey) {
       const k = e.key.toLowerCase();
       if (k === 's') { e.preventDefault(); save(); }
+      else if (isTextEntry(document.activeElement)) return;
       else if (k === 'z' && !e.shiftKey) { e.preventDefault(); undo(); }
       else if (k === 'y' || (k === 'z' && e.shiftKey)) { e.preventDefault(); redo(); }
       return;
@@ -503,7 +506,7 @@ export function renderModelEditor(file, base64, ext, body, tools, registerCleanu
     scene.remove(gizmo.getHelper());
     gizmo.dispose();
     viewer.dispose();
-  });
+  }, ...unsavedGuard(() => dirty || saving));
 }
 
 // The Material section's controls: base color, metalness, roughness, emissive.

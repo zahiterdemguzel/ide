@@ -49,6 +49,9 @@ const HEAD_IDLE_MS = 15000; // a raw demuxer socket must send a full request hea
 const TUNNEL_HIGH_WATER = 2 * 1024 * 1024; // pause browser read while desktop ws buffer is above 2MB
 const TUNNEL_DRAIN_POLL_MS = 50;
 const TUNNEL_SOCKET_MAX_BUFFER = 16 * 1024 * 1024; // abort stream if slow mobile download buffers >16MB
+const TUNNEL_FLUSH_IDLE_MS = 60000; // a finished download that stops draining for this long is dropped
+
+const isFrameObject = (frame) => !!frame && typeof frame === 'object' && !Array.isArray(frame);
 
 function startRelay({
   port,
@@ -61,6 +64,7 @@ function startRelay({
   //             clients: Map<clientId, { ws, instance }>,
   //             streams: Map<streamId, { socket, instance }> }
   const rooms = new Map();
+  const flushing = new Set(); // browser sockets whose stream is over but whose last bytes are still going out
   let nextStream = 1;
 
   const room = (id) => {
@@ -104,7 +108,18 @@ function startRelay({
   }, HEARTBEAT_MS);
   heartbeat.unref?.();
 
-  wss.on('connection', (ws, req) => {
+  // One client's input must never take down the process every room shares.
+  const guarded = (ws, fn) => (...args) => {
+    try { return fn(...args); } catch (err) {
+      debug('handler failed', { error: err.message });
+      try { ws.close(1011, 'internal error'); } catch { ws.terminate(); }
+      return undefined;
+    }
+  };
+
+  wss.on('connection', (ws, req) => guarded(ws, onConnection)(ws, req));
+
+  function onConnection(ws, req) {
     ws.isAlive = true;
     ws.on('pong', () => { ws.isAlive = true; });
     // A ws protocol error (an oversized frame past maxPayload, a malformed close)
@@ -115,7 +130,11 @@ function startRelay({
       debug('ws error', { error: err.code || err.message });
       try { ws.close(1009, 'protocol error'); } catch { ws.terminate(); }
     });
-    const url = new URL(req.url, 'http://relay');
+    let url;
+    try { url = new URL(req.url, 'http://relay'); } catch {
+      debug('ws rejected', { reason: 'bad-url' });
+      return ws.close(4000, 'bad params');
+    }
     const role = url.searchParams.get('role');
     const roomId = url.searchParams.get('room');
     // Validate the room id the SAME way the HTTP-routing path does (isRoom) — the two
@@ -173,7 +192,7 @@ function startRelay({
           toDesktop(r, instance, F.clientJoined(id));
         }
       }
-      ws.on('message', (raw) => {
+      ws.on('message', guarded(ws, (raw) => {
         let msg;
         try { msg = JSON.parse(raw.toString()); } catch {
           debug('desktop frame dropped', { room: roomId, instance, reason: 'bad-json' });
@@ -191,7 +210,7 @@ function startRelay({
           return;
         }
         debug('desktop → client dropped', { room: roomId, instance, client: msg.c, reason: c ? 'not-bound-or-dead' : 'unknown-client' });
-      });
+      }));
       ws.on('close', () => {
         if (r.desktops.get(instance) !== ws) return; // a reconnect already replaced us
         r.desktops.delete(instance);
@@ -230,30 +249,46 @@ function startRelay({
     // nothing to name, so hand it the newest window and let it list from there.
     const instance = reqInstance || r.latest || DEFAULT_INSTANCE;
     const clientId = crypto.randomUUID();
-    r.clients.set(clientId, { ws, instance });
+    // Adoption rebinds a waiting phone, so its window is always read off this record.
+    const client = { ws, instance };
+    r.clients.set(clientId, client);
     debug('client joined', {
       room: roomId, instance, client: clientId, clients: r.clients.size, desktopHere: r.desktops.has(instance),
     });
     toDesktop(r, instance, F.clientJoined(clientId));
-    ws.on('message', (raw) => {
+    ws.on('message', guarded(ws, (raw) => {
       let frame;
       try { frame = JSON.parse(raw.toString()); } catch {
         debug('client frame dropped', { room: roomId, client: clientId, reason: 'bad-json' });
         return;
       }
-      debug('client → desktop', { room: roomId, instance, client: clientId, t: frame.t, ch: frame.ch, id: frame.id });
-      toDesktop(r, instance, F.clientFrame(clientId, frame));
-    });
+      if (!isFrameObject(frame)) {
+        debug('client frame dropped', { room: roomId, client: clientId, reason: 'not-an-object' });
+        return;
+      }
+      debug('client → desktop', { room: roomId, instance: client.instance, client: clientId, t: frame.t, ch: frame.ch, id: frame.id });
+      toDesktop(r, client.instance, F.clientFrame(clientId, frame));
+    }));
     ws.on('close', () => {
       r.clients.delete(clientId);
-      debug('client left', { room: roomId, instance, client: clientId, clients: r.clients.size });
-      toDesktop(r, instance, F.clientGone(clientId));
+      debug('client left', { room: roomId, instance: client.instance, client: clientId, clients: r.clients.size });
+      toDesktop(r, client.instance, F.clientGone(clientId));
       if (rooms.get(roomId) === r && r.desktops.size === 0 && r.clients.size === 0 && r.streams.size === 0) {
         rooms.delete(roomId);
         debug('room closed', { room: roomId, rooms: rooms.size });
       }
     });
-  });
+    return undefined;
+  }
+
+  // The desktop is done with a stream it already ended, but a slow phone may still be
+  // draining the last of it: destroying now would cut the download short.
+  function closeAfterFlush(socket) {
+    flushing.add(socket);
+    socket.on('close', () => flushing.delete(socket));
+    socket.setTimeout(TUNNEL_FLUSH_IDLE_MS, () => socket.destroy());
+    socket.destroySoon();
+  }
 
   // Bytes coming back up a forwarded-port stream.
   function fromDesktopTunnel(r, msg) {
@@ -281,7 +316,8 @@ function startRelay({
     if (msg.t === 'close') {
       debugTunnel('desktop closed stream', { stream: msg.h, error: msg.error });
       r.streams.delete(msg.h);
-      s.socket.destroy();
+      if (s.socket.writableEnded && !msg.error) closeAfterFlush(s.socket);
+      else s.socket.destroy();
     }
   }
 
@@ -423,6 +459,7 @@ function startRelay({
           clearInterval(heartbeat);
           for (const c of wss.clients) c.terminate();
           for (const r of rooms.values()) for (const s of r.streams.values()) s.socket.destroy();
+          for (const socket of flushing) socket.destroy();
           rooms.clear();
           demuxer.close(() => res());
         }),

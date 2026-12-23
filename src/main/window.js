@@ -17,6 +17,11 @@ const getWin = () => win;
 const broadcastListeners = [];
 const onBroadcast = (fn) => broadcastListeners.push(fn);
 
+// Called when the user answers the unsaved-changes prompt with "Keep editing", which
+// also cancels a quit in progress.
+const unloadCancelledListeners = [];
+const onUnloadCancelled = (fn) => unloadCancelledListeners.push(fn);
+
 function sendToRenderer(channel, payload) {
   for (const fn of broadcastListeners) {
     try { fn(channel, payload); } catch (err) { console.error('[broadcast listener]', err); }
@@ -124,6 +129,7 @@ function createWindow() {
       cancelId: 0,
     });
     if (answer === 1) event.preventDefault();
+    else for (const fn of unloadCancelledListeners) fn();
   });
   watchForceClick(win);
   // First paint is ready — maximize while still hidden, then reveal in one step
@@ -163,4 +169,4 @@ function createWindow() {
   return win;
 }
 
-module.exports = { createWindow, getWin, setWindowTitle, sendToRenderer, onBroadcast };
+module.exports = { createWindow, getWin, setWindowTitle, sendToRenderer, onBroadcast, onUnloadCancelled };

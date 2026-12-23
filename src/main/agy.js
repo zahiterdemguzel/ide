@@ -44,16 +44,33 @@ function ensureAgyHooks(cwd) {
   const file = path.join(dir, HOOKS_FILE);
   const existing = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
   const merged = mergeAgyHooks(existing, process.platform);
-  if (merged === null) return;
-  fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(file, merged);
+  if (merged !== null) {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(file, merged);
+  }
+  // Even when the file was already in place: a worktree is seeded with the project's copy.
   excludeFromGit(cwd);
+}
+
+// The git directory whose `info/exclude` applies to `cwd`, or null outside a repo.
+// In a worktree `.git` is a file naming a per-worktree directory, and git reads the
+// exclude list from the shared one that directory's `commondir` points to.
+function excludeGitDir(cwd) {
+  const dotGit = path.join(cwd, '.git');
+  if (!fs.existsSync(dotGit)) return null;
+  if (fs.statSync(dotGit).isDirectory()) return dotGit;
+  const link = /^gitdir:\s*(.+?)\s*$/m.exec(fs.readFileSync(dotGit, 'utf8'));
+  if (!link) return null;
+  const gitDir = path.resolve(cwd, link[1]);
+  if (!fs.existsSync(gitDir)) return null;
+  const common = path.join(gitDir, 'commondir');
+  return fs.existsSync(common) ? path.resolve(gitDir, fs.readFileSync(common, 'utf8').trim()) : gitDir;
 }
 
 function excludeFromGit(cwd) {
   if (!cwd) return;
-  const gitDir = path.join(cwd, '.git');
-  if (!fs.existsSync(gitDir) || !fs.statSync(gitDir).isDirectory()) return;
+  const gitDir = excludeGitDir(cwd);
+  if (!gitDir) return;
   const file = path.join(gitDir, 'info', 'exclude');
   const existing = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
   const next = withExcludeLine(existing);
@@ -62,4 +79,4 @@ function excludeFromGit(cwd) {
   fs.writeFileSync(file, next);
 }
 
-module.exports = { resolveAgy, agyAvailable, ensureAgyHooks };
+module.exports = { excludeGitDir, resolveAgy, agyAvailable, ensureAgyHooks };

@@ -64,6 +64,28 @@ export function importSvg(scope, text) {
   return scope.project.importSVG(text, { expandShapes: false, insert: true, applyMatrix: false });
 }
 
+// Ungroup: put the group's children in its place, carrying its transform over so
+// nothing moves. A clip path only makes sense inside its group, so it goes too.
+export function releaseGroup(group) {
+  const { parent, index, matrix } = group;
+  const kids = group.removeChildren().filter((kid) => !kid.clipMask);
+  for (const kid of kids) kid.transform(matrix);
+  parent.insertChildren(index, kids);
+  group.remove();
+  return kids;
+}
+
+// paper imports a file as one Group standing for the <svg> element, which would
+// make every click select the whole artwork. Its viewBox scaling is dropped rather
+// than applied: save re-stamps the original viewBox, so the artwork has to stay
+// in viewBox units. Root-level opacity or blending has nowhere else to live, so
+// such a group is kept.
+export function unwrapRoot(root, hasViewBox) {
+  if (!root || root.className !== 'Group' || root.opacity !== 1 || root.blendMode !== 'normal' || !root.visible) return;
+  if (hasViewBox) root.matrix.reset();
+  releaseGroup(root);
+}
+
 // Serialize the project back to an SVG string. The caller re-stamps the document's
 // original width/height/viewBox (paper sizes to content bounds) via svg-ops.
 export function exportSvg(scope) {

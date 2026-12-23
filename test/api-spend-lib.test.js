@@ -104,3 +104,15 @@ test('overBudgetError: the API error shape, naming the limit', () => {
   assert.equal(e.error.type, 'invalid_request_error');
   assert.match(e.error.message, /\$50\.00/);
 });
+
+test('priceKeyFor: a newer minor version is not priced as the generation it starts with', () => {
+  const cases = {
+    'claude-opus-5-6': 'claude-opus-5-5',
+    'claude-opus-5-5-20260101': 'claude-opus-5-5',
+    'claude-opus-4-1': 'claude-opus-4',
+    'claude-opus-4-20250514': 'claude-opus-4',
+  };
+  for (const [id, key] of Object.entries(cases)) assert.equal(lib.priceKeyFor(id), key, id);
+  assert.equal(lib.priceKeyFor('claude-sonnet-5-6'), lib.priceKeyFor('claude-sonnet-9'));
+  assert.equal(lib.priceKeyFor('claude-fable-5-3'), lib.priceKeyFor('claude-fable-9'));
+});

@@ -259,14 +259,14 @@ export default function GitScreen({ navigation }: any) {
     run(staged ? 'Unstage' : 'Stage', () => conn!.req(staged ? 'git-unstage' : 'git-stage', item.file));
   };
 
-  const revert = async (item: Entry) => {
+  const revert = async (item: Entry, staged: boolean) => {
     const ok = await confirmAction({
       title: 'Discard changes',
       message: `Discard all changes to ${item.file}? This cannot be undone.`,
       confirmLabel: 'Discard',
     });
     if (ok) {
-      run('Discard', () => conn!.req('git-revert', { file: item.file, untracked: item.status === '?' }),
+      run('Discard', () => conn!.req('git-revert', { file: item.file, untracked: item.status === '?', staged }),
         `Discarded ${splitPath(item.file).name}`);
     }
   };
@@ -284,7 +284,7 @@ export default function GitScreen({ navigation }: any) {
     if (!ok) return;
     run('Discard all', async () => {
       for (const f of files) {
-        const r = await conn!.req<Res>('git-revert', { file: f.file, untracked: f.status === '?' });
+        const r = await conn!.req<Res>('git-revert', { file: f.file, untracked: f.status === '?', staged: false });
         if (r && r.ok === false) return r;
       }
       return undefined;
@@ -574,7 +574,7 @@ export default function GitScreen({ navigation }: any) {
                   staged={section.staged}
                   conflict={section.conflict}
                   onOpen={() => setFileTarget({ entry: item, staged: section.staged, conflict: section.conflict })}
-                  onRevert={() => revert(item)}
+                  onRevert={() => revert(item, section.staged)}
                   onToggle={() => stageToggle(item, section.staged)}
                 />
               </View>
@@ -599,7 +599,7 @@ export default function GitScreen({ navigation }: any) {
         busy={busy}
         onClose={() => setFileTarget(null)}
         onStale={() => refresh()}
-        onRevert={(e) => { setFileTarget(null); revert(e); }}
+        onRevert={(e, staged) => { setFileTarget(null); revert(e, staged); }}
         onToggle={(e, staged) => { setFileTarget(null); stageToggle(e, staged); }}
       />
 
@@ -763,7 +763,7 @@ function FileDiffSheet({ target, busy, onClose, onStale, onRevert, onToggle }: {
   busy: boolean;
   onClose: () => void;
   onStale: () => void;
-  onRevert: (e: Entry) => void;
+  onRevert: (e: Entry, staged: boolean) => void;
   onToggle: (e: Entry, staged: boolean) => void;
 }) {
   const { conn } = useConnection();
@@ -810,7 +810,7 @@ function FileDiffSheet({ target, busy, onClose, onStale, onRevert, onToggle }: {
       actions.push({ label: 'Unstage', icon: 'remove', tone: 'secondary', onPress: () => onToggle(entry, true), disabled: busy });
     } else {
       actions.push(
-        { label: 'Discard', icon: 'arrow-undo-outline', tone: 'danger', onPress: () => onRevert(entry), disabled: busy },
+        { label: 'Discard', icon: 'arrow-undo-outline', tone: 'danger', onPress: () => onRevert(entry, staged), disabled: busy },
         { label: 'Stage', icon: 'add', onPress: () => onToggle(entry, false), disabled: busy },
       );
     }

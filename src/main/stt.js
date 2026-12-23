@@ -42,6 +42,10 @@ let recognizerConfig = null; // its full config — setConfig() must be handed i
 let loading = null;     // in-flight load, so warm + first arm share one
 let engine = null;      // ENGINE_GPU or ENGINE_CPU: which one the loaded recognizer is
 let gpu = null;         // the whisper.cpp sidecar when the GPU engine is in use
+let startingGpu = null; // a sidecar still starting, so a release can stop it too
+let releases = 0;       // bumped by stopStt: a load that began before it must not land
+let engineRequests = 0; // bumped by every warm/start/clip: a queued release yields to it
+let clipsInProgress = 0; // clips from the phone being transcribed, across their phrases
 let vad = null;
 let vadEngine = null;   // the engine `vad` was tuned for (see vadConfigFor)
 let clipVad = null;
@@ -64,7 +68,7 @@ function scheduleIdleRelease(ms = IDLE_RELEASE_MS) {
   if (target || !recognizer) return;
   idleTimer = setTimeout(() => {
     idleTimer = null;
-    if (!target && activeDecodes.size === 0) stopStt();
+    if (!target) releaseWhenIdle();
   }, ms);
   if (idleTimer.unref) idleTimer.unref();
 }
@@ -108,7 +112,7 @@ function ensureRecognizer(modelId) {
   if (recognizer && recognizerModel === modelId) return Promise.resolve(recognizer);
   if (loading && loading.key === modelId) return loading.promise;
   const promise = loadRecognizer(modelId).finally(() => {
-    if (loading && loading.key === modelId) loading = null;
+    if (loading && loading.promise === promise) loading = null;
   });
   loading = { key: modelId, promise };
   return promise;
@@ -117,11 +121,14 @@ function ensureRecognizer(modelId) {
 // The GPU engine when it's installed and starts; the CPU engine otherwise — a sidecar
 // that won't start must cost the user their dictation speed, not their dictation.
 async function loadRecognizer(modelId) {
+  const releasesAtStart = releases;
   const dir = root();
   if (gpuEngineReady(dir, modelId, statSize, path.join, process.platform)) {
     const candidate = createGpuEngine(gpuEngineFiles(dir, modelId, path.join));
+    startingGpu = candidate;
     try {
       await candidate.start();
+      assertNotReleased(releasesAtStart);
       if (gpu && gpu !== candidate) gpu.stop();
       gpu = candidate;
       engine = ENGINE_GPU;
@@ -131,17 +138,25 @@ async function loadRecognizer(modelId) {
       return recognizer;
     } catch (err) {
       candidate.stop();
+      assertNotReleased(releasesAtStart);
       // On a Mac with the GPU engine installed the CPU model usually isn't (the fetch
       // skips it), and "the voice model is missing" would send the user after the
       // wrong problem — so the GPU engine's own error is what they see.
       if (!modelReady(dir, modelId, statSize, path.join)) throw err;
       console.warn('[voice] GPU engine failed, falling back to the CPU one:', err && err.message);
+    } finally {
+      if (startingGpu === candidate) startingGpu = null;
     }
   }
   return loadCpuRecognizer(modelId);
 }
 
+function assertNotReleased(releasesAtStart) {
+  if (releases !== releasesAtStart) throw new Error('voice input was switched off while its model was loading');
+}
+
 async function loadCpuRecognizer(modelId) {
+  const releasesAtStart = releases;
   const lib = load();
   if (!lib) throw new Error(`speech recognition is unavailable on this platform: ${loadError}`);
   const dir = root();
@@ -165,7 +180,11 @@ async function loadCpuRecognizer(modelId) {
     },
     decodingMethod: 'greedy_search',
   };
-  recognizer = await lib.OfflineRecognizer.createAsync(config);
+  const created = await lib.OfflineRecognizer.createAsync(config);
+  assertNotReleased(releasesAtStart);
+  if (gpu) gpu.stop();
+  gpu = null;
+  recognizer = created;
   recognizerModel = modelId;
   recognizerConfig = config;
   engine = ENGINE_CPU;
@@ -357,6 +376,7 @@ bridge.handle('stt-status', async () => {
 // input on, so the ~2.7s model load happens then rather than inside the first
 // hover, where it would swallow the opening words of the first phrase.
 bridge.handle('stt-warm', async (_e, { modelId } = {}) => {
+  engineRequests += 1;
   try {
     clearIdleTimer();
     await ensureRecognizer(pickModelId(modelId));
@@ -414,6 +434,7 @@ function previewSpeech(samples) {
 }
 
 bridge.handle('stt-start', async (_e, { sessionId, modelId, language } = {}) => {
+  engineRequests += 1;
   try {
     clearIdleTimer();
     const id = pickModelId(modelId);
@@ -469,6 +490,8 @@ bridge.on('stt-audio', (_e, samples) => {
 // answers by falling back to its own transcript.
 bridge.handle('stt-transcribe-clip', async (_e, { clips, language } = {}) => {
   const wasLoaded = !!recognizer;
+  engineRequests += 1;
+  clipsInProgress += 1;
   clearIdleTimer();
   try {
     if (!Array.isArray(clips) || !clips.length) return { text: '' };
@@ -494,6 +517,7 @@ bridge.handle('stt-transcribe-clip', async (_e, { clips, language } = {}) => {
     console.error('[voice] clip transcription failed:', err && err.message);
     return { error: err && err.message ? err.message : String(err) };
   } finally {
+    clipsInProgress -= 1;
     if (!target) scheduleIdleRelease(wasLoaded ? IDLE_RELEASE_MS : CLIP_IDLE_RELEASE_MS);
   }
 });
@@ -529,9 +553,10 @@ bridge.handle('stt-finish', async () => {
   return { ok: true };
 });
 
-// Free the weights (hundreds of MB of RAM) when voice input is switched off, and
-// on quit.
+// Free the weights (hundreds of MB of RAM) at once, whatever is running: on quit, and
+// through releaseWhenIdle.
 function stopStt() {
+  releases += 1;
   clearIdleTimer();
   rowPreview = null;
   target = null;
@@ -539,6 +564,8 @@ function stopStt() {
   vadEngine = null;
   clipVad = null;
   clipVadEngine = null;
+  if (startingGpu) startingGpu.stop();
+  startingGpu = null;
   if (gpu) gpu.stop();
   gpu = null;
   engine = null;
@@ -547,6 +574,16 @@ function stopStt() {
   recognizerConfig = null;
   loading = null;
 }
-bridge.on('stt-release', () => stopStt());
+
+// The same once the phrases already queued are decoded, so their words aren't lost.
+// Skipped when the engine was asked for again meanwhile, or is busy with a clip, which
+// schedules its own idle release when it ends.
+function releaseWhenIdle() {
+  const requestsAtRelease = engineRequests;
+  decodeQueue(() => {
+    if (engineRequests === requestsAtRelease && clipsInProgress === 0) stopStt();
+  });
+}
+bridge.on('stt-release', releaseWhenIdle);
 
 module.exports = { stopStt };

@@ -1,4 +1,6 @@
 import { assetBtn } from './ui.js';
+import { unsavedGuard } from './unsaved.js';
+import { isTextEntry } from '../../shared/form-focus.js';
 import { refreshGit } from '../../git-pane.js';
 import { showFile } from '../file.js';
 import { hideAsset } from './index.js';
@@ -82,7 +84,7 @@ export function renderUiSceneEditor(file, text, body, tools, registerCleanup, on
   segThumb.className = 'seg-thumb';
   segThumb.setAttribute('aria-hidden', 'true');
   seg.append(segCode, segPreview, segThumb);
-  const toCode = () => { hideAsset(); showFile(file); };
+  const toCode = () => { if (hideAsset()) showFile(file); };
   seg.onclick = (e) => { const opt = e.target.closest('.seg-opt'); if (!opt || opt === segCode) toCode(); };
   seg.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toCode(); }
@@ -545,11 +547,11 @@ export function renderUiSceneEditor(file, text, body, tools, registerCleanup, on
   // --- save ---
   async function save() {
     if (!dirty || saving) return;
-    saving = true; refreshSave(); setStatus('Saving…');
+    saving = true; dirty = false; refreshSave(); setStatus('Saving…');
     const r = await window.api.writeText(file, serializeTscn(doc));
     saving = false;
-    if (r.ok) { dirty = false; setStatus('Saved'); refreshGit(); }
-    else setStatus(r.error || 'Save failed');
+    if (r.ok) { setStatus(dirty ? '' : 'Saved'); refreshGit(); }
+    else { dirty = true; setStatus(r.error || 'Save failed'); }
     refreshSave();
   }
 
@@ -560,12 +562,13 @@ export function renderUiSceneEditor(file, text, body, tools, registerCleanup, on
     if (e.ctrlKey || e.metaKey) {
       const k = e.key.toLowerCase();
       if (k === 's') { e.preventDefault(); save(); }
-      else if (k === 'z' && !e.shiftKey) { e.preventDefault(); undo(); }
-      else if (k === 'y' || (k === 'z' && e.shiftKey)) { e.preventDefault(); redo(); }
-      else if (k === 'd' && !typing) { e.preventDefault(); duplicateSelected(); }
       else if (k === '0') { e.preventDefault(); canvas.zoomToFit(); }
       else if (k === '=' || k === '+') { e.preventDefault(); canvas.setZoom(canvas.getZoom() * 1.25); }
       else if (k === '-') { e.preventDefault(); canvas.setZoom(canvas.getZoom() / 1.25); }
+      else if (isTextEntry(document.activeElement)) return;
+      else if (k === 'z' && !e.shiftKey) { e.preventDefault(); undo(); }
+      else if (k === 'y' || (k === 'z' && e.shiftKey)) { e.preventDefault(); redo(); }
+      else if (k === 'd' && !typing) { e.preventDefault(); duplicateSelected(); }
       return;
     }
     if (typing) return;
@@ -604,5 +607,5 @@ export function renderUiSceneEditor(file, text, body, tools, registerCleanup, on
     inspector.destroy();
     outliner.destroy();
     canvas.destroy();
-  });
+  }, ...unsavedGuard(() => dirty || saving));
 }

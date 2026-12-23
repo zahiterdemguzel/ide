@@ -8,7 +8,7 @@ const { createLimiter } = require('./concurrency');
 const { getProjectSettings } = require('./project-settings');
 const {
   WORKTREES_GITIGNORE, worktreeName, branchNameFor, worktreesRoot, worktreePath,
-  copyRoots, applySkipList, prescanRows, removeVerdict, titledBranchFor,
+  copyRoots, applySkipList, prescanRows, removeVerdict, titledBranchFor, retargetLink,
 } = require('./worktrees-lib');
 
 const FS_CONCURRENCY = 12;
@@ -96,7 +96,7 @@ async function measure(abs, acc = { files: 0, bytes: 0 }, limit = createLimiter(
 // can be abandoned promptly rather than after it finishes.
 const CANCELED = 'worktree-copy-canceled';
 
-async function copyEntry(srcAbs, dstAbs, token, tick, limit = createLimiter(FS_CONCURRENCY)) {
+async function copyEntry(srcAbs, dstAbs, token, tick, limit = createLimiter(FS_CONCURRENCY), retarget = (t) => t) {
   if (token && token.canceled) throw new Error(CANCELED);
   let st;
   try { st = await limit(() => fs.promises.lstat(longPath(srcAbs))); } catch { return; } // vanished mid-copy
@@ -104,8 +104,18 @@ async function copyEntry(srcAbs, dstAbs, token, tick, limit = createLimiter(FS_C
   if (st.isSymbolicLink()) {
     let target = '';
     try { target = await limit(() => fs.promises.readlink(longPath(srcAbs))); } catch { return; }
+    // lstat never says "directory" for a link, so ask what it leads to. On Windows a
+    // directory link has to be a junction: a 'file' link to a directory is unusable,
+    // and creating any symlink needs a privilege ordinary users don't have.
+    const leadsToDir = await limit(() => fs.promises.stat(longPath(srcAbs))).then((t) => t.isDirectory(), () => false);
+    if (process.platform === 'win32' && leadsToDir) {
+      const resolved = path.resolve(path.dirname(srcAbs), target);
+      await limit(() => fs.promises.symlink(retarget(resolved), longPath(dstAbs), 'junction'));
+      tick(1, 0);
+      return;
+    }
     try {
-      await limit(() => fs.promises.symlink(target, longPath(dstAbs), st.isDirectory() ? 'junction' : 'file'));
+      await limit(() => fs.promises.symlink(target, longPath(dstAbs), 'file'));
     } catch {
       // Windows without developer mode refuses symlink creation for a normal
       // user. Fall back to copying what the link points at, so the worktree is
@@ -121,7 +131,7 @@ async function copyEntry(srcAbs, dstAbs, token, tick, limit = createLimiter(FS_C
     await limit(() => fs.promises.mkdir(longPath(dstAbs), { recursive: true }));
     let ents = [];
     try { ents = await limit(() => fs.promises.readdir(longPath(srcAbs))); } catch { return; }
-    await copyChildren(srcAbs, dstAbs, ents, token || { canceled: false }, tick, limit);
+    await copyChildren(srcAbs, dstAbs, ents, token || { canceled: false }, tick, limit, retarget);
     return;
   }
   await limit(() => fs.promises.mkdir(longPath(path.dirname(dstAbs)), { recursive: true }));
@@ -134,9 +144,9 @@ async function copyEntry(srcAbs, dstAbs, token, tick, limit = createLimiter(FS_C
 // a failure: Promise.all would hand control to rollback while siblings are still
 // writing into the tree it deletes. The first failure flips the token so the
 // remaining siblings stop at their next check instead of finishing the copy.
-async function copyChildren(srcAbs, dstAbs, names, token, tick, limit) {
+async function copyChildren(srcAbs, dstAbs, names, token, tick, limit, retarget) {
   const results = await Promise.allSettled(names.map((name) =>
-    copyEntry(path.join(srcAbs, name), path.join(dstAbs, name), token, tick, limit)
+    copyEntry(path.join(srcAbs, name), path.join(dstAbs, name), token, tick, limit, retarget)
       .catch((err) => { token.canceled = true; throw err; })));
   const failures = results.filter((r) => r.status === 'rejected').map((r) => r.reason);
   if (!failures.length) return;
@@ -184,12 +194,14 @@ async function createWorktree({ id, skip = [], onProgress } = {}) {
   const branch = branchNameFor(id);
   try { await ensureWorktreesDir(main); } catch (e) { return { ok: false, code: 'mkdir', stderr: String(e && e.message || e) }; }
 
-  const add = await git(['worktree', 'add', '-b', branch, dir, base], { cwd: main });
-  if (!add.ok) return { ok: false, code: 'add', stderr: add.stderr };
-
+  // Registered before the checkout starts, so closing the session during it counts.
   const token = { canceled: false };
   copyTokens.set(id, token);
+  const add = await git(['worktree', 'add', '-b', branch, dir, base], { cwd: main });
+  if (!add.ok) { copyTokens.delete(id); return { ok: false, code: 'add', stderr: add.stderr }; }
+
   try {
+    if (token.canceled) throw new Error(CANCELED);
     const { ok, roots, stderr } = await seedRoots(main, skip);
     if (!ok) throw new Error(stderr || 'status failed');
     const limit = createLimiter(FS_CONCURRENCY);
@@ -209,11 +221,12 @@ async function createWorktree({ id, skip = [], onProgress } = {}) {
       last = now;
       if (onProgress) onProgress({ id, files, bytes, totalFiles: total.files, totalBytes: total.bytes, current });
     };
+    const retarget = (target) => retargetLink(target, main, dir, skip);
     for (const r of roots) {
       if (token.canceled) throw new Error(CANCELED);
       current = r.path;
       const rel = r.path.split('/').join(path.sep);
-      await copyEntry(path.join(main, rel), path.join(dir, rel), token, tick, limit);
+      await copyEntry(path.join(main, rel), path.join(dir, rel), token, tick, limit, retarget);
     }
     if (onProgress) onProgress({ id, files, bytes, totalFiles: total.files, totalBytes: total.bytes, current: '', done: true });
     return { ok: true, worktree: dir, branch, baseBranch: base, main, files, bytes };
@@ -226,14 +239,30 @@ async function createWorktree({ id, skip = [], onProgress } = {}) {
   }
 }
 
-// Undo a half-built worktree. --force because the tree holds the partially copied
-// ignored files (that's why the copy runs INTO the worktree git created, not into
-// a bare directory we'd have to convert afterwards).
+// Delete a worktree's directory, reporting why when it can't be. Windows refuses
+// while any process still has its cwd or an open file in there, and lets go a moment
+// after that process dies, hence the retries. Returns '' on success.
+// Node, not `git worktree remove`: a seeded tree can hold junctions into the project,
+// which Node unlinks without following while git stops on them. `worktree prune` then
+// drops git's registration.
+const REMOVE_ATTEMPTS = 6;
+const REMOVE_RETRY_MS = 500;
+async function removeDir(dir) {
+  let error = '';
+  for (let attempt = 0; attempt < REMOVE_ATTEMPTS; attempt++) {
+    if (attempt) await new Promise((resolve) => setTimeout(resolve, REMOVE_RETRY_MS));
+    try { await fs.promises.rm(longPath(dir), { recursive: true, force: true }); return ''; }
+    catch (e) { error = String(e && e.message || e); }
+  }
+  return error;
+}
+
+// Undo a half-built worktree, partially copied files included.
 async function rollback(main, dir, branch) {
-  await git(['worktree', 'remove', '--force', dir], { cwd: main });
-  try { await fs.promises.rm(longPath(dir), { recursive: true, force: true }); } catch { /* already gone */ }
-  if (branch) await git(['branch', '-D', branch], { cwd: main });
+  const error = await removeDir(dir);
+  if (error) console.error('[worktree rollback left files behind]', dir, error);
   await git(['worktree', 'prune'], { cwd: main });
+  if (branch) await git(['branch', '-D', branch], { cwd: main });
 }
 
 function cancelCreate(id) {
@@ -253,8 +282,7 @@ function cancelCreate(id) {
 //
 // Serialized through repoWrite, the same lock a merge takes: otherwise a rename
 // could land between the merge reading the branch name and using it.
-async function renameSessionBranch({ id, branch, title } = {}) {
-  const main = getMainRepoPath();
+async function renameSessionBranch({ id, branch, title, main = getMainRepoPath() } = {}) {
   const next = titledBranchFor(id, title);
   if (!main || !branch || !next || next === branch) return '';
   return repoWrite(async () => {
@@ -277,26 +305,26 @@ async function pruneWorktrees() {
 // Remove a worktree, with the guards the renderer already asked about via
 // `worktree-status`. `force` skips the recoverable warnings, never the live check
 // — that one is enforced by the caller, which knows about sessions and consoles.
-async function removeWorktree({ dir, branch, deleteBranch = false } = {}) {
-  const main = getMainRepoPath();
+// `main` is the session's own project: it may no longer be the open one by the time
+// its process has exited. `ok` means the directory is really gone.
+async function removeWorktree({ dir, branch, deleteBranch = false, main = getMainRepoPath() } = {}) {
   if (!main || !dir) return { ok: false, stderr: 'No folder open' };
-  const rm = await git(['worktree', 'remove', '--force', dir], { cwd: main });
-  try { await fs.promises.rm(longPath(dir), { recursive: true, force: true }); } catch { /* already gone */ }
+  const error = await removeDir(dir);
   await git(['worktree', 'prune'], { cwd: main });
+  if (error) return { ok: false, stderr: error };
   if (deleteBranch && branch) {
     // -D, not -d: the caller has already shown the unmerged warning and the user
     // chose to delete anyway; -d would just fail here and leave a stray branch.
     const del = await git(['branch', '-D', branch], { cwd: main });
-    if (!del.ok) return { ok: rm.ok, branchError: del.stderr };
+    if (!del.ok) return { ok: true, branchError: del.stderr };
   }
-  return { ok: rm.ok, stderr: rm.stderr };
+  return { ok: true, stderr: '' };
 }
 
 // Everything the removal/close dialogs need to describe what would be lost.
 // `live` is supplied by the caller (sessions.js knows which trees still have a
 // running PTY or console); everything else is read from git here.
-async function worktreeStatus({ dir, branch, baseBranch, live = false } = {}) {
-  const main = getMainRepoPath();
+async function worktreeStatus({ dir, branch, baseBranch, live = false, main = getMainRepoPath() } = {}) {
   const out = { exists: false, dirty: false, dirtyFiles: 0, unmerged: 0, unpushed: 0, merged: false, live };
   if (!main || !dir) return { ...out, verdict: removeVerdict(out) };
   out.exists = await fs.promises.access(longPath(path.join(dir, '.git'))).then(() => true, () => false);

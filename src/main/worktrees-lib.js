@@ -122,6 +122,18 @@ function prescanRows(sized, skip = [], minBytes = 5 * 1024 * 1024) {
     .sort((a, b) => b.bytes - a.bytes);
 }
 
+// Where a copied directory link should point (Windows junctions hold absolute
+// paths). One aimed inside the project -- a workspace package, pnpm's store -- must
+// lead to the worktree's own copy, or the session would build against the project's
+// files. Unless the user chose not to copy that part: then only the original exists.
+function retargetLink(target, main, dir, skip = []) {
+  const rel = path.relative(main, target);
+  if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) return target;
+  const relPosix = rel.split(path.sep).join('/');
+  if ([...NEVER_COPY, ...(skip || []).filter(Boolean)].some((root) => isUnder(relPosix, root))) return target;
+  return path.join(dir, rel);
+}
+
 // git reports a conflicted merge on stdout as much as stderr, and the wording is
 // stable across versions. Matching only these means an auth/lock/checkout failure
 // is NOT mistaken for a conflict the user could hand to Claude.
@@ -148,5 +160,5 @@ module.exports = {
   WORKTREES_REL, WORKTREES_GITIGNORE,
   worktreeName, branchNameFor, worktreesRoot, worktreePath,
   branchSlug, titledBranchFor,
-  isUnder, copyRoots, applySkipList, prescanRows, isMergeConflict, removeVerdict,
+  isUnder, retargetLink, copyRoots, applySkipList, prescanRows, isMergeConflict, removeVerdict,
 };

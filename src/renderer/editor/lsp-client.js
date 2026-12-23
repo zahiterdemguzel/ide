@@ -154,13 +154,7 @@ export function onDiagnosticsChanged(cb) {
 export function getAllDiagnostics() {
   const out = [];
   for (const entry of diagnosticsByUri.values()) {
-    const diagnostics = [...entry.byOwner.values()].flat().map((d) => ({
-      severity: conv.severityToMonaco(d.severity),
-      message: d.message,
-      range: conv.toMonacoRange(d.range),
-      source: d.source,
-      code: d.code,
-    }));
+    const diagnostics = [...entry.byOwner.values()].flat().map(conv.toEditorDiagnostic);
     if (!diagnostics.length) continue;
     out.push({ uri: entry.path ? monaco.Uri.file(entry.path).toString() : entry.uri, path: entry.path, diagnostics });
   }

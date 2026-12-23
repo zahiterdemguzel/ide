@@ -232,3 +232,61 @@ test('parseNums pulls every number out of constructor values', () => {
   assert.deepEqual(parseNums('Vector3(1, -2.5, 3e-2)'), [1, -2.5, 0.03]);
   assert.deepEqual(parseNums('Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0)').length, 12);
 });
+
+// Deliberately not in Godot's canonical layout: CRLF, comments, odd spacing,
+// a Godot 3 header wrapped over several lines, and no final newline.
+const MESSY = [
+  '; exported by a tool', '[gd_scene format=2]', '', '',
+  '[node name="Root" type="Node2D"]', '',
+  '[node name="Mob" type="Node2D" parent="." groups=[', '"enemy",', '"mob",', ']]',
+  '; tuned by hand: "careful', 'speed=3', 'pos  =  Vector2( 1,2 )', '', '; last word', '[node name="End" type="Node2D" parent="."]',
+].join('\r\n');
+
+test('an unedited file round-trips byte for byte', () => {
+  assert.equal(serializeTscn(parseTscn(MESSY)), MESSY);
+  assert.equal(getAttr(findNode(parseTscn(MESSY), 'Mob'), 'groups'), '[\n"enemy",\n"mob",\n]');
+});
+
+test('an edit rewrites only the line it touches', () => {
+  const doc = parseTscn(MESSY);
+  findNode(doc, 'Mob').props[0].value = '4';
+  assert.equal(serializeTscn(doc), MESSY.replace('speed=3', 'speed = 4'));
+  addNode(doc, { parentPath: '.', type: 'Node2D', name: 'New' });
+  assert.ok(serializeTscn(doc).endsWith('parent="."]\r\n\r\n[node name="New" type="Node2D" parent="."]\r\n'));
+});
+
+test('renaming a node keeps its wrapped groups', () => {
+  const doc = parseTscn(MESSY);
+  renameNode(doc, 'Mob', 'Boss');
+  assert.equal(serializeTscn(doc), MESSY.replace('"Mob"', '"Boss"'));
+});
+
+test('a header that never closes does not swallow the file', () => {
+  const text = '[gd_scene format=3]\n\n[node name="A" groups=["x"\n\n[node name="B" parent="."]\n';
+  assert.equal(nodeSections(parseTscn(text)).length, 2);
+  assert.equal(serializeTscn(parseTscn(text)), text);
+});
+
+test('renameNode strips the characters Godot disallows in names', () => {
+  const doc = parseTscn(SCENE);
+  assert.equal(renameNode(doc, 'Player', 'A/B.:@"%').path, 'AB');
+  assert.deepEqual(renameNode(doc, 'AB', '/.'), { path: 'AB', name: 'AB' });
+});
+
+test('editable paths follow a rename and a reparent, and go with a delete', () => {
+  const doc = parseTscn(SCENE + '\n[editable path="Player/Mesh"]\n');
+  const editable = () => doc.sections.filter((s) => s.tag === 'editable').map((s) => attrStr(s, 'path'));
+  renameNode(doc, 'Player', 'Hero');
+  assert.deepEqual(editable(), ['Hero/Mesh']);
+  reparentNode(doc, 'Hero', 'UI');
+  assert.deepEqual(editable(), ['UI/Hero/Mesh']);
+  removeNodeTree(doc, 'UI/Hero');
+  assert.deepEqual(editable(), []);
+});
+
+test('duplicateNode does not copy unique_id', () => {
+  const doc = parseTscn(SCENE.replace('parent="Player"', 'parent="Player" unique_id=42'));
+  duplicateNode(doc, 'Player');
+  assert.equal(getAttr(findNode(doc, 'Player/Mesh'), 'unique_id'), '42');
+  assert.equal(getAttr(findNode(doc, 'Player2/Mesh'), 'unique_id'), undefined);
+});

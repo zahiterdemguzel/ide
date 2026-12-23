@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  toggleBreakpointAt, upsertBreakpoint, enabledBreakpoints, describeEdit, shiftBreakpoints,
+  toggleBreakpointAt, upsertBreakpoint, enabledBreakpoints, describeEdit, shiftBreakpoints, renameBreakpointFiles,
 } from '../src/renderer/shared/breakpoints-model.js';
 
 const lines = (list) => list.map((bp) => bp.line);
@@ -46,4 +46,13 @@ test('shiftBreakpoints: deleted lines take their breakpoints with them', () => {
 test('shiftBreakpoints: an edit within a line changes nothing', () => {
   const list = [{ line: 2 }];
   assert.equal(shiftBreakpoints(list, describeEdit('a\nb', 'a\nbc')), list);
+});
+
+test('renameBreakpointFiles moves a file or a whole folder, not name-prefix siblings', () => {
+  const byFile = new Map([['src/a.js', [{ line: 1 }]], ['src2/b.js', [{ line: 2 }]]]);
+  const r = renameBreakpointFiles(byFile, 'src', 'lib');
+  assert.deepEqual([...r.byFile.keys()].sort(), ['lib/a.js', 'src2/b.js']);
+  assert.deepEqual(r.byFile.get('lib/a.js'), [{ line: 1 }]);
+  assert.deepEqual(r.moved, [['src/a.js', 'lib/a.js']]);
+  assert.equal(byFile.has('src/a.js'), true);
 });

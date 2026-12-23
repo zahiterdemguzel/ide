@@ -182,4 +182,13 @@ function enforceLimit(entries, maxBytes = MAX_PERSIST_BYTES) {
   return { evictedIds, totalBytes: total };
 }
 
-module.exports = { MAX_PERSIST_BYTES, persistedState, serializeSession, deserializeSession, isSessionPersistable, sessionBytes, enforceLimit };
+// Temp halves of an atomic session write (`<id>.json.tmp`, or
+// `<id>.json.<pid>.<n>.tmp` for the async one), left behind by a crash. Another
+// running instance shares the directory and may be mid-write, so only one far older
+// than any write could take counts as abandoned.
+const STALE_TEMP_MS = 60 * 60 * 1000;
+function isStaleTempFile(name, mtimeMs, now = Date.now()) {
+  return /\.json(\.\d+\.\d+)?\.tmp$/.test(name) && now - mtimeMs > STALE_TEMP_MS;
+}
+
+module.exports = { isStaleTempFile, MAX_PERSIST_BYTES, persistedState, serializeSession, deserializeSession, isSessionPersistable, sessionBytes, enforceLimit };

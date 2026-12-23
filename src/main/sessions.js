@@ -30,12 +30,12 @@ const { cleanEffort, effortArgs, codexEffortValue, codexEffortKeys, defaultEffor
 const { feedSessionCommand } = require('./session-cmd-parse');
 const { editOp, diffStat } = require('./edit-ops');
 const { LIMITS, hashContent, looksBinary, deriveOp } = require('./fs-content');
-const { bulkDirs, isUnderBulkDir, isUnderIgnored, tracksFs, editedFilePath, pendingEditChange, changedPaths, serialFsPlan, turnFsPlan, newlyStagedPaths, statusCode, isInsideRepo, otherClaim, existingFileAction, TEXT_EDIT_TOOLS, TURN_END_EVENTS } = require('./fs-track');
+const { parseStatusZ, bulkDirs, isUnderBulkDir, isUnderIgnored, tracksFs, editedFilePath, pendingEditChange, changedPaths, serialFsPlan, turnFsPlan, newlyStagedPaths, statusCode, isInsideRepo, otherClaim, existingFileAction, TEXT_EDIT_TOOLS, TURN_END_EVENTS } = require('./fs-track');
 const { watchRepo, stopAll } = require('./fs-watch');
 const { settleTarget, sameTree } = require('./fs-watch-lib');
 const { git } = require('./git');
 const { sharedDataDir } = require('./instance');
-const { serializeSession, deserializeSession, isSessionPersistable, sessionBytes, enforceLimit, persistedState } = require('./session-persist');
+const { serializeSession, deserializeSession, isSessionPersistable, sessionBytes, enforceLimit, persistedState, isStaleTempFile } = require('./session-persist');
 const { extractAgyFirstPrompt } = require('./transcript-lib');
 const { DiskBackedMap, isUnloaded } = require('./disk-backed-map');
 const { isUsageLimitStop } = require('./hook-events');
@@ -290,6 +290,7 @@ function guardOn(context, fn) {
 // resume under the same id on demand. A missing directory is normal (first run); a
 // file that can't be read/parsed is surfaced so corrupt session state is visible
 // rather than silently dropped, and one bad file never aborts the rest.
+const unreadAtLoad = []; // ids whose file couldn't be read at startup; retried once
 function loadPersistedSessions() {
   migrateLegacyStore();
   let files;
@@ -298,18 +299,31 @@ function loadPersistedSessions() {
   const snapshots = [];
   for (const file of files) {
     // Leftover temp files from an interrupted atomic write are stale, not sessions.
-    if (file.endsWith('.json.tmp')) { try { fs.unlinkSync(path.join(sessionsDir, file)); } catch { /* best-effort */ } continue; }
+    if (file.endsWith('.tmp')) {
+      const tmp = path.join(sessionsDir, file);
+      try { if (isStaleTempFile(file, fs.statSync(tmp).mtimeMs)) fs.unlinkSync(tmp); } catch { /* best-effort */ }
+      continue;
+    }
     if (!file.endsWith('.json')) continue;
     const filePath = path.join(sessionsDir, file);
+    // A read error (antivirus or another instance holding the file) says nothing about
+    // the session in it, so leave the file alone and try again shortly.
+    let stat, text;
+    try { stat = fs.statSync(filePath); text = fs.readFileSync(filePath, 'utf8'); }
+    catch (err) {
+      if (err.code === 'ENOENT') continue; // deleted by another instance meanwhile
+      console.error('[session file unreadable, will retry]', file, err);
+      unreadAtLoad.push(decodeURIComponent(file.slice(0, -5)));
+      continue;
+    }
+    // A file that can't be parsed (e.g. empty/truncated by a crash mid-write) is set
+    // aside under another name: reported once rather than on every launch, but never
+    // deleted, since part of it may be recoverable by hand.
     let obj;
-    // A file that can't be parsed (e.g. empty/truncated by a crash mid-write) is
-    // unrecoverable. Report it once, then delete it so the same error doesn't resurface
-    // on every launch.
-    let stat;
-    try { stat = fs.statSync(filePath); obj = JSON.parse(fs.readFileSync(filePath, 'utf8')); }
+    try { obj = JSON.parse(text); }
     catch (err) {
       reportSessionError('reading saved sessions', err);
-      try { fs.unlinkSync(filePath); } catch { /* best-effort */ }
+      try { fs.renameSync(filePath, filePath + '.corrupt'); } catch { /* best-effort */ }
       continue;
     }
     if (!obj || typeof obj.id !== 'string') continue;
@@ -627,6 +641,18 @@ function watchSessionsDir() {
 }
 watchSessionsDir();
 
+function retryUnreadSessions() {
+  let changed = false;
+  for (const id of unreadAtLoad.splice(0)) {
+    try {
+      changed = syncSessionFile(id) || changed;
+      if (!sessions.has(id) && currentFileStamp(id) && !readSessionSnapshot(id)) throw new Error(`Could not read ${sessionFilePath(id)}. The file was kept and will be tried again on the next launch.`);
+    } catch (err) { reportSessionError('reading saved sessions', err); }
+  }
+  if (changed) broadcastSessions();
+}
+if (unreadAtLoad.length) setTimeout(retryUnreadSessions, 2000);
+
 // The machine stays awake while any session has an agent at work. `needs-input` is
 // not counted: that is the agent waiting on a person, not working.
 function syncKeepAwake() {
@@ -796,17 +822,14 @@ onRepoChange((active) => pruneStatusScans(active));
 // tracker degrades to its old whole-file behaviour for that file.
 function scanStatus(repo) {
   return async () => {
-    const r = await git(['status', '--porcelain=v1', '--untracked-files=all', '--no-renames', '--ignore-submodules=all'], { cwd: repo });
+    const r = await git(['status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames', '--ignore-submodules=all'], { cwd: repo });
     const codes = new Map(), contents = new Map();
     if (!r.ok) return { codes, contents };
-    const lines = r.stdout.split('\n').filter(Boolean);
+    const lines = parseStatusZ(r.stdout);
     const capture = lines.length <= LIMITS.maxFiles;
     const needStat = capture || lines.length <= STAMP_LIMIT;
     const limit = createLimiter(STATUS_READ_CONCURRENCY);
-    const entries = lines.map((line) => {
-      const rel = line.slice(3);
-      return { xy: line.slice(0, 2), rel, abs: path.resolve(repo, rel) };
-    });
+    const entries = lines.map(({ xy, rel }) => ({ xy, rel, abs: path.resolve(repo, rel) }));
     const stats = needStat
       ? await Promise.all(entries.map((e) => limit(() => fs.promises.stat(e.abs).catch(() => null))))
       : entries.map(() => null);
@@ -1563,7 +1586,7 @@ async function generateSessionName(id, prompt) {
   // The session now has a title, so its worktree branch can stop being an opaque
   // id. Nothing depends on the old name (the directory is what processes hold).
   if (s.worktree && s.worktreeState === 'ready' && s.branch) {
-    const renamed = await renameSessionBranch({ id, branch: s.branch, title: name });
+    const renamed = await renameSessionBranch({ id, branch: s.branch, title: name, main: s.repo || undefined });
     if (renamed && sessions.has(id)) {
       sessions.get(id).branch = renamed;
       persistSession(id);
@@ -1675,6 +1698,8 @@ async function spawnPty(id, cols, rows, resume) {
   // A fresh PTY draws its own screen from scratch, so anything retained from a
   // previous run of this session is stale — start the tail empty on every spawn.
   if (s) s.scroll = { chunks: [], chars: 0, seq: 0 };
+  const exited = new Promise((resolve) => { p.onExit(resolve); });
+  if (s) s.ptyExited = exited; // awaited before a worktree is deleted
   chat.ptyStarted(id); // start tailing the transcript this run appends to
   p.onData((data) => {
     if (s) { s.sawData = true; s.lastDataAt = Date.now(); }
@@ -1872,6 +1897,41 @@ bridge.on('set-statusline-enabled', (_e, on) => statusline.setEnabled(on));
 // shape as the token meter: off narrows the next session's tool hooks.
 bridge.on('set-tool-hooks-enabled', (_e, on) => hookServer.setDetailedToolHooks(on));
 
+// Forget a session whose creation failed, so no dead row or file stays behind.
+function dropFailedSession(id) {
+  releaseRepoWatch(sessions.get(id));
+  sessions.delete(id);
+  syncKeepAwake();
+  chat.forget(id);
+  removeSessionFile(id);
+  broadcastSessions();
+}
+
+// Wait, within reason, for a stopped session's process to be gone: until then
+// Windows keeps its working directory locked.
+const PTY_EXIT_TIMEOUT_MS = 10000;
+async function waitForPtyExit(s) {
+  let timer;
+  const timeout = new Promise((resolve) => { timer = setTimeout(resolve, PTY_EXIT_TIMEOUT_MS); });
+  const exited = Promise.resolve(s.spawning).catch(() => {}).then(() => s.ptyExited);
+  await Promise.race([exited, timeout]);
+  clearTimeout(timer);
+}
+
+// Delete a closed session's worktree and branch once its process has let go of it.
+// A failure is shown to the user: the session's row is already gone, so nothing else
+// would tell them a checkout was left on disk. Returns whether the directory is gone.
+async function discardWorktree(s) {
+  const { repo, worktree, branch } = s;
+  if (!worktree) return true;
+  if (getRepoPath() === worktree) setActiveWorktree(null); // its watchers hold the folder open
+  await waitForPtyExit(s);
+  const r = await removeWorktree({ dir: worktree, branch, deleteBranch: true, main: repo || undefined });
+  statusScans.delete(worktree);
+  if (!r.ok) reportSessionError('removing a session worktree', `Could not delete ${worktree}. Close anything still using it and delete the folder by hand.\n\n${r.stderr || ''}`);
+  return r.ok;
+}
+
 bridge.handle('new-session', guard('creating a session', async (_e, { cols, rows, model: requestedModel, subagentModel, effort, forceMainTree }) => {
   const id = crypto.randomUUID();
   // A GPT pick runs on the route Settings chooses (Codex CLI by default, or Claude
@@ -1900,18 +1960,17 @@ bridge.handle('new-session', guard('creating a session', async (_e, { cols, rows
   const useWorktree = !forceMainTree && !!(repo && getProjectSettings(repo).useWorktrees);
   if (useWorktree) {
     const skip = getProjectSettings(repo).worktreeSkip || [];
-    const r = await createWorktree({ id, skip, onProgress: emitProgress });
+    const r = await createWorktree({ id, skip, onProgress: emitProgress }).catch((err) => { dropFailedSession(id); throw err; });
     const s = sessions.get(id);
-    if (!s) return { id, canceled: true }; // closed while the copy ran
+    if (!s) { // closed while the copy ran
+      if (r.ok) await discardWorktree({ repo, worktree: r.worktree, branch: r.branch });
+      return { id, canceled: true };
+    }
     if (!r.ok) {
       // Never silently fall back to a main-tree session: the whole point of the
       // mode is isolation, and a session that quietly isn't isolated is worse
       // than none. The client reports the reason and offers to retry plainly.
-      releaseRepoWatch(s);
-      sessions.delete(id);
-      syncKeepAwake();
-      removeSessionFile(id);
-      broadcastSessions();
+      dropFailedSession(id);
       return { error: r.stderr || r.code, code: r.code };
     }
     s.worktree = r.worktree;
@@ -1919,10 +1978,23 @@ bridge.handle('new-session', guard('creating a session', async (_e, { cols, rows
     s.baseBranch = r.baseBranch;
     s.worktreeState = 'ready';
   }
-  const p = await spawnPty(id, cols, rows, false);
+  const starting = sessions.get(id);
+  starting.spawning = spawnPty(id, cols, rows, false);
+  let p;
+  try {
+    p = await starting.spawning;
+  } catch (err) {
+    // Nothing ran, so nothing can be lost: undo the entry and the worktree made for it.
+    if (sessions.get(id) === starting) dropFailedSession(id);
+    if (!starting.keepWorktree) await discardWorktree(starting);
+    throw err;
+  } finally {
+    starting.spawning = null;
+  }
   const created = sessions.get(id);
   if (!created || created.suspended) {
     try { p.kill(); } catch { /* already gone */ }
+    if (!created && !starting.keepWorktree) await discardWorktree(starting);
     return { id, canceled: true };
   }
   created.pty = p;
@@ -2027,13 +2099,13 @@ bridge.handle('archive-idle-sessions', guard('archiving idle sessions', async ()
 // KEPT (never silently thrown away, as with a single close); only clean ones go.
 // The renderer asks the user to approve before calling this.
 async function deleteArchivedSession(id) {
-  const { worktree, branch, baseBranch } = sessions.get(id);
+  const s = sessions.get(id);
+  const { repo, worktree, branch, baseBranch } = s;
   if (!worktree) { destroySession(id, { broadcast: false }); return true; }
-  const st = await worktreeStatus({ dir: worktree, branch, baseBranch });
+  const st = await worktreeStatus({ dir: worktree, branch, baseBranch, main: repo || undefined });
   if (st.exists && (!st.merged || st.dirty)) return false;
   destroySession(id, { broadcast: false });
-  await removeWorktree({ dir: worktree, branch, deleteBranch: true });
-  statusScans.delete(worktree);
+  await discardWorktree(s);
   return true;
 }
 
@@ -2453,19 +2525,18 @@ bridge.on('kill-session', guardOn('closing a session', (_e, { id }) => { destroy
 bridge.handle('close-session', guard('closing a session', async (_e, { id, force } = {}) => {
   const s = sessions.get(id);
   if (!s) return { ok: true };
-  const { worktree, branch, baseBranch } = s;
+  const { repo, worktree, branch, baseBranch } = s;
   if (!worktree) { destroySession(id); return { ok: true }; }
   if (!force) {
-    const st = await worktreeStatus({ dir: worktree, branch, baseBranch });
+    const st = await worktreeStatus({ dir: worktree, branch, baseBranch, main: repo || undefined });
     if (st.exists && (!st.merged || st.dirty)) {
       return { ok: false, code: 'unmerged', worktree, branch, ...st };
     }
   }
+  if (force === 'keep') s.keepWorktree = true;
   destroySession(id);
   if (force === 'keep') return { ok: true, kept: true, worktree, branch };
-  await removeWorktree({ dir: worktree, branch, deleteBranch: true });
-  statusScans.delete(worktree);
-  return { ok: true, cleaned: true };
+  return { ok: true, cleaned: await discardWorktree(s) };
 }, { ok: false }));
 
 // Selecting a session points the tree-derived panels at the tree it runs in: the

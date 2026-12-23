@@ -86,14 +86,16 @@ export function moveTab(state, file, to) {
   return { ...state, tabs };
 }
 
-// A file renamed/moved in the explorer keeps its tab (and place) under the new path.
+// A file renamed/moved in the explorer keeps its tab (and place) under the new
+// path, replacing a leftover tab already open there.
 export function renameTab(state, oldFile, newFile) {
   if (!state.tabs.some((t) => t.file === oldFile)) return state;
+  if (oldFile === newFile) return state;
   const swap = (f) => (f === oldFile ? newFile : f);
   return {
-    tabs: state.tabs.map((t) => ({ ...t, file: swap(t.file) })),
+    tabs: state.tabs.filter((t) => t.file !== newFile).map((t) => ({ ...t, file: swap(t.file) })),
     active: swap(state.active),
-    mru: state.mru.map(swap),
+    mru: [...new Set(state.mru.map(swap))],
   };
 }
 

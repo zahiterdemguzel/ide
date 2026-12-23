@@ -304,9 +304,13 @@ function searchDirs({ envPath, loginShellPath, extra, platform }) {
 function findExecutable(name, dirs, { platform, isFile, pathext }) {
   const join = platform === 'win32' ? path.win32.join : path.posix.join;
   const isAbsolute = platform === 'win32' ? path.win32.isAbsolute : path.posix.isAbsolute;
-  const extensions = platform === 'win32'
-    ? ['', ...(pathext || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean).map((e) => e.toLowerCase())]
-    : [''];
+  let extensions = [''];
+  if (platform === 'win32') {
+    const executable = (pathext || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean).map((e) => e.toLowerCase());
+    // npm puts an extensionless `sh` shim beside each .cmd, which Windows can't
+    // spawn: the bare name counts only when it already ends in an executable one.
+    extensions = executable.includes(path.win32.extname(name).toLowerCase()) ? [''] : executable;
+  }
   const candidates = isAbsolute(name) ? [name] : dirs.map((d) => join(d, name));
   for (const candidate of candidates) {
     for (const ext of extensions) {

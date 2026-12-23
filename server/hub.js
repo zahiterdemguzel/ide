@@ -19,9 +19,10 @@ function createHub(opts) {
   const clients = new Set(); // authed clients
   const notifyClients = () => { if (opts.onClientsChanged) { try { opts.onClientsChanged(clients.size); } catch {} } };
 
-  // Connect a transport. `send` takes a message object. Returns the client:
-  // feed it raw frames, close it when the socket dies.
-  function connect(send) {
+  // Connect a transport. `send` takes a message object; `onDropped` is called when the
+  // hub itself ends the client (its device was revoked). Returns the client: feed it
+  // raw frames, close it when the socket dies.
+  function connect(send, { onDropped } = {}) {
     // `watches` stays null until the client's first `watch` frame: null means an app
     // that predates stream filtering, which must keep receiving every stream event.
     const client = { deviceId: null, send, open: true, no: nextClientNo++, watches: null };
@@ -32,6 +33,7 @@ function createHub(opts) {
     reply(proto.hello());
 
     async function handle(raw) {
+      if (!client.open) return;
       const isObj = !!raw && typeof raw === 'object' && !Buffer.isBuffer(raw);
       const msg = proto.parseMessage(isObj ? raw : String(raw));
       if (!msg) {
@@ -206,6 +208,14 @@ function createHub(opts) {
       trace('closed', { device: client.deviceId, clients: clients.size });
     }
 
+    client.drop = () => {
+      trace('dropped', { device: client.deviceId });
+      // What a phone with a revoked token gets on its next auth: it forgets the pairing.
+      try { reply(proto.authErr(proto.ERR.BAD_TOKEN)); } catch { /* transport already dead */ }
+      close();
+      if (onDropped) onDropped();
+    };
+
     return { handle, close, get deviceId() { return client.deviceId; } };
   }
 
@@ -230,9 +240,16 @@ function createHub(opts) {
     }
   }
 
+  // End every live client whose device matches — a revoked phone must lose the
+  // connection it already holds, not just its next one.
+  function dropDevices(shouldDrop) {
+    for (const c of [...clients]) if (shouldDrop(c.deviceId)) c.drop();
+  }
+
   return {
     connect,
     broadcast,
+    dropDevices,
     pairing,
     clientCount: () => clients.size,
   };

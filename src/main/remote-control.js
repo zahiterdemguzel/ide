@@ -15,7 +15,7 @@ const {
 const { handle, on } = require('./remote-bridge');
 const {
   clampCaptureSize, clampFps, clampQuality, keyCandidates, toControlOps, normalizeCursor,
-  clampRegion, regionSourceSize, cropRect, injectionSpace, enqueueControlOp,
+  clampRegion, regionSourceSize, cropRect, injectionSpace, enqueueControlOp, trackHeldButtons, releaseOps,
 } = require('./remote-control-lib');
 
 let broadcast = null; // injected by remote.js while remote access is enabled
@@ -42,6 +42,7 @@ let nutError = null;
 const MAX_PENDING_OPS = 64;
 const pendingOps = []; // input is order-sensitive: one op at a time, bounded depth
 let drainingOps = false;
+const heldButtons = new Set(); // buttons injected as pressed and not released yet
 const skippedButtonUps = new Map(); // button -> releases to drop, for presses the full queue refused
 
 async function drainOps() {
@@ -50,6 +51,7 @@ async function drainOps() {
   try {
     while (pendingOps.length) {
       const op = pendingOps.shift();
+      trackHeldButtons(heldButtons, op);
       try { await runOp(op); } catch { /* ignore individual injection failure */ }
     }
   } finally {
@@ -93,10 +95,13 @@ async function runOp(op) {
   if (op.op === 'click') {
     const button = Button[NUT_BUTTONS[op.button]];
     const mods = op.mods.map(resolveKey).filter((k) => k !== null);
-    if (mods.length) await keyboard.pressKey(...mods);
-    if (op.count === 2) await mouse.doubleClick(button);
-    else await mouse.click(button);
-    if (mods.length) await keyboard.releaseKey(...mods.reverse());
+    try {
+      if (mods.length) await keyboard.pressKey(...mods);
+      if (op.count === 2) await mouse.doubleClick(button);
+      else await mouse.click(button);
+    } finally {
+      if (mods.length) await keyboard.releaseKey(...mods.reverse());
+    }
     return undefined;
   }
   if (op.op === 'button-down') return mouse.pressButton(Button[NUT_BUTTONS[op.button]]);
@@ -113,8 +118,7 @@ async function runOp(op) {
   if (op.op === 'combo') {
     const keys = op.keys.map(resolveKey).filter((k) => k !== null);
     if (keys.length !== op.keys.length) return undefined; // a combo missing a key must not fire the rest
-    await keyboard.pressKey(...keys);
-    await keyboard.releaseKey(...keys.reverse());
+    try { await keyboard.pressKey(...keys); } finally { await keyboard.releaseKey(...keys.reverse()); }
     return undefined;
   }
   if (op.op === 'type') return keyboard.type(op.text);
@@ -310,8 +314,11 @@ function stop() {
   lastJpeg = null;
   lastCursorKey = '';
   capturing = false;
-  pendingOps.length = 0;
+  // A phone that leaves mid-drag never sends its release, and dropping the queue may
+  // drop one: let go of whatever is still held, after the op in flight.
+  pendingOps.splice(0, pendingOps.length, ...releaseOps(heldButtons));
   skippedButtonUps.clear();
+  drainOps();
 }
 
 function start(fps) {
@@ -397,6 +404,6 @@ function onClientCount(count) {
   if (count === 0) stop();
 }
 
-app.on('before-quit', stop);
+app.on('will-quit', stop);
 
 module.exports = { setBroadcast, onClientCount };

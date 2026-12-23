@@ -13,6 +13,7 @@
 
 const { BrowserWindow, app } = require('electron');
 const { handle, on } = require('./remote-bridge');
+const { restrictBrowserPermissions } = require('./browser-permissions');
 const {
   normalizeBrowserUrl, clampViewport, toInputEvents, createFrameGate, uaForMode,
 } = require('./remote-browser-lib');
@@ -20,6 +21,20 @@ const {
 const DEFAULT_URL = 'about:blank';
 const DEFAULT_QUALITY = 55; // JPEG quality — bandwidth over fidelity on a phone screen
 const MAX_FPS = 15;
+const PARTITION = 'persist:remote-browser';
+
+// Nobody is at this desktop to answer a permission prompt or a save dialog, so a page
+// opened from the phone gets neither. Set up once: the session outlives each window.
+let sessionReady = false;
+function prepareSession() {
+  if (sessionReady) return;
+  sessionReady = true;
+  const browserSession = restrictBrowserPermissions(PARTITION);
+  browserSession.on('will-download', (event, item) => {
+    event.preventDefault();
+    console.warn('[remote-browser] blocked download:', item.getFilename());
+  });
+}
 
 let broadcast = null; // injected by remote.js while remote access is enabled
 let win = null;
@@ -95,6 +110,7 @@ function destroy() {
 // viewport, which is enough for sites to serve their mobile layout.
 function create({ width, height, maxFps, mode }) {
   destroy();
+  prepareSession();
   const fps = Math.min(Math.max(1, maxFps || 8), MAX_FPS);
   gate = createFrameGate({ maxFps: fps });
   win = new BrowserWindow({
@@ -106,7 +122,7 @@ function create({ width, height, maxFps, mode }) {
       sandbox: true,
       contextIsolation: true,
       nodeIntegration: false,
-      partition: 'persist:remote-browser',
+      partition: PARTITION,
     },
   });
   win.setContentSize(width, height);
@@ -209,6 +225,8 @@ function onClientCount(count) {
   if (count === 0) destroy();
 }
 
+// Before the windows close, unlike the other teardown: a page's own beforeunload in
+// this invisible window would block the quit. The phone reopens it if the quit is cancelled.
 app.on('before-quit', destroy);
 
 module.exports = { setBroadcast, onClientCount };

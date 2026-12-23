@@ -25,23 +25,48 @@ function contextTokensOf(usage) {
 // tool_use) of a single API response, each repeating that response's usage, so
 // entries are keyed by `message.id` and only the last copy of each is counted.
 function summarizeTranscript(text) {
-  const usageByMessage = new Map();
-  let anonymousCount = 0;
-  let lastContextTokens = null;
+  const summary = createSummary();
+  addTranscriptText(summary, text);
+  return { totalTokens: summary.totalTokens, lastContextTokens: summary.lastContextTokens };
+}
+
+// The running form of summarizeTranscript, so a refresh reads only what was appended
+// since the last one. `tokensByMessage` is what each message id currently adds to the
+// total: a later copy replaces it. `offset` is the caller's, the bytes read so far.
+const createSummary = () => ({ offset: 0, totalTokens: 0, lastContextTokens: null, tokensByMessage: new Map() });
+
+function addTranscriptText(summary, text) {
   for (const line of text.split('\n')) {
     if (!line.trim()) continue;
     let entry;
     try { entry = JSON.parse(line); } catch { continue; } // skip a partial/garbled line
     const u = entry && entry.message && entry.message.usage;
     if (!u) continue;
-    usageByMessage.set(entry.message.id || `anonymous-${anonymousCount++}`, u);
-    if (!entry.isSidechain) lastContextTokens = contextTokensOf(u);
+    const { id } = entry.message;
+    const tokens = contextTokensOf(u) + (u.output_tokens || 0);
+    summary.totalTokens += tokens - ((id && summary.tokensByMessage.get(id)) || 0);
+    if (id) {
+      summary.tokensByMessage.delete(id); // re-inserted last: the map stays in recency order
+      summary.tokensByMessage.set(id, tokens);
+    }
+    if (!entry.isSidechain) summary.lastContextTokens = contextTokensOf(u);
   }
-  let totalTokens = 0;
-  for (const u of usageByMessage.values()) {
-    totalTokens += contextTokensOf(u) + (u.output_tokens || 0);
-  }
-  return { totalTokens, lastContextTokens };
+}
+
+// Copies of a message sit close together, so a saved summary needs only recent ids.
+const SAVED_MESSAGE_IDS = 500;
+
+function serializeSummary(summary) {
+  return JSON.stringify({ ...summary, tokensByMessage: [...summary.tokensByMessage].slice(-SAVED_MESSAGE_IDS) });
+}
+
+// Null for anything that isn't a saved summary; the caller then starts over.
+function parseSummary(text) {
+  try {
+    const saved = JSON.parse(text);
+    if (!Number.isInteger(saved.offset) || !Number.isFinite(saved.totalTokens)) return null;
+    return { ...createSummary(), ...saved, tokensByMessage: new Map(saved.tokensByMessage) };
+  } catch { return null; }
 }
 
 function sumTranscriptTokens(text) {
@@ -127,6 +152,7 @@ function formatStatusLine({ model, tokens, cost, context, width, margin = 0 }) {
 }
 
 module.exports = {
+  createSummary, addTranscriptText, serializeSummary, parseSummary,
   summarizeTranscript, sumTranscriptTokens, resolveContextUsage, formatContext, sanitizeContextReport,
   formatTokens, formatCost, formatStatusLine,
 };

@@ -55,6 +55,9 @@ function gitExec(args, opts = {}) {
     // No folder open yet: never let execFile default to the app's own cwd.
     if (!cwd) return resolve({ ok: false, stdout: '', stderr: 'no folder open' });
     const env = { ...(opts.env || process.env), GIT_TERMINAL_PROMPT: '0' };
+    // `status` rewrites the index just to cache stat data; polled, that would take
+    // index.lock away from a commit an agent or terminal is running.
+    if (args[0] === 'status') env.GIT_OPTIONAL_LOCKS = '0';
     const child = execFile('git', ['-c', 'core.quotePath=false', ...args],
       { cwd, env, maxBuffer: 64 * 1024 * 1024, timeout: opts.timeout || 120000 },
       // git often reports failures on stdout (e.g. "nothing to commit"), so fall
@@ -180,11 +183,11 @@ bridge.handle('git-branches', async () => {
 
 // Switch branches. Fails cleanly (reported to the renderer) when the worktree
 // has changes that would be overwritten — git refuses rather than clobbering them.
-bridge.handle('git-checkout', (_e, branch) => git(['checkout', branch]));
+bridge.handle('git-checkout', (_e, branch) => repoWrite(() => git(['checkout', branch])));
 
 // Create a new branch off the current HEAD and switch to it. Git rejects names
 // that break ref rules (spaces, '..', leading '-', etc.), reported to the renderer.
-bridge.handle('git-create-branch', (_e, branch) => git(['checkout', '-b', branch]));
+bridge.handle('git-create-branch', (_e, branch) => repoWrite(() => git(['checkout', '-b', branch])));
 
 // Delete a local branch. Force (`-D`) rather than `-d` because the renderer
 // already gates this behind a two-click confirm — the guard is the approval,
@@ -194,10 +197,12 @@ bridge.handle('git-delete-branch', (_e, branch) => git(['branch', '-D', branch])
 // Run `git <prefix> -- <files>` over a possibly huge file list in chunks:
 // Windows caps a command line at ~32K chars, so thousands of paths can't go in
 // one spawn. Stops at the first failing chunk and returns its result.
+// Literal pathspecs: these are real file names, and `[id].js` read as a glob would
+// also match `i.js`.
 async function gitOverFiles(prefix, files) {
   let last = { ok: true, stdout: '', stderr: '' };
   for (let i = 0; i < files.length; i += 100) {
-    last = await git([...prefix, '--', ...files.slice(i, i + 100)]);
+    last = await git(['--literal-pathspecs', ...prefix, '--', ...files.slice(i, i + 100)]);
     if (!last.ok) return last;
   }
   return last;
@@ -218,7 +223,7 @@ bridge.handle('git-unstage', async (_e, file) => {
 // (git-for-windows accepts it); exit code 1 just means "they differ".
 function bucketDiff(file, staged, untracked) {
   if (untracked) return git(['diff', '--no-index', '--', '/dev/null', file]);
-  return git(['diff', ...(staged ? ['--cached'] : []), '--', file]);
+  return git(['--literal-pathspecs', 'diff', ...(staged ? ['--cached'] : []), '--', file]);
 }
 
 // A row in the git pane is a SNAPSHOT: the staged/untracked flags baked into it
@@ -233,7 +238,7 @@ function bucketDiff(file, staged, untracked) {
 async function fileDiff(file, staged, untracked) {
   const primary = await bucketDiff(file, staged, untracked);
   if (primary.stdout.trim()) return primary;
-  const st = await git([...STATUS_ARGS, '--', file]);
+  const st = await git([...STATUS_ARGS, '--', `:(literal)${file}`]);
   if (!st.ok) return primary;
   const now = parsePorcelain(st.stdout);
   const entry = (list) => list.find((it) => it.file === file);
@@ -270,11 +275,23 @@ bridge.handle('git-blame-line', async (_e, { file, line, text }) => {
   return r.ok ? parseBlamePorcelain(r.stdout) : null;
 });
 
-// Discard a file's changes: delete it if untracked, else restore index+worktree to HEAD.
-bridge.handle('git-revert', (_e, { file, untracked }) => {
+const RESTORE_TO_HEAD = ['restore', '--staged', '--worktree'];
+
+// Discard a file's changes: delete it if untracked, restore index+worktree to HEAD for
+// a staged row, and for an unstaged row restore only the worktree, from the index, so
+// what the user already staged in the same file survives.
+bridge.handle('git-revert', async (_e, { file, untracked, staged }) => {
   const files = [].concat(file);
   if (untracked) return gitOverFiles(['clean', '-fq'], files);
-  return gitOverFiles(['restore', '--staged', '--worktree'], files);
+  if (staged) return gitOverFiles(RESTORE_TO_HEAD, files);
+  // An intent-to-add file has no staged content to restore from; discarding it means
+  // removing the new file.
+  const added = await git(['diff', '--name-only', '--diff-filter=A', '-z']);
+  if (!added.ok) return added;
+  const intentToAdd = new Set(added.stdout.split('\0').filter(Boolean));
+  const removed = await gitOverFiles(RESTORE_TO_HEAD, files.filter((f) => intentToAdd.has(f)));
+  if (!removed.ok) return removed;
+  return gitOverFiles(['restore', '--worktree'], files.filter((f) => !intentToAdd.has(f)));
 });
 
 // Add a changed file (or its whole extension) to the open folder's .gitignore.
@@ -329,11 +346,17 @@ function pruneSmartCommitSnapshots() {
 // edits to the same paths remain in the worktree and cannot enter these commits.
 async function smartCommitPlan() {
   pruneSmartCommitSnapshots();
-  const status = await git([...STATUS_ARGS]);
+  // --no-renames: a rename must be planned as its delete and its add, or the old path
+  // would stay in the commit.
+  const status = await git([...STATUS_ARGS, '--no-renames']);
   if (!status.ok) return { ok: false, stderr: status.stderr };
   const parsed = parsePorcelain(status.stdout);
   if ((parsed.conflicts || []).length) return { ok: false, stderr: 'Resolve conflicts before smart committing.' };
-  const files = [...new Set([...parsed.staged, ...parsed.unstaged].map((it) => it.file))];
+  // Staged as new, then deleted from disk: in neither HEAD nor the worktree, so there is
+  // nothing to commit and `git add` would fail on it.
+  const stagedNew = new Set(parsed.staged.filter((it) => it.status === 'A').map((it) => it.file));
+  const vanished = new Set(parsed.unstaged.filter((it) => it.status === 'D' && stagedNew.has(it.file)).map((it) => it.file));
+  const files = [...new Set([...parsed.staged, ...parsed.unstaged].map((it) => it.file))].filter((file) => !vanished.has(file));
   if (!files.length) return { ok: false, stderr: 'There are no changes to commit.' };
   const head = await headSha();
   const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'ide-smart-commit-'));
@@ -411,7 +434,9 @@ bridge.handle('git-smart-commit', (_e, payload) => repoWrite(async () => {
     for (const group of commits) {
       const base = await git((await headSha()) ? ['read-tree', 'HEAD'] : ['read-tree', '--empty'], { env });
       if (!base.ok) return { ok: false, stderr: base.stderr };
-      await git(['update-index', '--force-remove', '--', ...group.files.map((file) => `:(literal)${file}`)], { env });
+      // update-index takes plain paths, not pathspecs.
+      const cleared = await git(['update-index', '--force-remove', '--', ...group.files], { env });
+      if (!cleared.ok) return { ok: false, stderr: cleared.stderr };
       const records = group.files.filter((file) => entries.has(file)).map((file) => {
         const entry = entries.get(file);
         return `${entry.mode} ${entry.type} ${entry.oid}\t${file}\0`;
@@ -430,7 +455,7 @@ bridge.handle('git-smart-commit', (_e, payload) => repoWrite(async () => {
       const changed = (diff.stdout || '').split('\0').filter(Boolean);
       await git(['reset', '--mixed', 'HEAD']);
       if (changed.length) {
-        await git(['update-index', '--force-remove', '--', ...changed.map((file) => `:(literal)${file}`)]);
+        await git(['update-index', '--force-remove', '--', ...changed]);
         const currentEntries = await git(['ls-tree', '-r', '-z', currentTree.stdout.trim()]);
         const stagedEntries = parseTreeEntries(currentEntries.stdout);
         const stagedRecords = changed.filter((file) => stagedEntries.has(file)).map((file) => {
@@ -647,7 +672,21 @@ bridge.handle('git-commit-diff', (_e, hash) => git(['show', '--format=', hash]))
 
 // Revert a commit: create a new commit that undoes it. Non-destructive — it does
 // not rewrite history, so it's the right tool for commits already pushed to the remote.
-bridge.handle('git-revert-commit', (_e, hash) => git(['revert', '--no-edit', hash]));
+bridge.handle('git-revert-commit', (_e, hash) => repoWrite(() => git(['revert', '--no-edit', hash])));
+
+// Whether the open tree is part-way through a merge, rebase, cherry-pick or revert.
+// Starting another would fail, and the `--abort` that cleans up after a failure would
+// throw away the resolution in progress.
+const OPERATION_MARKERS = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'sequencer', 'rebase-merge', 'rebase-apply'];
+async function operationInProgress() {
+  const r = await git(['rev-parse', ...OPERATION_MARKERS.flatMap((name) => ['--git-path', name])]);
+  if (!r.ok) return false;
+  return r.stdout.split(/\r?\n/).filter(Boolean).some((p) => fs.existsSync(path.resolve(getRepoPath(), p)));
+}
+const OPERATION_IN_PROGRESS = {
+  ok: false, stdout: '',
+  stderr: 'A merge, rebase, cherry-pick or revert is already in progress. Finish or abort it first.',
+};
 
 // Undo an UNPUSHED commit by dropping it from history. Safe to rewrite since it
 // isn't on the remote yet (the renderer only routes unpushed commits here). The
@@ -655,17 +694,18 @@ bridge.handle('git-revert-commit', (_e, hash) => git(['revert', '--no-edit', has
 // button; an older commit is excised by replaying everything after it onto its
 // parent. If that rebase can't apply cleanly (the commit conflicts with a later
 // one) we abort it so the worktree is left clean rather than mid-rebase.
-bridge.handle('git-undo-commit', async (_e, hash) => {
+bridge.handle('git-undo-commit', (_e, hash) => repoWrite(async () => {
   const head = await git(['rev-parse', 'HEAD']);
   if (head.ok && head.stdout.trim() === hash) return git(['reset', '--soft', hash + '^']);
+  if (await operationInProgress()) return OPERATION_IN_PROGRESS;
   const r = await git(['rebase', '--onto', hash + '^', hash]);
   if (!r.ok) await git(['rebase', '--abort']);
   return r;
-});
+}));
 // --- History-tab commit actions (the row context menu) ---
 // Branch off an arbitrary commit rather than HEAD — "start a fix from where this
 // went in". Same `checkout -b` as git-create-branch, plus the start point.
-bridge.handle('git-branch-at', (_e, { branch, hash }) => git(['checkout', '-b', branch, hash]));
+bridge.handle('git-branch-at', (_e, { branch, hash }) => repoWrite(() => git(['checkout', '-b', branch, hash])));
 
 // Name a commit. A lightweight tag (no -a/-m) is what a local marker wants; git
 // refuses a name that already exists or breaks ref rules, reported to the renderer.
@@ -675,18 +715,19 @@ bridge.handle('git-tag', (_e, { name, hash }) => git(['tag', name, hash]));
 // commits are fetched (so `git show`/cherry-pick can read them) but not yet merged.
 // A conflicting pick is aborted rather than left half-applied, mirroring
 // git-undo-commit's rebase handling: the worktree stays clean and the user decides.
-bridge.handle('git-cherry-pick', async (_e, hash) => {
+bridge.handle('git-cherry-pick', (_e, hash) => repoWrite(async () => {
+  if (await operationInProgress()) return OPERATION_IN_PROGRESS;
   const r = await git(['cherry-pick', hash]);
   if (!r.ok) await git(['cherry-pick', '--abort']);
   return r;
-});
+}));
 
 // Move the current branch to a commit. `soft` keeps every later change staged (the
 // "re-do the last few commits as one" move); `hard` throws them away entirely, so
 // the renderer confirms first. Only these two modes are exposed — --mixed sits
 // between them with no clear use the other two don't cover better.
 bridge.handle('git-reset-to', (_e, { hash, mode }) =>
-  git(['reset', mode === 'hard' ? '--hard' : '--soft', hash]));
+  repoWrite(() => git(['reset', mode === 'hard' ? '--hard' : '--soft', hash])));
 
 // Open one commit on GitHub. `gh browse --commit` resolves the remote itself, so
 // this works for any host gh knows about, not just github.com URLs we'd hand-build.
@@ -696,7 +737,7 @@ bridge.handle('gh-browse-commit', (_e, hash) => gh(['browse', '--commit=' + hash
 // List stashes for the Stashes section. The selector (stash@{N}) is needed to
 // apply/pop/drop a specific one; the message + relative date fill the row.
 bridge.handle('git-stash-list', async () => {
-  const r = await git(['stash', 'list', '--pretty=format:%gd%x1f%s%x1f%cr']);
+  const r = await git(['stash', 'list', '--pretty=format:%gd%x1f%s%x1f%cr%x1f%H']);
   if (!r.ok) return { ok: false, error: r.stderr, stashes: [] };
   return { ok: true, stashes: parseStashList(r.stdout) };
 });
@@ -705,17 +746,31 @@ bridge.handle('git-stash-list', async () => {
 // --include-untracked saves new files too (the "put everything away" intent).
 // With nothing to stash, git exits 0 with "No local changes to save" — the
 // renderer reads that to report it rather than a misleading "stashed".
-bridge.handle('git-stash-push', () => git(['stash', 'push', '--include-untracked']));
+bridge.handle('git-stash-push', () => repoWrite(() => git(['stash', 'push', '--include-untracked'])));
 
 // One stash's full patch for the center diff viewer (-p; no color/metadata noise).
 bridge.handle('git-stash-show', (_e, ref) => git(['stash', 'show', '-p', ref]));
 
+// Run a stash op on the stash the user clicked. A selector (stash@{N}) shifts when an
+// agent stashes something, so clients send { ref, hash } and a selector that no longer
+// names that stash is refused. A bare selector string comes from an older phone app.
+function stashOp(op, target) {
+  const { ref, hash } = typeof target === 'string' ? { ref: target } : target;
+  return repoWrite(async () => {
+    if (hash) {
+      const now = await git(['rev-parse', '-q', '--verify', ref]);
+      if (now.stdout.trim() !== hash) return { ok: false, stdout: '', stderr: 'The stash list changed. Check the list and try again.' };
+    }
+    return git(['stash', op, ref]);
+  });
+}
+
 // Apply a stash and keep it (apply) or apply then delete it (pop). Either can
 // conflict if the working tree moved on; git reports it and the renderer surfaces it.
-bridge.handle('git-stash-apply', (_e, ref) => git(['stash', 'apply', ref]));
-bridge.handle('git-stash-pop', (_e, ref) => git(['stash', 'pop', ref]));
+bridge.handle('git-stash-apply', (_e, target) => stashOp('apply', target));
+bridge.handle('git-stash-pop', (_e, target) => stashOp('pop', target));
 // Delete a stash without applying it (two-click armed in the UI — it's destructive).
-bridge.handle('git-stash-drop', (_e, ref) => git(['stash', 'drop', ref]));
+bridge.handle('git-stash-drop', (_e, target) => stashOp('drop', target));
 
 bridge.handle('git-fetch', () => git(['fetch']));
 // Pull the way VS Code / GitHub Desktop do: fast-forward when possible, otherwise
@@ -793,8 +848,8 @@ async function autoResolveConflicts() {
 }
 
 async function takeIncomingVersion(file) {
-  const checkout = await git(['checkout', '--theirs', '--', file]);
-  return checkout.ok && (await git(['add', '--', file])).ok;
+  const checkout = await git(['--literal-pathspecs', 'checkout', '--theirs', '--', file]);
+  return checkout.ok && (await git(['--literal-pathspecs', 'add', '--', file])).ok;
 }
 
 // Three-way merge that keeps both sides' added lines instead of writing conflict
@@ -813,7 +868,7 @@ async function unionMergeFile(file) {
     const merged = await git(['merge-file', '--union', '-p', paths.ours, paths.base, paths.theirs]);
     if (!merged.ok) return false;
     await fs.promises.writeFile(path.join(getRepoPath(), file), merged.stdout);
-    return (await git(['add', '--', file])).ok;
+    return (await git(['--literal-pathspecs', 'add', '--', file])).ok;
   } finally {
     await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
   }

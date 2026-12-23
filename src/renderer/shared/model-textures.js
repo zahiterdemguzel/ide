@@ -45,3 +45,16 @@ function forEachMesh(obj, fn) {
   if (obj.isMesh) fn(obj);
   if (obj.children) for (const child of obj.children) forEachMesh(child, fn);
 }
+
+// Run `fn` with wireframe off on every material under `root`, then put it back.
+// Wireframe is only how the editor draws colliders, but GLTFExporter writes such a
+// mesh as LINES, which destroys it.
+export async function withoutWireframe(root, fn) {
+  const wired = new Set();
+  forEachMesh(root, (mesh) => {
+    for (const m of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) if (m?.wireframe) wired.add(m);
+  });
+  for (const m of wired) m.wireframe = false;
+  try { return await fn(); }
+  finally { for (const m of wired) m.wireframe = true; }
+}

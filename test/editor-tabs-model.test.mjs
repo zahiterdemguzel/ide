@@ -56,6 +56,16 @@ test('filesToRight / otherFiles feed the tab context menu', () => {
   assert.deepEqual(otherFiles(s, 'b'), ['a', 'c', 'd']);
 });
 
+test('renameTab: replaces a leftover tab already at the new path', () => {
+  let s = openTab(emptyTabs(), 'a');
+  s = openTab(s, 'b');
+  s = renameTab(s, 'a', 'b');
+  assert.deepEqual(files(s), ['b']);
+  assert.equal(s.active, 'b');
+  assert.deepEqual(s.mru, ['b']);
+  assert.equal(renameTab(s, 'b', 'b'), s);
+});
+
 test('moveTab / renameTab / neighborTab', () => {
   let s = emptyTabs();
   for (const f of ['a', 'b', 'c']) s = openTab(s, f);

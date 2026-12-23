@@ -1,6 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { editOp, replayEdits, commitContent, inverseEdits, contentWithoutSession, diffStat } = require('../src/main/edit-ops');
+const { editOp, replayEdits, commitContent, inverseEdits, contentWithoutSession, diffStat, utf8Text } = require('../src/main/edit-ops');
 
 test('editOp: maps each file tool to its op shape', () => {
   assert.deepEqual(editOp('Write', { content: 'x' }), { t: 'write', content: 'x' });
@@ -207,4 +207,22 @@ test('diffStat: accumulates across a session’s ops', () => {
     { t: 'opaque' },
   ];
   assert.deepEqual(diffStat(ops), { added: 3, removed: 1 });
+});
+
+test('inverseEdits: text that occurs more than once is ambiguous, not guessed', () => {
+  const one = inverseEdits('x=0\nmid\nx=0\n', [{ t: 'edit', old: 'b=1', new: 'x=0' }]);
+  assert.deepEqual(one, { content: 'x=0\nmid\nx=0\n', clean: false, ambiguous: true });
+  const all = inverseEdits('v;v;', [{ t: 'edit', old: 'q', new: 'v', all: true }]);
+  assert.equal(all.clean, false);
+  assert.equal(all.ambiguous, true);
+  assert.equal(inverseEdits('aaa', [{ t: 'edit', old: 'b', new: 'aa' }]).ambiguous, true); // overlapping copies
+});
+
+test('inverseEdits: a replace_all with a single copy is still inverted', () => {
+  assert.deepEqual(inverseEdits('v;', [{ t: 'edit', old: 'q', new: 'v', all: true }]), { content: 'q;', clean: true });
+});
+
+test('utf8Text: null for bytes that are not UTF-8', () => {
+  assert.equal(utf8Text(Buffer.from('é\r\n')), 'é\r\n');
+  assert.equal(utf8Text(Buffer.from([0xe9, 0x0a])), null);
 });

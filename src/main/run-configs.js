@@ -16,9 +16,16 @@ const { parseJsonc, parseEnvFile, compoundMembers, listRunConfigs, autoDetectedN
 // pure translation lives in run-configs-lib.js (Electron-free, unit-tested);
 // this module owns the file IO, IPC, and the .vscode watcher.
 
-function readVscodeJson(name) {
-  try { return parseJsonc(fs.readFileSync(path.join(getRepoPath(), '.vscode', name), 'utf8')); }
-  catch { return null; }
+function readVscodeJson(name, onParseError) {
+  let text;
+  try { text = fs.readFileSync(path.join(getRepoPath(), '.vscode', name), 'utf8'); }
+  catch { return null; } // absent, or no folder open
+  if (!text.replace(/^\uFEFF/, '').trim()) return null;
+  try { return parseJsonc(text); }
+  catch (e) {
+    if (onParseError) onParseError({ file: name, message: e.message });
+    return null;
+  }
 }
 
 // package.json scripts, which VS Code surfaces as auto-detected `npm: <script>`
@@ -34,8 +41,10 @@ function npmScripts() {
 }
 
 bridge.handle('get-run-configs', () => {
-  const launchJson = readVscodeJson('launch.json');
-  const list = listRunConfigs(launchJson, readVscodeJson('tasks.json'), npmScripts());
+  const errors = [];
+  const launchJson = readVscodeJson('launch.json', (e) => errors.push(e));
+  const list = listRunConfigs(launchJson, readVscodeJson('tasks.json', (e) => errors.push(e)), npmScripts());
+  list.errors = errors;
   // Flag the entries the debugger can start (the toolbar adds a Debug button):
   // a config whose type has an adapter, or a compound with at least one such member.
   const configs = (launchJson && launchJson.configurations) || [];

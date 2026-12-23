@@ -2,7 +2,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const {
   isSqliteBuffer, SQLITE_HEADER, DB_EXT, engineForFile,
-  quoteIdent, quoteLiteral, rowIdentity, whereClause,
+  quoteIdent, quoteLiteral, rowIdentity, rowidAliasFor, whereClause,
   buildSelect, buildCount, buildUpdate, buildInsert, buildDelete,
   affinity, coerceInput, isReadOnlySql,
 } = require('../src/main/db-sql');
@@ -43,9 +43,9 @@ test('quoteIdent / quoteLiteral escape embedded quotes', () => {
 
 test('rowIdentity: rowid wins, then pk, then all columns', () => {
   const cols = [{ name: 'id', pk: true }, { name: 'name', pk: false }];
-  assert.deepEqual(rowIdentity(cols, true), { kind: 'rowid', cols: ['rowid'] });
-  assert.deepEqual(rowIdentity(cols, false), { kind: 'pk', cols: ['id'] });
-  assert.deepEqual(rowIdentity([{ name: 'a', pk: false }, { name: 'b', pk: false }], false),
+  assert.deepEqual(rowIdentity(cols, 'rowid'), { kind: 'rowid', cols: ['rowid'] });
+  assert.deepEqual(rowIdentity(cols, ''), { kind: 'pk', cols: ['id'] });
+  assert.deepEqual(rowIdentity([{ name: 'a', pk: false }, { name: 'b', pk: false }], ''),
     { kind: 'all', cols: ['a', 'b'] });
 });
 
@@ -56,13 +56,14 @@ test('whereClause: = for rowid/pk, NULL-safe IS for all-column identity', () => 
 });
 
 test('statement builders produce parameterized SQL', () => {
-  assert.equal(buildSelect('t', { limit: 50, offset: 100, withRowid: true }),
-    'SELECT rowid AS _rowid_, * FROM "t" LIMIT 50 OFFSET 100');
+  assert.equal(buildSelect('t', { limit: 50, offset: 100, rowidName: 'oid', columns: ['a', 'b'] }),
+    'SELECT oid, "a", "b" FROM "t" LIMIT 50 OFFSET 100');
   assert.equal(buildSelect('t', { limit: 50 }), 'SELECT * FROM "t" LIMIT 50');
   assert.equal(buildCount('t'), 'SELECT COUNT(*) AS n FROM "t"');
   assert.equal(buildUpdate('t', 'name', ['rowid'], 'rowid'),
     'UPDATE "t" SET "name" = ? WHERE "rowid" = ?');
   assert.equal(buildInsert('t', ['a', 'b']), 'INSERT INTO "t" ("a", "b") VALUES (?, ?)');
+  assert.equal(buildInsert('t', []), 'INSERT INTO "t" DEFAULT VALUES');
   assert.equal(buildDelete('t', ['id'], 'pk'), 'DELETE FROM "t" WHERE "id" = ?');
 });
 
@@ -90,6 +91,14 @@ test('coerceInput: empty -> NULL, numeric columns parse numbers, text stays text
   assert.equal(coerceInput('hello', 'INTEGER'), 'hello'); // non-numeric stays a string
   assert.equal(coerceInput('hello', 'TEXT'), 'hello');
   assert.equal(coerceInput('007', 'TEXT'), '007'); // text column keeps the string
+  assert.equal(coerceInput('9007199254740995', 'BIGINT'), 9007199254740995n);
+  assert.equal(coerceInput('99999999999999999999', 'INTEGER'), 1e20); // past 64 bits
+});
+
+test('rowidAliasFor: skips names a real column shadows', () => {
+  assert.equal(rowidAliasFor([{ name: 'id' }]), 'rowid');
+  assert.equal(rowidAliasFor([{ name: 'RowID' }]), '_rowid_');
+  assert.equal(rowidAliasFor([{ name: 'rowid' }, { name: '_rowid_' }, { name: 'oid' }]), '');
 });
 
 test('isReadOnlySql: SELECT/PRAGMA read; INSERT/UPDATE/DDL write', () => {

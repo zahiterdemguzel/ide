@@ -1,5 +1,5 @@
 const { app } = require('electron');
-const { sendToRenderer } = require('./window');
+const { sendToRenderer, onUnloadCancelled } = require('./window');
 const {
   QUIT_CONFIRM_WINDOW_MS,
   isCloseWindowShortcut,
@@ -46,6 +46,7 @@ function installQuitGuard() {
     });
   });
   app.on('before-quit', () => { quitting = true; });
+  onUnloadCancelled(() => { quitting = false; });
 }
 
 module.exports = { installQuitGuard };

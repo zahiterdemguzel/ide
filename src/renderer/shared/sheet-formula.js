@@ -10,10 +10,13 @@ import { parseA1, parseRange } from './sheet-model.js';
 
 // Excel-style error values are plain strings beginning with '#'. We throw them
 // as exceptions during evaluation and surface the code as the cell result.
+// `unsupported` marks a formula this engine can't work out (a cross-sheet ref, an
+// unknown function) as opposed to one that really evaluates to an error.
 class FormulaError extends Error {
-  constructor(code) { super(code); this.code = code; }
+  constructor(code, unsupported = false) { super(code); this.code = code; this.unsupported = unsupported; }
 }
 const ERR = (code) => { throw new FormulaError(code); };
+const UNSUPPORTED = (code) => { throw new FormulaError(code, true); };
 export function isError(v) { return typeof v === 'string' && /^#(DIV\/0!|N\/A|NAME\?|NULL!|NUM!|REF!|VALUE!|ERROR!)$/.test(v); }
 
 // ── tokenizer ────────────────────────────────────────────────────────────────
@@ -180,7 +183,19 @@ function flat(values) {
   for (const v of values) { if (Array.isArray(v)) { for (const row of v) for (const c of row) out.push(c); } else out.push(v); }
   return out;
 }
-const nums = (values) => flat(values).filter((v) => typeof v === 'number' || (typeof v === 'string' && v !== '' && !Number.isNaN(Number(v)))).map(Number);
+const numeric = (values) => flat(values).filter((v) => typeof v === 'number' || (typeof v === 'string' && v !== '' && !Number.isNaN(Number(v)))).map(Number);
+// Aggregates take on the first error in their input, as Excel does; only COUNT skips it.
+const nums = (values) => { const bad = flat(values).find(isError); if (bad) ERR(bad); return numeric(values); };
+
+// Round |x| at `digits` decimals with `fn`, shifting through the decimal exponent so
+// 1.005 rounds as written rather than as its binary approximation.
+function roundWith(fn, x, digits) {
+  if (!Number.isFinite(x)) return x;
+  const shift = (n, by) => { const [m, e = '0'] = String(n).split('e'); return Number(`${m}e${Number(e) + by}`); };
+  const d = Math.trunc(digits);
+  return (Math.sign(x) * shift(fn(shift(Math.abs(x), d)), -d)) || 0;
+}
+const count = (arg) => { const n = arg ? Math.trunc(num(arg.s())) : 1; if (n < 0) ERR('#VALUE!'); return n; };
 
 function evalNode(node, ctx) {
   switch (node.k) {
@@ -202,7 +217,7 @@ function evalNode(node, ctx) {
 
 function rangeValues(ref, ctx) {
   const r = parseRange(ref);
-  if (!r) ERR('#REF!');
+  if (!r) UNSUPPORTED('#REF!'); // whole-column/row ranges, named ranges
   const grid = [];
   for (let row = r.r1; row <= r.r2; row++) {
     const line = [];
@@ -249,22 +264,22 @@ const FUNCS = {
   SUM: (a) => nums(a.map((x) => x.val)).reduce((s, n) => s + n, 0),
   PRODUCT: (a) => nums(a.map((x) => x.val)).reduce((s, n) => s * n, 1),
   AVERAGE: (a) => { const ns = nums(a.map((x) => x.val)); if (!ns.length) ERR('#DIV/0!'); return ns.reduce((s, n) => s + n, 0) / ns.length; },
-  COUNT: (a) => nums(a.map((x) => x.val)).length,
+  COUNT: (a) => numeric(a.map((x) => x.val)).length,
   COUNTA: (a) => flat(a.map((x) => x.val)).filter((v) => v !== null && v !== undefined && v !== '').length,
   MIN: (a) => { const ns = nums(a.map((x) => x.val)); return ns.length ? Math.min(...ns) : 0; },
   MAX: (a) => { const ns = nums(a.map((x) => x.val)); return ns.length ? Math.max(...ns) : 0; },
-  ROUND: (a) => { const f = Math.pow(10, num(a[1] ? a[1].s() : 0)); return Math.round(num(a[0].s()) * f) / f; },
-  ROUNDUP: (a) => { const f = Math.pow(10, num(a[1] ? a[1].s() : 0)); return Math.ceil(Math.abs(num(a[0].s())) * f) / f * Math.sign(num(a[0].s())); },
-  ROUNDDOWN: (a) => { const f = Math.pow(10, num(a[1] ? a[1].s() : 0)); return Math.floor(Math.abs(num(a[0].s())) * f) / f * Math.sign(num(a[0].s())); },
+  ROUND: (a) => roundWith(Math.round, num(a[0].s()), num(a[1] ? a[1].s() : 0)),
+  ROUNDUP: (a) => roundWith(Math.ceil, num(a[0].s()), num(a[1] ? a[1].s() : 0)),
+  ROUNDDOWN: (a) => roundWith(Math.floor, num(a[0].s()), num(a[1] ? a[1].s() : 0)),
   INT: (a) => Math.floor(num(a[0].s())),
   ABS: (a) => Math.abs(num(a[0].s())),
   SQRT: (a) => { const v = num(a[0].s()); if (v < 0) ERR('#NUM!'); return Math.sqrt(v); },
   POWER: (a) => Math.pow(num(a[0].s()), num(a[1].s())),
-  MOD: (a) => { const d = num(a[1].s()); if (d === 0) ERR('#DIV/0!'); return num(a[0].s()) % d; },
+  MOD: (a) => { const d = num(a[1].s()); if (d === 0) ERR('#DIV/0!'); const n = num(a[0].s()); return n - d * Math.floor(n / d); },
   FLOOR: (a) => { const sig = num(a[1] ? a[1].s() : 1) || 1; return Math.floor(num(a[0].s()) / sig) * sig; },
   CEILING: (a) => { const sig = num(a[1] ? a[1].s() : 1) || 1; return Math.ceil(num(a[0].s()) / sig) * sig; },
   IF: (a) => bool(a[0].s()) ? a[1].s() : (a[2] ? a[2].s() : false),
-  IFERROR: (a) => { try { const v = a[0].s(); return isError(v) ? a[1].s() : v; } catch { return a[1].s(); } },
+  IFERROR: (a) => { try { const v = a[0].s(); return isError(v) ? a[1].s() : v; } catch (e) { if (e.unsupported) throw e; return a[1].s(); } },
   AND: (a) => flat(a.map((x) => x.val)).every((v) => bool(v)),
   OR: (a) => flat(a.map((x) => x.val)).some((v) => bool(v)),
   NOT: (a) => !bool(a[0].s()),
@@ -273,8 +288,8 @@ const FUNCS = {
   CONCAT: (a) => flat(a.map((x) => x.val)).map(str).join(''),
   CONCATENATE: (a) => a.map((x) => str(x.s())).join(''),
   LEN: (a) => str(a[0].s()).length,
-  LEFT: (a) => str(a[0].s()).slice(0, a[1] ? num(a[1].s()) : 1),
-  RIGHT: (a) => { const s = str(a[0].s()); const n = a[1] ? num(a[1].s()) : 1; return s.slice(s.length - n); },
+  LEFT: (a) => str(a[0].s()).slice(0, count(a[1])),
+  RIGHT: (a) => { const s = str(a[0].s()); return s.slice(Math.max(0, s.length - count(a[1]))); },
   MID: (a) => str(a[0].s()).substr(num(a[1].s()) - 1, num(a[2].s())),
   UPPER: (a) => str(a[0].s()).toUpperCase(),
   LOWER: (a) => str(a[0].s()).toLowerCase(),
@@ -322,7 +337,7 @@ function matcher(criteria) {
 
 function callFunc(name, argNodes, ctx) {
   const fn = FUNCS[name];
-  if (!fn) ERR('#NAME?');
+  if (!fn) UNSUPPORTED('#NAME?');
   // Each arg is exposed lazily so IF/IFERROR don't eval the untaken branch eagerly
   // for errors: .val is the raw (possibly array) value; .s() collapses to a scalar.
   const args = argNodes.map((n) => {
@@ -337,14 +352,21 @@ function callFunc(name, argNodes, ctx) {
 // value or an Excel error string. `ctx.getCell(col,row)` supplies other cells'
 // computed values; it may throw a FormulaError (e.g. #REF!/cycle) which surfaces
 // as the result.
-export function evaluateFormula(src, ctx) {
+export function evaluateFormula(src, ctx) { return tryFormula(src, ctx).value; }
+
+// evaluateFormula plus whether the result means anything: `unsupported` is true when
+// the engine couldn't parse or run the formula, so the caller should prefer the value
+// the workbook had cached for it.
+export function tryFormula(src, ctx) {
+  let ast;
   try {
     const text = String(src).replace(/^\s*=/, '');
-    if (text.trim() === '') return '';
-    const ast = new Parser(tokenize(text)).parse();
-    return scalar(evalNode(ast, ctx));
-  } catch (e) {
-    if (e instanceof FormulaError) return e.code;
-    return '#ERROR!';
+    if (text.trim() === '') return { value: '', unsupported: false };
+    ast = new Parser(tokenize(text)).parse();
+  } catch (e) { return { value: e instanceof FormulaError ? e.code : '#ERROR!', unsupported: true }; }
+  try { return { value: scalar(evalNode(ast, ctx)), unsupported: false }; }
+  catch (e) {
+    if (e instanceof FormulaError) return { value: e.code, unsupported: e.unsupported };
+    return { value: '#ERROR!', unsupported: true };
   }
 }

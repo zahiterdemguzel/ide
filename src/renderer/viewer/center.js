@@ -41,9 +41,9 @@ const sessionBar = document.getElementById('session-bar');
 let navigation = 0;
 export function hideAllOverlays() {
   if (mod.asset && !mod.asset.hideAsset()) return false;
+  if (mod.sheet && !mod.sheet.hideSheet()) return false;
   navigation++;
   hideDiff();
-  if (mod.sheet) mod.sheet.hideSheet();
   if (mod.db) mod.db.hideDb();
   if (mod.web) mod.web.hideWeb();
   if (mod.diagram) mod.diagram.hideDiagram();

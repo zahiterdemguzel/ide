@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { colToLetter, letterToCol, parseA1, toA1, parseRange } from '../src/renderer/shared/sheet-model.js';
+import { colToLetter, letterToCol, parseA1, toA1, parseRange, mergesAfterInsert, mergesAfterDelete } from '../src/renderer/shared/sheet-model.js';
 
 test('colToLetter: single, double, triple letters', () => {
   assert.equal(colToLetter(0), 'A');
@@ -39,4 +39,15 @@ test('parseRange: normalizes order and accepts a bare cell', () => {
   assert.deepEqual(parseRange('C5'), { c1: 2, r1: 4, c2: 2, r2: 4 });
   assert.equal(parseRange('A1:B2:C3'), null);
   assert.equal(parseRange('junk'), null);
+});
+
+test('merges follow inserted and deleted rows and columns', () => {
+  const m = [{ c1: 0, r1: 2, c2: 1, r2: 4 }];
+  assert.deepEqual(mergesAfterInsert(m, 'r', 0, 1), [{ c1: 0, r1: 3, c2: 1, r2: 5 }]);
+  assert.deepEqual(mergesAfterInsert(m, 'r', 3, 1), [{ c1: 0, r1: 2, c2: 1, r2: 5 }]);
+  assert.deepEqual(mergesAfterDelete(m, 'r', 0, 0), [{ c1: 0, r1: 1, c2: 1, r2: 3 }]);
+  assert.deepEqual(mergesAfterDelete(m, 'r', 1, 2), [{ c1: 0, r1: 1, c2: 1, r2: 2 }]);
+  assert.deepEqual(mergesAfterDelete(m, 'r', 2, 4), []);
+  assert.deepEqual(mergesAfterDelete(m, 'r', 6, 7), m);
+  assert.deepEqual(mergesAfterDelete([{ c1: 0, r1: 0, c2: 1, r2: 0 }], 'c', 1, 1), []);
 });

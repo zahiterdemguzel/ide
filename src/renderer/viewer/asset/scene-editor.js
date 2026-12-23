@@ -2,6 +2,8 @@ import * as THREE from 'three';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { createViewer, frameObject, buildHierarchy, addEmptyMarkers, loadModel, disposeScene } from './model-scene.js';
 import { assetBtn } from './ui.js';
+import { unsavedGuard } from './unsaved.js';
+import { isTextEntry } from '../../shared/form-focus.js';
 import { base64ToArrayBuffer } from '../../shared/base64.js';
 import { MODEL_EXT, extOf } from '../../shared/ext.js';
 import { refreshGit } from '../../git-pane.js';
@@ -67,7 +69,7 @@ export function renderSceneEditor(file, text, body, tools, registerCleanup, onSw
   segThumb.className = 'seg-thumb';
   segThumb.setAttribute('aria-hidden', 'true');
   seg.append(segCode, segPreview, segThumb);
-  const toCode = () => { hideAsset(); showFile(file); };
+  const toCode = () => { if (hideAsset()) showFile(file); };
   // Clicking Code (or the bare track) leaves for the text editor; clicking
   // Preview is a no-op since this view is already the preview side.
   seg.onclick = (e) => {
@@ -690,11 +692,11 @@ export function renderSceneEditor(file, text, body, tools, registerCleanup, onSw
   // --- save ---
   async function save() {
     if (!dirty || saving) return;
-    saving = true; refreshSave(); setStatus('Saving…');
+    saving = true; dirty = false; refreshSave(); setStatus('Saving…');
     const r = await window.api.writeText(file, serializeTscn(doc));
     saving = false;
-    if (r.ok) { dirty = false; setStatus('Saved'); refreshGit(); }
-    else setStatus(r.error || 'Save failed');
+    if (r.ok) { setStatus(dirty ? '' : 'Saved'); refreshGit(); }
+    else { dirty = true; setStatus(r.error || 'Save failed'); }
     refreshSave();
   }
 
@@ -703,6 +705,7 @@ export function renderSceneEditor(file, text, body, tools, registerCleanup, onSw
     if (e.ctrlKey || e.metaKey) {
       const k = e.key.toLowerCase();
       if (k === 's') { e.preventDefault(); save(); }
+      else if (isTextEntry(document.activeElement)) return;
       else if (k === 'z' && !e.shiftKey) { e.preventDefault(); undo(); }
       else if (k === 'y' || (k === 'z' && e.shiftKey)) { e.preventDefault(); redo(); }
       return;
@@ -736,5 +739,5 @@ export function renderSceneEditor(file, text, body, tools, registerCleanup, onSw
     scene.remove(gizmo.getHelper());
     gizmo.dispose();
     viewer.dispose();
-  });
+  }, ...unsavedGuard(() => dirty || saving));
 }

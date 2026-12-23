@@ -6,7 +6,8 @@ const fs = require('fs');
 const os = require('os');
 const { getRepoPath, onRepoChange } = require('./repo');
 const { git } = require('./git');
-const { shouldSkipDir, GREP_EXCLUDE_PATHSPECS } = require('./search-ignore');
+const { shouldSkipDir, isReportedChange, GREP_EXCLUDE_PATHSPECS } = require('./search-ignore');
+const { decodeText, isSaveConflict, parseGrepOutput } = require('./text-file-lib');
 const { sendToRenderer } = require('./window');
 const { isCadFile } = require('./cad-files');
 const { withClipboardRetry } = require('./clipboard-lib');
@@ -159,18 +160,14 @@ bridge.handle('list-files', async () => {
 // blocks the main thread. --untracked also greps new (un-ignored) files; the
 // trailing pathspecs prune dependency/build dirs (search-ignore.js) so an
 // un-ignored node_modules doesn't drown out real hits. Capped at 500 matches.
-// ponytail: parse stdout regardless of exit code — grep exits 1 on no matches
-// (and when repoPath isn't a git repo, yielding empty results).
+// ponytail: parse stdout regardless of exit code — grep exits 1 on no matches.
+// A plain folder has no index to search, so it falls back to --no-index.
 bridge.handle('search-refs', async (_e, q) => {
   if (!q) return { ok: true, matches: [] };
-  const r = await git(['grep', '-n', '-I', '-F', '-i', '--untracked', '--', q, ...GREP_EXCLUDE_PATHSPECS]);
-  const matches = [];
-  for (const line of r.stdout.split('\n')) {
-    if (!line || matches.length >= 500) break;
-    const m = line.match(/^(.*?):(\d+):(.*)$/);
-    if (m) matches.push({ file: m[1], line: Number(m[2]), text: m[3].slice(0, 200) });
-  }
-  return { ok: true, matches };
+  const grep = (scope) => git(['grep', '-n', '-z', '-I', '-F', '-i', scope, '-e', q, '--', ...GREP_EXCLUDE_PATHSPECS]);
+  let r = await grep('--untracked');
+  if (!r.ok && /not a git repository/i.test(r.stderr)) r = await grep('--no-index');
+  return { ok: true, matches: parseGrepOutput(r.stdout, 500) };
 });
 
 // Read a repo-relative text file for the explorer's file editor.
@@ -179,49 +176,75 @@ bridge.handle('read-text', async (_e, file) => {
     const abs = path.join(getRepoPath(), file);
     const { size } = await fs.promises.stat(abs);
     if (size > MAX_TEXT_BYTES) return { ok: false, error: 'File is too large to open as text (exceeds 20 MB limit)' };
-    return { ok: true, text: await fs.promises.readFile(abs, 'utf8') };
+    return { ok: true, ...decodeText(await fs.promises.readFile(abs)) };
   } catch (e) { return { ok: false, error: e.message }; }
 });
 
-// Read a text file by ABSOLUTE path, read-only. The editor needs this when a
-// language server points outside the repo (go-to-definition into a stdlib stub
-// or a global package). Registered on ipcMain directly, not the remote bridge,
+// Read a text file by ABSOLUTE path. The editor reads through this: its
+// documents are tied to the folder they were opened from, which main may already
+// have switched away from, and a language server can point outside the repo
+// (go-to-definition into a stdlib stub). Registered on ipcMain directly, not the remote bridge,
 // so a paired phone can't use it to read arbitrary files off this machine.
 ipcMain.handle('read-text-abs', async (_e, abs) => {
   try {
     if (!path.isAbsolute(abs)) return { ok: false, error: 'Not an absolute path' };
     const { size } = await fs.promises.stat(abs);
     if (size > MAX_TEXT_BYTES) return { ok: false, error: 'File is too large to open as text (exceeds 20 MB limit)' };
-    return { ok: true, text: await fs.promises.readFile(abs, 'utf8') };
+    return { ok: true, ...decodeText(await fs.promises.readFile(abs)) };
   } catch (e) { return { ok: false, error: e.message }; }
 });
+
+async function isLossyFile(abs) {
+  const buf = await fs.promises.readFile(abs).catch((e) => (e.code === 'ENOENT' ? null : Promise.reject(e)));
+  return !!buf && decodeText(buf).lossy;
+}
+
+// Write an editor buffer unless the file changed since the editor last read it. A
+// caller that sends no `expected` (the phone) edited the decoded text without knowing
+// about a legacy encoding, so it is refused there.
+async function writeTextChecked(abs, text, expected) {
+  if (typeof expected === 'string') {
+    const buf = await fs.promises.readFile(abs).catch((e) => (e.code === 'ENOENT' ? null : Promise.reject(e)));
+    const disk = buf && decodeText(buf);
+    if (isSaveConflict({ current: disk && disk.text, expected, text })) {
+      return { ok: false, conflict: true, ...disk, error: 'The file changed on disk' };
+    }
+  }
+  if (typeof expected !== 'string' && await isLossyFile(abs)) {
+    return { ok: false, error: 'This file is not UTF-8 text, so saving it here would damage it.' };
+  }
+  await fs.promises.writeFile(abs, text);
+  return { ok: true };
+}
 
 // Save an editor buffer by ABSOLUTE path. Only used when the open folder
 // switched while a file from the previous folder still had unsaved edits: the
 // repo-relative write-text would land in the new folder. Limited to files that
 // already exist (it can't be used to create arbitrary files) and kept off the
 // remote bridge like read-text-abs.
-ipcMain.handle('write-text-abs', async (_e, { abs, text }) => {
+ipcMain.handle('write-text-abs', async (_e, { abs, text, expected }) => {
   try {
     if (!path.isAbsolute(abs)) return { ok: false, error: 'Not an absolute path' };
     if (isCadFile(abs)) return { ok: false, error: 'Save this design from the CAD editor.' };
     await fs.promises.access(abs, fs.constants.W_OK);
-    await fs.promises.writeFile(abs, text);
-    return { ok: true };
+    return await writeTextChecked(abs, text, expected);
   } catch (e) { return { ok: false, error: e.message }; }
 });
 
 // Write a repo-relative text file back to disk (the editor's Save). Guards
-// against paths escaping the repo, same as create/rename/delete.
-bridge.handle('write-text', async (_e, { file, text }) => {
+// against paths escaping the repo, same as create/rename/delete. Optional:
+// `expected` (the text the editor last saw on disk) turns an overwrite of someone
+// else's change into `{ conflict, text }`; `root` (the folder the buffer came from)
+// turns a write that raced a folder switch into `{ rootChanged }`.
+bridge.handle('write-text', async (_e, { file, text, expected, root }) => {
   try {
     const repoPath = getRepoPath();
+    if (root && path.resolve(root + path.sep) !== path.resolve(repoPath || '')) return { ok: false, rootChanged: true, error: 'The open folder changed' };
     const abs = path.join(repoPath, file);
     const inside = path.relative(repoPath, abs);
     if (!inside || inside.startsWith('..') || path.isAbsolute(inside)) return { ok: false, error: 'Invalid path' };
     if (isCadFile(abs)) return { ok: false, error: 'Save this design from the CAD editor.' };
-    await fs.promises.writeFile(abs, text);
-    return { ok: true };
+    return await writeTextChecked(abs, text, expected);
   } catch (e) { return { ok: false, error: e.message }; }
 });
 
@@ -330,8 +353,11 @@ bridge.handle('rename-file', async (_e, oldRel, newRel) => {
     const newInside = path.relative(repoPath, newAbs);
     if (!oldInside || oldInside.startsWith('..') || path.isAbsolute(oldInside)) return { ok: false, error: 'Invalid path' };
     if (!newInside || newInside.startsWith('..') || path.isAbsolute(newInside)) return { ok: false, error: 'Invalid path' };
-    const exists = await fs.promises.access(newAbs).then(() => true, () => false);
-    if (exists) return { ok: false, error: 'A file with that name already exists' };
+    const target = await fs.promises.stat(newAbs, { bigint: true }).catch(() => null);
+    // On a case-insensitive disk, Foo.js -> foo.js finds the file itself.
+    const caseOnly = target && oldAbs.toLowerCase() === newAbs.toLowerCase()
+      && (await fs.promises.stat(oldAbs, { bigint: true })).ino === target.ino;
+    if (target && !caseOnly) return { ok: false, error: 'A file with that name already exists' };
     await fs.promises.rename(oldAbs, newAbs);
     return { ok: true };
   } catch (e) { return { ok: false, error: e.message }; }
@@ -500,12 +526,10 @@ let unwatch = null;
 let debounce = null;
 let firstEventAt = 0;
 
-function firstSegment(rel) {
-  if (!rel) return '';
-  const norm = rel.split(path.sep).join('/');
-  const slash = norm.indexOf('/');
-  return slash === -1 ? norm : norm.slice(0, slash);
-}
+// Files open in the editor: their changes are reported even from a skipped folder
+// (.claude/memory, build), or a save would overwrite an edit the editor never saw.
+let openFiles = new Set();
+ipcMain.on('editor-open-files', (_e, files) => { openFiles = new Set(Array.isArray(files) ? files : []); });
 
 // Repo-relative paths ('/'-separated) changed since the last tree-changed, sent
 // along so the editor can reload just the open files that changed on disk.
@@ -547,7 +571,7 @@ function watchRepo() {
   const repoPath = getRepoPath();
   if (!repoPath) return; // nothing to watch until a folder is opened
   unwatch = subscribeRepo(repoPath, (_event, filename) => {
-    if (filename && shouldSkipDir(firstSegment(String(filename)))) return;
+    if (filename && !isReportedChange(String(filename).split(path.sep).join('/'), openFiles)) return;
     scheduleTreeChanged(filename);
   });
 }
