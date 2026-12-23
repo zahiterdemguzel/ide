@@ -288,3 +288,93 @@
   --term-cursor: #586e75;
   --term-sel: #eee8d5;
 }
+
+[data-theme="rose-pine"] {
+  --bg: #191724;
+  --bg-2: #1f1d2e;
+  --bg-3: #26233a;
+  --border: #302d46;
+  --fg: #e0def4;
+  --fg-dim: #908caa;
+  --accent: #ebbcba;
+  --accent-hi: #f2d0ce;
+  --on-accent: #191724;
+  --green: #95d5a8;
+  --red: #eb6f92;
+  --purple: #c4a7e7;
+  --gray: #6e6a86;
+  --yellow: #f6c177;
+  --list-sel: #403d52;
+  --term-bg: #191724;
+  --term-fg: #e0def4;
+  --term-cursor: #ebbcba;
+  --term-sel: #403d52;
+}
+
+[data-theme="everforest"] {
+  --bg: #2d353b;
+  --bg-2: #272e33;
+  --bg-3: #343f44;
+  --border: #1f2428;
+  --fg: #d3c6aa;
+  --fg-dim: #9da9a0;
+  --accent: #a7c080;
+  --accent-hi: #b9d392;
+  --on-accent: #2d353b;
+  --green: #a7c080;
+  --red: #e67e80;
+  --purple: #d699b6;
+  --gray: #859289;
+  --yellow: #dbbc7f;
+  --list-sel: #475258;
+  --term-bg: #2d353b;
+  --term-fg: #d3c6aa;
+  --term-cursor: #d3c6aa;
+  --term-sel: #475258;
+}
+
+[data-theme="kanagawa"] {
+  --bg: #1f1f28;
+  --bg-2: #1a1a22;
+  --bg-3: #2a2a37;
+  --border: #121217;
+  --fg: #dcd7ba;
+  --fg-dim: #9c9a8a;
+  --accent: #7e9cd8;
+  --accent-hi: #7fb4ca;
+  --on-accent: #16161d;
+  --green: #98bb6c;
+  --red: #ff5d62;
+  --purple: #957fb8;
+  --gray: #727169;
+  --yellow: #e6c384;
+  --list-sel: #2d4f67;
+  --term-bg: #1f1f28;
+  --term-fg: #dcd7ba;
+  --term-cursor: #c8c093;
+  --term-sel: #2d4f67;
+}
+
+/* Green and yellow are darker than upstream Latte so diff stats and badges stay
+ * readable on the pale background. */
+[data-theme="catppuccin-latte"] {
+  --bg: #eff1f5;
+  --bg-2: #e6e9ef;
+  --bg-3: #dce0e8;
+  --border: #ccd0da;
+  --fg: #4c4f69;
+  --fg-dim: #5c5f77;
+  --accent: #8839ef;
+  --accent-hi: #7029d0;
+  --on-accent: #ffffff;
+  --green: #2f7a1f;
+  --red: #c40e34;
+  --purple: #a8388f;
+  --gray: #7c7f93;
+  --yellow: #94600a;
+  --list-sel: #ccd0da;
+  --term-bg: #eff1f5;
+  --term-fg: #4c4f69;
+  --term-cursor: #4c4f69;
+  --term-sel: #bcc0cc;
+}

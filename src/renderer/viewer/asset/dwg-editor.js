@@ -88,7 +88,7 @@ export function renderDwgEditor(file, body, tools, registerCleanup, design) {
 
   function syncAppearance() {
     const id = document.documentElement.dataset.theme;
-    const theme = id === 'light' || id === 'solarized-light' ? 'light' : 'dark';
+    const theme = ['light', 'solarized-light', 'catppuccin-latte'].includes(id) ? 'light' : 'dark';
     frame.contentWindow.postMessage({ type: 'ide:appearance', theme, language: currentLocale() }, EDITOR_ORIGIN);
   }
   const appearanceChanges = new MutationObserver(syncAppearance);

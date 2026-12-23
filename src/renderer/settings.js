@@ -44,6 +44,10 @@ export const THEMES = [
   { id: 'catppuccin', name: 'Catppuccin Mocha' },
   { id: 'tokyo-night', name: 'Tokyo Night' },
   { id: 'solarized-light', name: 'Solarized Light' },
+  { id: 'rose-pine', name: 'Rosé Pine' },
+  { id: 'everforest', name: 'Everforest' },
+  { id: 'kanagawa', name: 'Kanagawa' },
+  { id: 'catppuccin-latte', name: 'Catppuccin Latte' },
 ];
 
 // Selectable agent models. The id is what the `claude` CLI reads from
